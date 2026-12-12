@@ -14,21 +14,29 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 | answering, one conversation (tokens per second) | 76 | 103 | 142 |
 | answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 227 / 296 / 358 / 509 |
 | reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 5,744 / 6,116 |
-| distance from the official model (KLD on fixed text, 32 samples; lower is closer) | 0.0452 (1.8); 0.041 (12-09) | 0.0896 (1.8); 0.071-0.073 (12-09) | 0.0340 |
+| distance from the official model while writing answers (KLD on 32 fixed texts; lower is closer) | 0.0418 | - | 0.0340 |
+| distance from the official model over six long texts of 32K tokens (KLD) | 0.0465 | - | 0.0502 |
 | GPQA Diamond, of 198 questions | 186.3 | 188 | 189 |
 
-The one-station numbers are derpk31pro 1.8's as released (its README; the KLD of 2026-11-21), and for the KLD also one
-station on the same harness with the tree of 2026-12-09, a newer tree of the same engine. Both one-station KLD readings
-come before 1.0's fix of a fault in how the experts' maps were written. The two-station numbers come from the release
-panels: answering, GPQA Diamond and the KLD from 1.0's of 2026-12-11, the prompts from 1.1's of 2026-12-12, with images
-on. lil-bench ran through the service (30-second cells at temperature 1, the mean of two runs; prompts timed to their
-first token, read right after the start), GPQA Diamond at the model card's settings with 8 questions at a time, and the
-KLD with derpk31pro's harness. With images on, 1.1's panel measured the others again: answering within 2% of 1.0 at
-every count, GPQA Diamond 189, KLD 0.0345. A 32K prompt read right after other long prompts went at 6,251 tokens per
-second. Failover capacity, from 1.0's panel: after one station's engine was stopped, the other one
-alone answered at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped
-station's half of the experts from its drive as they were needed; this is not a one-station comparison, and the KLD was
-not measured while alone.
+Two stations stay closer to the official model than one station's `default` while writing answers (KLD 0.034
+against 0.042), and are about as close or slightly less close while reading long prompts: 0.050 against 0.047 over
+the six long texts, 0.075 against 0.060 on their rows read as part of a prompt, and 0.030 against 0.036 on their rows
+produced one at a time.
+
+The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README). The one-station KLD is
+derpk31pro 1.9's `default` on one of the two stations alone, on 2026-12-12, with the same harness, texts and prompts as
+the two-station KLD. The two-station numbers come from the release panels: answering, GPQA Diamond and the KLD from
+1.0's of 2026-12-11, the prompts from 1.1's of 2026-12-12, with images on. lil-bench ran through the service (30-second
+cells at temperature 1, the mean of two runs; prompts timed to their first token, read right after the start), GPQA
+Diamond at the model card's settings with 8 questions at a time, and the KLD with derpk31pro's harness. With images on,
+1.1's panel measured the others again: answering within 2% of 1.0 at every count, GPQA Diamond 189, KLD 0.0345 and
+0.0507. A 32K prompt read right after other long prompts went at 6,251 tokens per second. Failover capacity, from 1.0's
+panel: after one station's engine was stopped, the other one alone answered at 110 / 181 / 269 / 397 tokens per second
+with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the experts from its drive as they were needed;
+this is not a one-station comparison, and the KLD was not measured while alone.
+
+Older one-station KLD readings, from other trees: 0.0452 for `default` and 0.0896 for `fast` in derpk31pro 1.8's README
+(its own harness, 2026-11-21); 0.041 and 0.071-0.073 with this harness on 2026-12-09.
 
 ## What you need
 
