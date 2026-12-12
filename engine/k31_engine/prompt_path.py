@@ -223,6 +223,8 @@ def _stage_round(st, kept, r, shared=STAGE_ROWS):
 def _tick(st, T, res, first_layer: int):
     """The residency's tick inside a prompt forward: every TICK_LAYERS MoE layers, each with its share of the chunk's
     promotion credit (residency.py caps a tick's credit by that tick's tokens, so the credit must come in shares)."""
+    if res and hasattr(res[0], "det_prompt_sub"):      # K31_RES_PROMPT_SUB: realization-only sub-ticks (deterministic mode)
+        res[0].det_prompt_sub(st.idx, first_layer)
     TICK_LAYERS = flags.num("K31_PROMPT_TICK_LAYERS", 4)
     if not res or TICK_LAYERS <= 0 or not res[0].accepted:
         return

@@ -213,15 +213,23 @@ class Plan:
       victim   the layer's worst-scored member (ties: lower id); a swap when the entrant scores more
       order    larger credit-weighted gain first, ties to the lower layer; at most `max_pending` swaps pending per
                universe; credits as _tick_det's, in integer units
-    A swap decided at tick S lands at S + D. exact(u) is what u holds exactly at the current tick."""
+    A swap decided at tick S lands at S + D. exact(u) is what u holds exactly at the current tick.
+    prompt = (n_big, pending, rounds, lead) (K31_RES_PROMPT, residency.py; None: off): a tick whose previous forward read at
+    least n_big prompt rows (step(..., big=True): both stations count the same rows) decides as well, whatever its place
+    in the period, with its own pending cap, rounds per layer and lead: the cache follows a long prompt chunk by chunk.
+    The four values are part of the hash."""
 
     UNIT = 1024
 
     def __init__(self, owners: Owners, start, promote: float, cw=None, P: int = 8, D: int = 32,
-                 max_pending: int = 16, rounds: int = 4, epoch: int = 0):
+                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None):
         self.o = owners
         n = len(owners.layers)
         self.P, self.D, self.max_pending, self.rounds, self.epoch = int(P), int(D), int(max_pending), int(rounds), epoch
+        self.prompt = None if prompt is None else tuple(int(x) for x in prompt)
+        if self.prompt is not None and (len(self.prompt) != 4 or min(self.prompt) < 1):
+            raise ValueError(f"Plan: prompt={prompt}: (rows, pending, rounds, lead), each at least 1")
+        self.n_prompt = 0                                # (decisions made at a prompt tick)
         cw = np.ones(n) if cw is None else np.asarray(cw, dtype=np.float64)
         # per layer and token, the credit in 1/1024 swap: rounded once, from the session's configuration
         self.inc = np.array([int(round(promote * c * self.UNIT)) for c in cw.tolist()], dtype=np.int64)
@@ -242,19 +250,20 @@ class Plan:
         self.on_decide = None                            # (tests) called before a decision tick's decisions
         self.last_hash = self.hash()
 
-    def need_scores(self) -> bool:
+    def need_scores(self, big: bool = False) -> bool:
         """Whether the next step() decides (and so needs the scores as of the tick before)."""
-        return self.t > 0 and self.t % self.P == 0
+        return self.t > 0 and (self.t % self.P == 0 or (big and self.prompt is not None))
 
     def exact(self, u: int) -> np.ndarray:
         return self.members[u] | self.leaving[u]
 
-    def step(self, ntok: int, scores=None) -> dict:
+    def step(self, ntok: int, scores=None, big: bool = False) -> dict:
         """One tick. ntok: the tokens accepted since the last tick; scores: int64 [layers, 896] as of the tick before
-        (needed when need_scores()). Returns {"landed": [(u, j, e, v)], "decided": [(u, j, e, v, landing tick)]}."""
+        (needed when need_scores(big)); big: the previous forward read at least prompt[0] prompt rows (K31_RES_PROMPT).
+        Returns {"landed": [(u, j, e, v)], "decided": [(u, j, e, v, landing tick)]}."""
         S = self.t
         landed = []
-        if self.pending and self.pending[0][0] <= S:
+        if self.pending and any(p[0] <= S for p in self.pending):   # (prompt swaps may land before earlier ones)
             keep = []
             for p in self.pending:                       # decision order; every landing tick is <= S or > S
                 if p[0] <= S:
@@ -268,34 +277,41 @@ class Plan:
             self.pending = keep
         self.tok += int(ntok)
         decided = []
-        if S > 0 and S % self.P == 0:
+        pbig = bool(big) and self.prompt is not None and S > 0
+        if (S > 0 and S % self.P == 0) or pbig:
             if scores is None:
                 raise ValueError(f"Plan.step: tick {S} decides and needs the scores")
             sc = np.asarray(scores)
             if self.on_decide is not None:
                 self.on_decide(self, sc)
+            cap, rounds, lead = (self.prompt[1], self.prompt[2], self.prompt[3]) if pbig else \
+                (self.max_pending, self.rounds, self.D)
             for u in (0, 1):
-                decided += self._decide(u, sc, self.tok)
+                decided += self._decide(u, sc, self.tok, rounds, cap, lead)
+            self.n_prompt += int(pbig)
             self.tok = 0
             self.last_hash = self.hash()
         self.t += 1
         return {"landed": landed, "decided": decided}
 
-    def _decide(self, u: int, scores: np.ndarray, ntok: int) -> list:
+    def _decide(self, u: int, scores: np.ndarray, ntok: int, rounds: int = None, cap: int = None,
+                lead: int = None) -> list:
         inc = self.inc * int(ntok)
         self.credit[u] = np.minimum(self.credit[u] + inc, np.maximum(self.UNIT, inc) + self.UNIT)
         out = []
-        for _ in range(min(self.rounds, int(self.credit[u].max()) // self.UNIT)):
-            got = self._swaps(u, scores)
+        rounds = self.rounds if rounds is None else rounds
+        for _ in range(min(rounds, int(self.credit[u].max()) // self.UNIT)):
+            got = self._swaps(u, scores, cap, lead)
             if not got:
                 break
             out += got
         return out
 
-    def _swaps(self, u: int, scores: np.ndarray) -> list:
+    def _swaps(self, u: int, scores: np.ndarray, cap: int = None, lead: int = None) -> list:
         """Residency._swaps_all on the plan's state: at most one swap per layer with credit."""
         npend = sum(1 for p in self.pending if p[1] == u)
-        room = self.max_pending - npend
+        room = (self.max_pending if cap is None else cap) - npend
+        lead = self.D if lead is None else lead
         cl = np.nonzero(self.credit[u] >= self.UNIT)[0]
         if room <= 0 or cl.size == 0:
             return []
@@ -318,9 +334,9 @@ class Plan:
             self.members[u, j, v] = False
             self.leaving[u, j, v] = True
             self.coming[u, j, e] = True
-            self.pending.append((self.t + self.D, u, j, e, v))
+            self.pending.append((self.t + lead, u, j, e, v))
             self.credit[u, j] -= self.UNIT
-            out.append((u, j, e, v, self.t + self.D))
+            out.append((u, j, e, v, self.t + lead))
         cand = np.zeros(cl.size, dtype=bool)                 # (as _swaps_all: a layer with a swap on offer keeps
         cand[do] = True                                      # its credit even when the room cut it; others cap at 1)
         self.credit[u][cl] = np.minimum(self.credit[u][cl], np.where(cand, self.credit[u][cl], self.UNIT))
@@ -332,7 +348,7 @@ class Plan:
         rates and weights: two stations configured apart differ from the first forward), both universes' members and
         coming sets (bit-packed), the credits and the pending list: what the trailer carries."""
         pend = np.array(self.pending, dtype=np.int64).reshape(-1, 5)
-        const = np.array([self.P, self.D, self.max_pending, self.rounds], dtype="<i8")
+        const = np.array([self.P, self.D, self.max_pending, self.rounds] + list(self.prompt or ()), dtype="<i8")
         return fnv64(np.array([self.t, self.epoch], dtype="<i8"), const, self.inc.astype("<i8"), self.cwi.astype("<i8"),
                      np.packbits(self.members), np.packbits(self.coming), self.credit.astype("<i8"), pend.astype("<i8"))
 

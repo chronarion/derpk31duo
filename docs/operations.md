@@ -135,21 +135,19 @@ An image can also come inline, as a `data:image/png;base64,...` URL.
 
 ## GPU memory
 
-At rest each station's GB300 has about 11.5 GiB free: the model, the keys and values (a fixed amount, set at the start)
-and the vision tower take the rest. Reading a long prompt takes working memory for a few seconds and gives it back
-afterwards. Measured on 2026-12-12 with images on, the least free memory on either station while prompts were read
-was:
+At rest each station's GB300 has about 10.8 GiB free: the model, the keys and values (a fixed amount, set at the start),
+the vision tower and the places where experts being read in land take the rest. Reading a long prompt takes working
+memory for a few seconds and gives it back afterwards. Measured on 2026-12-12 with images on, the least free memory on
+either station while prompts were read was:
 
 | at once | least free |
 |---|---|
-| 8 text prompts of about 15,500 tokens | 5.1 GiB |
-| 8 text prompts of about 32,000 tokens | 5.1 GiB |
-| one 4000x3000 image (about 15,500 tokens) | 5.0 GiB |
-| 8 such images | 4.8 GiB |
-| 8 small images (about 460 tokens each) | 6.9 GiB |
+| 8 text prompts of about 15,500 tokens | 4.8 GiB |
+| 8 text prompts of about 32,000 tokens | 4.6 GiB |
 
-The peak comes from reading prompts in chunks of 8,192 tokens, with or without images: 8 large images peaked within
-0.3 GiB of 8 text prompts of the same length. With `VISION=0` the keys and values get their 2 GiB back and the vision
+The peak comes from reading prompts in pieces of 8,192 tokens, with or without images: in 1.1, which kept 0.7 GiB more
+free, 8 large images (4000x3000, about 15,500 tokens each) at once peaked within 0.3 GiB of 8 text prompts of the same
+length, and 8 small images left 6.9 GiB free. With `VISION=0` the keys and values get their 2 GiB back and the vision
 tower's 0.83 GiB is not loaded, so about 1.2 GiB less stays free (from the start's memory; not measured at the peak).
 
 ## Starting and stopping

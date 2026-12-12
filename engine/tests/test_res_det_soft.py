@@ -99,7 +99,7 @@ class Fut:
 
 class Sim:
     def __init__(self, P, D, flight, me, seed, n=8, slots=24, buffers=48, late=0.25, tail=12, fail=0.0, rate=None,
-                 land_max=0):
+                 land_max=0, prompt=None, every=0):
         self.rng = np.random.default_rng(seed)
         self.P, self.D, self.me, self.late, self.tail, self.fail = P, D, me, late, tail, fail
         self.land_max, self.most, self.worst = land_max, 0, 0   # K31_LAND_MAX; the most landings in a tick, the latest one
@@ -108,7 +108,8 @@ class Sim:
         self.o = O.Owners(layers, 0.5)
         order = [self.rng.permutation(E).tolist() for _ in layers]
         start = O.plan_start(self.o, order, [slots] * n)
-        self.plan = O.Plan(self.o, start, 0.1, None, P=P, D=D, max_pending=flight)
+        self.plan = O.Plan(self.o, start, 0.1, None, P=P, D=D, max_pending=flight, prompt=prompt)
+        self.every, self.big = every, False                # (K31_RES_PROMPT: every `every`-th forward a prompt chunk)
         self.S = 0
         ns = types.SimpleNamespace()
         ns.resident = start[me].copy()
@@ -186,13 +187,14 @@ class Sim:
             else:
                 self.dmap[j][e] = v
         jobs = []
-        if not self.plan.need_scores():
+        big = self.big
+        if not self.plan.need_scores(big):
             self.plan.step(0, None)
             ns._plan_start_waiting(jobs, S)
         else:
             ns._plan_start_waiting(jobs, S)
             sc = self.score.copy()
-            out = self.plan.step(12, sc)                   # (the scores as of the tick before)
+            out = self.plan.step(12, sc, big=big)          # (the scores as of the tick before)
             ns.plan_wait += [(j, e, v, land) for (uu, j, e, v, land) in out["decided"] if uu == self.me]
             ns._plan_start_waiting(jobs, S, sc)
         self.backlog = max(self.backlog, len(ns.plan_wait))
@@ -207,6 +209,7 @@ class Sim:
             ns.flight[(j, row)] = (e_in, Fut(self, S + d, fail), buf, -1, v_out)
             ns.det_apply[(1, j, row)] = job[4]
         self.scores_step(moving)
+        self.big = bool(self.every) and moving and S % self.every == self.every - 1   # this tick's forward: a chunk
         self.S += 1
 
     def check(self, exact_now):
@@ -243,8 +246,10 @@ class Sim:
         return bad
 
 
-def run(name, P, D, flight, me, seed, late, fail=0.0, ticks=1500, rate=None, land_max=0):
-    sim = Sim(P, D, flight, me, seed, late=late, fail=fail, rate=rate, land_max=land_max)
+def run(name, P, D, flight, me, seed, late, fail=0.0, ticks=1500, rate=None, land_max=0, prompt=None, every=0,
+        buffers=48):
+    sim = Sim(P, D, flight, me, seed, late=late, fail=fail, rate=rate, land_max=land_max, prompt=prompt, every=every,
+              buffers=buffers)
     bad, nb = [], 0
     for _ in range(ticks):
         sim.tick()
@@ -297,6 +302,16 @@ for N in (3, 4):                                                             # K
     run(f"3,3 flight 42, at most {N} landings a tick", 3, 3, 42, 1, seed=5, late=0.0, land_max=N)
 for P, D, fl, rate in ((3, 3, 42, 1.0), (3, 6, 84, 1.0), (3, 3, 42, 0.3)):   # (the plan decides ~2 a tick here)
     run(f"{P},{D} flight {fl}, a drive of {rate:g} reads a tick", P, D, fl, 1, seed=11, late=0.0001, rate=rate, ticks=4000)
+# K31_RES_PROMPT: every 25th forward a prompt chunk; the tick after it decides with the prompt budget (300 pending, 6 a
+# layer, lead 1): with read buffers for all of it and reads on time; with 48 buffers (the rest wait); with a slow drive
+PR = (512, 300, 6, 1)
+for me in (0, 1):
+    run(f"3,3 flight 42 + prompt {PR} every 25, station {'AB'[me]}, buffers for all, on time", 3, 3, 42, me,
+        seed=31 + me, late=0.0, prompt=PR, every=25, buffers=400)
+run(f"3,3 flight 42 + prompt {PR} every 25, 48 buffers, late reads", 3, 3, 42, 1, seed=41, late=0.3, prompt=PR, every=25)
+for rate in (1.0, 0.3):
+    run(f"3,3 flight 42 + prompt {PR} every 25, a drive of {rate:g} reads a tick", 3, 3, 42, 1, seed=51, late=0.0001,
+        rate=rate, ticks=4000, prompt=PR, every=25)
 
 # the re-promoted victim: a victim whose leave is late, promoted again into another row that lands first
 sim = Sim(3, 3, 42, 0, seed=3, late=0.0)

@@ -119,11 +119,16 @@ Each was kept because it made a step of one conversation faster without moving t
 | `K31_DECODE_SPLIT_MAX`, `CAPTURE_SIZES` | 32; 4 to 32 | steps of up to 32 rows run as answer steps, from CUDA graphs; a step of 33 to 40 rows, and a prompt of 33 to 40 tokens, is read as longer prompts are (about 0.7 s to its first token) |
 | `K31_VERIFY1` | 3 | the guesses of up to eight conversations checked in one GPU program, each station over half of the vocabulary |
 | `K31_DRAFT_W8_ONLY`, `K31_EMBED_HOST` | 1 | the draft model's layers only in 8-bit, the table of word vectors in CPU memory: 6.2 GiB of GPU memory, for the conversations' keys and values |
-| `KV_BYTES` | 22 GiB | GPU memory for the conversations' keys and values: 524,288 tokens (as vLLM reports it), shared by all conversations |
+| `KV_BYTES` | 22 GiB | GPU memory for the conversations' keys and values: 524,288 tokens (as vLLM reports it), shared by all conversations; 469,099 with images on, which take `VISION_GB` of it |
 | `K31_LS_LEAN_ROWS`, `K31_JOINT_FRONT`, `K31_DECODE_JOINT_DENSE`, `K31_STAGE_MANY`, `K31_DECODE_SPLIT_FULL`, `K31_LS_JOINT_LEAN` | | several conversations go through a layer in one GPU program instead of one each |
 | `K31_BAND_PIPE`, `K31_BAND_AHEAD`, `K31_BAND_QSEND_J`, `K31_BAND_HINT_J` | | the RTX PRO 6000 works on the next request while it finishes one, and reads likely experts ahead |
 | `K31_BAND_BULK2`, `K31_PROMPT_STATIC`, `K31_LS_WIRE_BIG`, `K31_LS_X_BLOCKS` | | prompts: the RTX PRO 6000's part of a piece in one call, the piece planned without waiting for the GPU, the stations' halves crossing in 8-bit |
 | `K31_LS_PROMPT_ROWS` | 4096 | tokens in a piece of a prompt while other conversations wait (8,192 otherwise) |
+| `K31_PROMPT_NOBAND`, `K31_PROMPT_BAND_KEEP` | 1, 0.7 | a piece of 8,192 tokens leaves 70% of the RTX PRO 6000's experts where they are and brings the rest in for the piece (since 1.1: a piece about 2.6% faster) |
+| `K31_RES_PROMPT`, `K31_RES_PROMPT_SUB` | 1, 4 | while a long prompt is read, the stations also work out after each piece which experts move into GPU memory (alike on both), and inside a piece, every 4 expert layers, the moves whose reads are done take effect. A long prompt then finds more of its experts in GPU memory and comes out closer to the official model (since 1.2). Against 1.1 a prompt right after a start reads about as fast (32K tokens faster, 128K the same), and one after other long prompts about 3% slower |
+| `K31_RES_PROMPT_SAME`, `K31_RES_PROMPT_LAG` | 1, 2 | a move started inside a piece may take effect later in the same piece, so its place in GPU memory serves several moves a piece; the CPU may run two of those points ahead of the GPU |
+| `K31_RES_PROMPT_ROWS`, `K31_RES_PROMPT_FLIGHT`, `K31_RES_PROMPT_ROUNDS`, `K31_RES_PROMPT_LEAD` | 512, 768, 10, 1 | a piece counts from 512 tokens; at most 768 moves under way, 10 rounds of choices a layer; a move chosen after one piece is read during the next |
+| `K31_PROMOTE_FLIGHT`, `K31_PROMOTE_WORKERS`, `K31_MERGE_CPU` | 96, 24, 0 | experts being read into GPU memory at once (their landing places take 1.6 GiB of GPU memory), the threads that read them, and where an expert is put together: on the GPU |
 | `K31_HBM_MAP` | `hbm-map-duo.json` | how many experts of each layer stay in GPU memory |
 
 </details>
@@ -146,14 +151,15 @@ Each was kept because it made a step of one conversation faster without moving t
 ## Images: `VISION` (on by default)
 
 Kimi K3.1 Pro reads images, with a vision tower whose weights (0.83 GiB) come with the stripped checkpoint. The engines
-load it unless `VISION=0`, which also gives its memory back to the keys and values (about 47,700 tokens). It runs in
+load it unless `VISION=0`, which also gives its memory back to the keys and values (524,288 tokens of room instead of
+469,099). It runs in
 BF16, as the checkpoint has it: the 8-bit forms the other layers get leave it out. Set it in `pair.env` (or in the environment of `./duo.sh up`): `duo.sh` gives both
 engines the same settings, which they must run with. `./duo.sh check` says so when the stations' `config.env` disagree.
 
 | variable | default | meaning |
 |---|---|---|
 | `VISION` | `1` | images in requests (OpenAI's `image_url` parts: an `https` link or a `data:` URL); `0`: text only |
-| `VISION_GB` | `2` | GPU memory for the vision tower, its encoder at its largest image and the encoded images waiting for their step, taken from the keys and values (`KV_BYTES`). Measured: 1.32 GiB a station (the 0.83 GiB tower, and what the encoder keeps from its largest image); 2 GiB are about 47,700 of the 524,288 tokens that eight conversations share. One request of `MAXLEN` tokens must still fit; `MAXLEN` shrinks if it would not. Reading long prompts takes working memory of its own for a few seconds, with or without images ([GPU memory](operations.md#gpu-memory)) |
+| `VISION_GB` | `2` | GPU memory for the vision tower, its encoder at its largest image and the encoded images waiting for their step, taken from the keys and values (`KV_BYTES`). Measured: 1.32 GiB a station (the 0.83 GiB tower, and what the encoder keeps from its largest image); with them the room that eight conversations share is 469,099 tokens instead of 524,288. One request of `MAXLEN` tokens must still fit; `MAXLEN` shrinks if it would not. Reading long prompts takes working memory of its own for a few seconds, with or without images ([GPU memory](operations.md#gpu-memory)) |
 | `VISION_IMAGES` | `8` | images a request at most |
 | `VISION_PATCHES` | the model's own, 65,536 | at most this many 14-pixel squares an image (four make one token: up to 16,384 tokens an image); larger images are scaled down to fit |
 | `DUO_IMAGE_MAX_MB`, `DUO_IMAGE_FETCH_S` | `20`, `20` | the service's limits for an image it fetches from a link: its size, and how long it may take |

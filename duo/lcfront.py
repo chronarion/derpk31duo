@@ -9,7 +9,8 @@
   stops     a stop string, an answer's client that leaves, one that leaves while its prompt is being read
   json      two answers held to a JSON schema (its grammar compiles on each station in its own time) beside a free one
   soak      SOAK_S seconds of everything at once: 10 clients, chats and completions, short and long, stop strings,
-            clients that leave, schemas, whole answers, requests that are refused
+            clients that leave, schemas, whole answers, requests that are refused; SOAK_LONG=N: and a prompt of N
+            tokens arriving a quarter and three fifths of the way through (each read beside the rest, its answer checked)
   kill      two long answers; engine B is killed in the middle: both go on at A, nothing lost
   killprompt  the same with a long prompt being read beside them: it is read again at A
   tails     a prompt's tail of 1-5 tokens in the step of another prompt's chunk (rows vLLM files as decode rows), at
@@ -307,7 +308,9 @@ def json_out() -> None:
 
 def soak() -> None:
     secs = float(os.environ.get("SOAK_S", "90"))
-    end, n, errs, lock = time.time() + secs, {}, [], threading.Lock()
+    long_n = int(os.environ.get("SOAK_LONG", "0") or 0)
+    t_start = time.time()
+    end, n, errs, lock = t_start + secs, {}, [], threading.Lock()
 
     def one(kind: str, rng) -> None:
         tokens = rng.choice([20, 60, 150, 400])
@@ -356,7 +359,24 @@ def soak() -> None:
                 with lock:
                     errs.append(f"{kind}: {type(ex).__name__}: {str(ex)[:120]}")
             time.sleep(rng.uniform(0, 1))
+    def long_client() -> None:
+        """SOAK_LONG: a long prompt arriving twice while the soak's clients run."""
+        for j, at in enumerate((0.25, 0.6)):
+            time.sleep(max(0.0, t_start + at * secs - time.time()))
+            try:
+                s = stream(prompt_of(long_n, 40 + j), 64, 77 + j, 0.0)
+                s.run()
+                assert not s.err and s.at, s.err or "no tokens"
+                with lock:
+                    n["long_prompt"] = n.get("long_prompt", 0) + 1
+                say(f"front: soak: a prompt of {s.prompt_tokens} tokens arrived at {at * secs:.0f} s: first token after "
+                    f"{s.first - s.t0:.1f} s, {s.total} tokens")
+            except Exception as ex:                        # noqa: BLE001
+                with lock:
+                    errs.append(f"long_prompt: {type(ex).__name__}: {str(ex)[:120]}")
     ths = [threading.Thread(target=client, args=(k,), daemon=True) for k in range(10)]
+    if long_n > 0:
+        ths.append(threading.Thread(target=long_client, daemon=True))
     for t in ths:
         t.start()
     for t in ths:

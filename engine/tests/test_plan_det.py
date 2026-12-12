@@ -9,6 +9,10 @@ predictions 1-3), on a recorded pick stream (a reference pass's routing, route.p
      sampled decision ticks: equal.
   3. integer against float scores (float64 w^2 sums decayed by 2^(-A/32), the same decision rule): the share of
      decisions with the same (universe, layer, entrant, victim), and how close the float scores were where they differ.
+  With --prompt ROWS,PENDING,ROUNDS,LEAD (K31_RES_PROMPT, owner.Plan's prompt) and --chunk C: every --chunk-every K-th
+  call is a prompt chunk of C tokens (one forward), and the tick after it decides with the prompt budget; station B's
+  drive is --slow times slower (its reads land that much later): the plan hashes must still agree at every tick, the
+  prompt decisions land at their own lead, and gates 2-3 check the period's decisions only.
   python3 tests/test_plan_det.py ROUTE [--passes N] [--tokens T]          (in the image, no GPU; "PLAN DET: ALL PASS")"""
 import argparse
 import copy
@@ -40,7 +44,12 @@ ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--out", default="")
 ap.add_argument("--gate2", type=int, default=200)          # decision ticks checked against Residency._swaps_all
 ap.add_argument("--gate3", type=int, default=3000)         # decision ticks decided again with float scores
+ap.add_argument("--prompt", default="")                     # K31_RES_PROMPT: rows,pending,rounds,lead
+ap.add_argument("--chunk", type=int, default=0)             # prompt chunks of this many tokens
+ap.add_argument("--chunk-every", type=int, default=16)      # every this many calls
+ap.add_argument("--slow", type=float, default=1.0)          # station B's reads take this much longer
 a = ap.parse_args()
+PROMPT = tuple(int(x) for x in a.prompt.split(",")) if a.prompt else None
 fails = []
 
 
@@ -74,12 +83,15 @@ slots = np.array([int(hm.get(str(i), 0)) for i in moe])
 cw = np.array([float(cwf.get(str(i), 1.0)) for i in moe])
 owners = O.Owners(moe, 0.5)
 start = O.plan_start(owners, [rk[str(i)] for i in moe], slots)
-calls = []                                              # (conversation, first token) in replay order
+calls = []                                              # (conversation, first token, tokens) in replay order
 rng0 = np.random.default_rng(0)                         # the stream: one order for both stations
 for p in range(a.passes):
     for c in rng0.permutation(NW).tolist():
-        for t0 in range(0, T - a.step + 1, a.step):
-            calls.append((c, t0))
+        t0 = 0
+        while t0 + a.step <= T:
+            n = a.chunk if a.chunk and len(calls) % a.chunk_every == a.chunk_every - 1 and t0 + a.chunk <= T else a.step
+            calls.append((c, t0, n))
+            t0 += n
 print(f"[{a.role}] {Lm} MoE layers, {NW} conversations x {T} tokens, {len(calls)} calls (ticks) in {a.passes} passes; "
       f"slots {int(slots.sum())} per station; loaded in {time.time() - t_load:.1f} s", flush=True)
 
@@ -90,7 +102,13 @@ h3 = O.Plan(owners, start, a.promote * 2, cw, P=a.P, D=a.D, max_pending=a.flight
 h4 = O.Plan(owners, start, a.promote, cw, P=a.P, D=a.D, max_pending=a.flight + 1).hash()
 check("the plan hash covers the session's constants (the same configuration: equal; another rate or cap: different)",
       h1 == h2 and h3 != h1 and h4 != h1)
-table = O.decay_table(64)
+if PROMPT:
+    hp = O.Plan(owners, start, a.promote, cw, P=a.P, D=a.D, max_pending=a.flight, prompt=PROMPT).hash()
+    hp2 = O.Plan(owners, start, a.promote, cw, P=a.P, D=a.D, max_pending=a.flight,
+                 prompt=PROMPT[:1] + (PROMPT[1] + 1,) + PROMPT[2:]).hash()
+    check("the prompt budget is in the hash (on against off, and another pending cap: different)",
+          hp != h1 and hp2 != hp)
+table = O.decay_table(max(64, a.chunk))
 FL = np.arange(Lm, dtype=np.int64)[:, None, None] * O.E
 
 
@@ -98,8 +116,10 @@ def run(role_seed, idle_p, gate2=0, floats=0):
     """One station: the plan over the whole stream; returns per-tick decision hashes, full hashes every 64 ticks,
     the decisions, the realization's counters."""
     rng = np.random.default_rng(role_seed)
-    plan = O.Plan(owners, start, a.promote, cw, P=a.P, D=a.D, max_pending=a.flight)
+    plan = O.Plan(owners, start, a.promote, cw, P=a.P, D=a.D, max_pending=a.flight, prompt=PROMPT)
     score = np.zeros((Lm, O.E), dtype=np.int64)
+    big = False                                         # the previous forward was a prompt chunk
+    plead = []                                          # (decided tick, landing tick) of the prompt decisions
     fscore = np.zeros((Lm, O.E), dtype=np.float64) if floats else None
     lam = 2.0 ** (-1.0 / 32.0)
     prev = score.copy()                                 # the scores as of the tick before (the D2H ring)
@@ -118,17 +138,21 @@ def run(role_seed, idle_p, gate2=0, floats=0):
                                                         # difference's float gain against the largest, and alike
                                                         # above the tail (gains >= 1e-3 of the largest)
     t_run = time.time()
-    for k, (c, t0) in enumerate(calls):
+    for k, (c, t0, n) in enumerate(calls):
         while rng.random() < idle_p:                    # idle engine steps: no forward, no tick
             idle += 1
-        sc_in = prev if plan.need_scores() else None
+        sc_in = prev if plan.need_scores(big) else None
+        pbig = big and PROMPT is not None and plan.t > 0
+        period = plan.t > 0 and plan.t % plan.P == 0 and not pbig
         snap, fsnap = [], []
-        if gate2 and sc_in is not None and len(g2) < gate2:        # the state after the landings, before decisions
+        if gate2 and sc_in is not None and period and len(g2) < gate2:   # the state after the landings, before
             plan.on_decide = lambda pl, sc: snap.append((pl.members.copy(), pl.coming.copy(), pl.credit.copy(),
                                                          list(pl.pending), pl.tok))
-        elif floats and sc_in is not None and g3[0] < 2 * floats:  # gate 3: the same state, float scores
+        elif floats and sc_in is not None and period and g3[0] < 2 * floats:  # gate 3: the same state, float scores
             plan.on_decide = lambda pl, sc: fsnap.append(copy.deepcopy(pl))
-        out = plan.step(a.step, sc_in)
+        out = plan.step(n, sc_in, big=big)
+        if pbig:
+            plead += [(plan.t - 1, d[4]) for d in out["decided"]]
         plan.on_decide = None
         if snap:
             g2.append((snap[0], sc_in.copy(), [d for d in out["decided"]]))
@@ -180,8 +204,9 @@ def run(role_seed, idle_p, gate2=0, floats=0):
                             break
         for (u, j, e, v, land) in out["decided"]:
             decisions.append((plan.t - 1, u, j, e, v))
-            if u == me:                                 # this station reads its own entrants
-                reads[(j, e)] = plan.t - 1 + int(rng.integers(0, a.D + 13))
+            if u == me:                                 # this station reads its own entrants (B: --slow)
+                slow = a.slow if a.role == "B" else 1.0
+                reads[(j, e)] = plan.t - 1 + int(slow * rng.integers(0, a.D + 13))
                 due.append((land, j, e, v))
         if due:                                         # soft landing: at the planned tick, or the first tick after
             keep = []                                   # the read
@@ -200,9 +225,10 @@ def run(role_seed, idle_p, gate2=0, floats=0):
         if k % 64 == 63:
             full.append(plan.hash())
         # this tick's forward: the call's picks (unmasked, all accepted) into the scores, for the next decision
-        ids = IDS[:, c, t0:t0 + a.step]
-        w = W[:, c, t0:t0 + a.step]
-        np.right_shift(score * table[a.step], O.SCORE_BITS, out=score)
+        ids = IDS[:, c, t0:t0 + n]
+        w = W[:, c, t0:t0 + n]
+        np.right_shift(score * table[n], O.SCORE_BITS, out=score)
+        big = n >= (PROMPT[0] if PROMPT else 1 << 30)
         q = O.q_weights(w)
         ok = ids >= 0
         flat = (FL + ids.astype(np.int64))[ok]
@@ -210,11 +236,12 @@ def run(role_seed, idle_p, gate2=0, floats=0):
             np.int64).reshape(Lm, O.E)
         prev = score.copy()
         if floats:
-            fscore *= lam ** a.step
+            fscore *= lam ** n
             fscore += np.bincount(flat, weights=(w.astype(np.float64) ** 2)[ok], minlength=Lm * O.E).reshape(Lm, O.E)
             fprev = fscore.copy()
     return {"hashes": hashes, "full": np.array(full, dtype=np.uint64), "decisions": decisions, "late": late,
-            "idle": idle, "g2": g2, "g3": g3, "s": time.time() - t_run, "n": plan.n_decided}
+            "idle": idle, "g2": g2, "g3": g3, "s": time.time() - t_run, "n": plan.n_decided, "plead": plead,
+            "nprompt": plan.n_prompt}
 
 
 if a.out:                                               # (the subprocess: station B)
@@ -230,7 +257,9 @@ outB = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"plan-det-B-{os.getpid()}
 env = dict(os.environ, PYTHONHASHSEED="12345")
 pB = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), a.route, "--passes", str(a.passes),
                        "--tokens", str(a.tokens), "--role", "B", "--seed", "2", "--out", outB,
-                       "--P", str(a.P), "--D", str(a.D), "--promote", str(a.promote), "--flight", str(a.flight)],
+                       "--P", str(a.P), "--D", str(a.D), "--promote", str(a.promote), "--flight", str(a.flight),
+                       "--prompt", a.prompt, "--chunk", str(a.chunk), "--chunk-every", str(a.chunk_every),
+                       "--slow", str(a.slow)],
                       env=env)
 rA = run(1, 0.1, gate2=a.gate2, floats=a.gate3)
 print(f"[A] {len(calls)} ticks in {rA['s']:.1f} s; decided {rA['n']}; late landings {rA['late'][0]} "
@@ -251,6 +280,11 @@ check(f"two stations (two processes, other hash seeds, own read delays and idle 
       f"{len(B['dec'])}; A late {rA['late']}, B late {B['late'].tolist()}")
 check("the realizations differ (read delays, idle steps), the plan does not see them",
       rA["late"] != B["late"].tolist() or rA["idle"] != int(B["idle"]), f"A {rA['late']}, B {B['late'].tolist()}")
+if PROMPT:
+    pl = rA["plead"]
+    check(f"prompt decisions: {rA['nprompt']} ticks after a chunk decided ({len(pl)} swaps), each landing {PROMPT[3]} "
+          f"tick(s) after it", rA["nprompt"] > 0 and len(pl) > 0 and all(l2 - t1 == PROMPT[3] for t1, l2 in pl),
+          f"leads seen {sorted(set(l2 - t1 for t1, l2 in pl))[:5]}")
 os.unlink(outB)
 
 # 2. against Residency._swaps_all on the same scores and state

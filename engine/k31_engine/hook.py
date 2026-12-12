@@ -1653,6 +1653,8 @@ def _forward(self, hidden_states, topk_weights, topk_ids, shared_experts=None):
         _score_picks(st, topk_ids, topk_weights, T, picks, valid, psrc)
         if _RES and _RES[0].accepted and not capturing and st.idx == min(LAYERS) and not _prompt_ticks():
             _RES[0].eager_tokens += T        # prompt rows (all real tokens) earn promotion credit like accepted ones
+            _RES[0].eager_total = getattr(_RES[0], "eager_total", 0) + T   # (K31_RES_PROMPT: a forward's prompt rows,
+                                                                             # counted alike on both stations)
     nat_ids = None if own_plan else torch.where(valid & (native >= 0), native, -1)
     if capturing:                     # a graph-sized call past T > 16: one round in the layer's slot group
         v, e = score.topk(SLOTS)

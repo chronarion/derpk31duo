@@ -11,29 +11,35 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 
 | | one station, `default` | one station, `fast` | two stations |
 |---|---|---|---|
-| answering, one conversation (tokens per second) | 76 | 103 | 142 |
-| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 227 / 296 / 358 / 509 |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 5,744 / 6,116 |
-| distance from the official model while writing answers (KLD on 32 fixed texts; lower is closer) | 0.0418 | - | 0.0340 |
-| distance from the official model over six long texts of 32K tokens (KLD) | 0.0465 | - | 0.0502 |
-| GPQA Diamond, of 198 questions | 186.3 | 188 | 189 |
+| answering, one conversation (tokens per second) | 76 | 103 | 141 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 224 / 293 / 361 / 514 |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 6,228 / 6,089 |
+| GPQA Diamond, of 198 questions | 186.3 | 188 | 188 |
 
-Two stations stay closer to the official model than one station's `default` while writing answers (KLD 0.034
-against 0.042), and are about as close or slightly less close while reading long prompts: 0.050 against 0.047 over
-the six long texts, 0.075 against 0.060 on their rows read as part of a prompt, and 0.030 against 0.036 on their rows
-produced one at a time.
+| distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations |
+|---|---|---|
+| writing answers (32 fixed texts) | 0.0418 | 0.0346 |
+| six long texts of 32K tokens | 0.0465 | 0.0377 |
+| of these, the rows read as part of a prompt | 0.0599 | 0.0496 |
+| of these, the rows produced one at a time | 0.0356 | 0.0280 |
 
-The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README). The one-station KLD is
-derpk31pro 1.9's `default` on one of the two stations alone, on 2026-12-12, with the same harness, texts and prompts as
-the two-station KLD. The two-station numbers come from the release panels: answering, GPQA Diamond and the KLD from
-1.0's of 2026-12-11, the prompts from 1.1's of 2026-12-12, with images on. lil-bench ran through the service (30-second
-cells at temperature 1, the mean of two runs; prompts timed to their first token, read right after the start), GPQA
-Diamond at the model card's settings with 8 questions at a time, and the KLD with derpk31pro's harness. With images on,
-1.1's panel measured the others again: answering within 2% of 1.0 at every count, GPQA Diamond 189, KLD 0.0345 and
-0.0507. A 32K prompt read right after other long prompts went at 6,251 tokens per second. Failover capacity, from 1.0's
-panel: after one station's engine was stopped, the other one alone answered at 110 / 181 / 269 / 397 tokens per second
-with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the experts from its drive as they were needed;
-this is not a one-station comparison, and the KLD was not measured while alone.
+Two stations are closer to the official model than one station's `default`: while writing answers, and since 1.2 also
+over long texts, including the rows read as part of a prompt. 1.2 gets there by moving the experts a long prompt needs
+into GPU memory while the prompt is being read. Prompt speed stays about where it was: right after a start, 6,228 /
+6,089 tokens per second at 32K / 128K (1.1: 5,744 / 6,116); after other long prompts, 6,053 / 5,920, about 3% slower
+than 1.1's 6,251 / 6,128. The experts being read in take 0.7 GiB more of each station's GPU memory than in 1.1 (10.8
+GiB stay free at rest, against 11.5); the room for keys and values is unchanged. With eight long prompts read at once,
+at least 4.6 GiB stayed free.
+
+The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README). Both KLD columns come from
+derpk31pro's KLD harness with the same texts and prompts, on 2026-12-12: one of the two stations alone with derpk31pro
+1.9, and both stations with derpk31duo 1.2. The two-station numbers are 1.2's release panel's, of 2026-12-12, with
+images on: lil-bench through the service (30-second cells at temperature 1, the mean of two runs; prompts timed to
+their first token, read right after the start), GPQA Diamond at the model card's settings with 8 questions at a time.
+Failover capacity, from 1.0's panel (2026-12-11): after one station's engine was stopped, the other one alone answered
+at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the
+experts from its drive as they were needed; this is not a one-station comparison, and the KLD was not measured while
+alone.
 
 Older one-station KLD readings, from other trees: 0.0452 for `default` and 0.0896 for `fast` in derpk31pro 1.8's README
 (its own harness, 2026-11-21); 0.041 and 0.071-0.073 with this harness on 2026-12-09.
@@ -108,14 +114,15 @@ linked image once and gives both stations the same bytes. In 1.1's release panel
 different kinds were all read right, and so were eight large ones (4,000 by 3,000 pixels) sent at once. Answers to text
 come as fast with images on as without (on 2026-12-11 the same three answers took 19.22 s and 19.23 s). That day the
 vision tower and the images waiting for their step used 1.32 GiB a station, out of 2 GiB set aside from the room for
-keys and values (about 47,700 of its 524,288 tokens). `VISION=0` in `pair.env` turns images off and gives that room back
+keys and values (469,099 tokens of room instead of 524,288). `VISION=0` in `pair.env` turns images off and gives that room back
 ([the settings](docs/configuration.md#images-vision-on-by-default)).
 
 ## How it works
 
 **Sharded dynamic expert caching across machines, with coordination-free cache decisions.** Each station owns half of
 the experts and keeps the ones in use in its GPU memory. Which ones those are changes as the conversations go on, and
-both stations decide each change alike from the routing they both computed, without a message about it.
+both stations decide each change alike from the routing they both computed, without a message about it. While a long
+prompt is read, they decide after each piece of it too, and the experts it needs start arriving within the piece.
 
 **Each station computes half of the heavy parts.** Kimi K3.1 Pro is a mixture of experts: at each of its 92 expert
 layers, a token is worked on by 16 of 896 small networks. Each expert belongs to one of the two stations. Both run the
@@ -139,11 +146,11 @@ speed: it reads the conversations under way again, and their answers continue wh
 differ, the same happens on one station, and the two start together again once those answers are done. No word computed
 from a broken step is ever sent.
 
-**Several conversations.** Up to eight run at once, each on both stations, sharing room for 524,288 tokens of
-context in GPU memory. A step guesses a few words ahead of each answer and checks the guesses; the more answers at
+**Several conversations.** Up to eight run at once, each on both stations, sharing room for 469,099 tokens of
+context in GPU memory (524,288 with images off). A step guesses a few words ahead of each answer and checks the guesses; the more answers at
 once, the fewer guesses for each, since wrong ones cost the most then. While a long prompt is being read, the others
-keep answering: each piece of the prompt is followed by 16 steps of answers. That leaves the prompt about 63% of its
-speed and the answers about 30% of theirs (a 25,000-token prompt beside three answers).
+keep answering: each piece of the prompt is followed by 16 steps of answers. That leaves the prompt about 58% of its
+speed and the answers about 37% of theirs (a 25,000-token prompt beside three answers, in 1.2's panel).
 
 [docs/sharding-attempts.md](docs/sharding-attempts.md) lists every way we tried to split the model between the two
 stations, what each gave, and why it stayed or went.
@@ -186,7 +193,7 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_LS_TIMEOUT_MS` | 1000 | how long a step waits for the other station before going on alone, in milliseconds |
 | `K31_LS_DECODE_BETWEEN` | 16 | steps of answers between two pieces of a prompt |
 | `MAX_SEQS` | 8 | conversations at once |
-| `VISION` | 1 | images in requests; `0`: text only, with about 47,700 more tokens of room for keys and values |
+| `VISION` | 1 | images in requests; `0`: text only, with 524,288 tokens of room for keys and values instead of 469,099 |
 
 </details>
 

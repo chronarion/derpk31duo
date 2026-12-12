@@ -158,6 +158,38 @@ PLAN_FLIGHT = int(os.environ.get("K31_RES_PLAN_FLIGHT", "48") or 48)
 # scores, the plan hash after it), logged in one line per residency log interval, so two stations' logs show the first
 # tick whose inputs differ
 PLAN_TRACE = os.environ.get("K31_RES_PLAN_TRACE", "0") == "1"
+# K31_RES_PROMPT=1 (start-up, off by default; with K31_RES_PLAN): the plan also decides at the tick after every forward
+# that read at least K31_RES_PROMPT_ROWS (512) prompt rows, with its own budget: K31_RES_PROMPT_FLIGHT (768) swaps pending
+# per universe, K31_RES_PROMPT_ROUNDS (10) per layer, landing K31_RES_PROMPT_LEAD (1) tick later (owner.Plan's prompt;
+# all four in the plan hash). Both stations count the same prompt rows per forward (hook: eager_total), so they decide
+# alike. With it the tick that decides waits for the previous forward's scores before it lands what is due, so a swap
+# decided after chunk k is read during chunk k + 1 and lands for chunk k + 2 (window PT1, 12-12: without it the exact
+# tier stayed at 27% of a long prompt's routing weight where one station's in-chunk ticks reach 46%). Its reads need
+# their own landing buffers: K31_PROMOTE_FLIGHT of at least K31_RES_PROMPT_FLIGHT, with K31_MERGE_CPU=1 (no HBM buffers).
+RES_PROMPT = os.environ.get("K31_RES_PROMPT", "0") == "1"
+# K31_RES_PROMPT_SUB (MoE layers, default 8; 0 = off; with K31_RES_PROMPT): inside a prompt forward, a realization-only
+# sub-tick every that many MoE layers (det_prompt_sub, from prompt_path._tick): it lands the promotions due by this forward
+# whose reads are done, frees their buffers and starts the plan's waiting swaps, so the HBM buffers are used several times
+# a chunk (window PB1, 12-12: realized at the forward ticks alone, a prompt landed ~24-96 promotions a chunk). It decides
+# nothing: the plan, and so the plan word, is the same on both stations whatever lands where.
+PROMPT_SUB = int(os.environ.get("K31_RES_PROMPT_SUB", "8") or 0) if RES_PROMPT else 0
+# K31_RES_PROMPT_SAME=1 (start-up, with K31_RES_PROMPT_SUB; off by default): a swap a sub-tick starts may land at a later
+# sub-tick of the same forward (its landing floor is this forward's tick, not the next one), so a buffer can serve several
+# promotions a chunk (window PB2, 12-12: without it each of the 96 buffers landed one promotion a chunk). Why the stations
+# still agree: decisions are made only at the forward ticks, by owner.Plan, from the previous forward's scores and the
+# per-forward prompt rows, which both stations hold bit for bit; det_prompt_sub calls no Plan method, and _plan_start_waiting
+# only reads the plan's members and coming sets (_plan_stray) and writes this station's own state (its waiting swaps, rows,
+# maps, jobs). The plan hash covers the plan's state alone, so where, when or whether a station lands a swap changes only
+# the precision of its own partial sums, never the plan word.
+# K31_RES_PROMPT_LAG (sub-ticks, default 1): how many sub-ticks the host may run ahead of the GPU in a prompt forward
+# (each sub-tick first waits for the GPU to pass the sub-tick LAG before it): with sub-ticks every 4 layers, 2 keeps the
+# 8-layer lead of sub-ticks every 8 with 1.
+PROMPT_SAME = RES_PROMPT and os.environ.get("K31_RES_PROMPT_SAME", "0") == "1"
+PROMPT_LAG = max(1, int(os.environ.get("K31_RES_PROMPT_LAG", "1") or 1))
+PROMPT_PLAN = (int(os.environ.get("K31_RES_PROMPT_ROWS", "512") or 512),
+               int(os.environ.get("K31_RES_PROMPT_FLIGHT", "768") or 768),
+               int(os.environ.get("K31_RES_PROMPT_ROUNDS", "10") or 10),
+               int(os.environ.get("K31_RES_PROMPT_LEAD", "1") or 1))
 _FP_MUL = None
 
 
@@ -173,6 +205,8 @@ def _fingerprint(a) -> int:
     return (h ^ (h >> 32)) & 0xFFFFFFFF
 if PLAN and DET is None:
     raise RuntimeError("K31_RES_PLAN=1 needs K31_RES_DET=P,D (the plan decides every P-th forward, lands at +D)")
+if RES_PROMPT and not PLAN:
+    raise RuntimeError("K31_RES_PROMPT=1 needs K31_RES_PLAN=1 (the plan's decisions at the prompt chunks' ticks)")
 
 
 def _last(upd: list) -> list:
@@ -401,6 +435,9 @@ class Residency:
         self.acc_seen = 0
         self.n_acc = 0
         self.eager_tokens = 0              # rows of eager rounds (prompt chunks) since the last credit
+        self.eager_total = 0               # (K31_RES_PROMPT) prompt rows since the start, never reset: per forward below
+        self.eager_mark = 0
+        self.fwd_rows_prev = 0             # the previous forward's prompt rows, at a tick
         self.row_map = torch.stack([st.row_map for st in self.st])          # one pooled row map: one write per tick
         for j, st in enumerate(self.st):
             st.score, st.stats, st.row_map = self.score[j], self.stats[j], self.row_map[j]
@@ -420,6 +457,9 @@ class Residency:
         self.ring_tail = 0                 # oldest copy not yet read
         self.side = torch.cuda.Stream(dev)
         self.rstream, self.tick_ev = None, None          # K31_RES_STREAM
+        self.sub_ev = None                               # K31_RES_PROMPT_SUB: the previous sub-tick's point on main
+        self.sub_evs = []                                # (K31_RES_PROMPT_LAG: this forward's sub-tick points)
+        self.n_sub = self.n_sub_land = 0
         if RES_STREAM:
             _install_join(self)
         self.credit = np.zeros(n)
@@ -1023,7 +1063,13 @@ class Residency:
         if MAX_FLIGHT < PLAN_FLIGHT:
             raise RuntimeError(f"K31_RES_PLAN: K31_PROMOTE_FLIGHT={MAX_FLIGHT} read buffers for a plan of {PLAN_FLIGHT} "
                                f"pending swaps (K31_RES_PLAN_FLIGHT): give the station at least as many")
-        self.plan = _ow.Plan(owners, start, self.P, self.cw, P=DET[0], D=DET[1], max_pending=PLAN_FLIGHT)
+        self.plan = _ow.Plan(owners, start, self.P, self.cw, P=DET[0], D=DET[1], max_pending=PLAN_FLIGHT,
+                             prompt=PROMPT_PLAN if RES_PROMPT else None)
+        if RES_PROMPT:
+            _LOG(f"K31_RES_PROMPT: the plan also decides after every forward of {PROMPT_PLAN[0]} prompt rows or more: "
+                 f"{PROMPT_PLAN[1]} swaps pending per universe, {PROMPT_PLAN[2]} rounds per layer, landing {PROMPT_PLAN[3]} "
+                 f"tick(s) later; {MAX_FLIGHT} read slots{' (K31_MERGE_CPU: no HBM buffers)' if self.cpu_merge else ''}"
+                 f"{'' if MAX_FLIGHT >= PROMPT_PLAN[1] else ': fewer than the budget, the rest wait'}")
         self.me = me
         self.plan_wait, self.plan_late = [], {}
         self.n_late, self.ticks_late = [0, 0, 0], [0, 0, 0]
@@ -1138,6 +1184,98 @@ class Residency:
         return sorted((k for k, a in self.det_apply.items() if a <= S),
                       key=lambda k: (self._DET_ORDER[k[0]], self.plan_late.get(k, S), k[1:]))
 
+    def det_prompt_sub(self, layer: int, first_layer: int) -> int:
+        """K31_RES_PROMPT_SUB: a realization-only sub-tick inside a prompt forward (prompt_path._tick, every PROMPT_SUB MoE
+        layers; nothing while a graph is captured). The host first waits for the GPU to pass the previous sub-tick, so a
+        forward's sub-ticks follow the GPU through the chunk and reads have time to finish; then the promotions due by
+        this forward (det_apply <= det_step, the tick it ends with) whose reads are done land: merges and map writes on
+        the residency stream after the layers queued so far, and this forward's later layers wait for them. Their
+        buffers return to the pool and the plan's waiting swaps start. No decision, no plan step: the plan stays alike.
+        Returns the number landed."""
+        if DET is None or PROMPT_SUB <= 0 or getattr(self, "plan", None) is None:
+            return 0
+        if (layer - first_layer) % PROMPT_SUB != PROMPT_SUB - 1 or torch.cuda.is_current_stream_capturing():
+            return 0
+        main = torch.cuda.current_stream(self.dev)
+        evs = getattr(self, "sub_evs", None)
+        if evs is None:
+            evs = self.sub_evs = []
+        if len(evs) >= PROMPT_LAG:
+            evs[-PROMPT_LAG].synchronize()                           # the GPU has passed the sub-tick LAG before this one
+        self.sub_ev = torch.cuda.Event()
+        self.sub_ev.record(main)
+        evs.append(self.sub_ev)
+        del evs[:-PROMPT_LAG]
+        S = self.det_step                                            # this forward's tick (it ends with it)
+        started = getattr(self, "sub_started", None)                 # (j, row) -> the forward a sub-tick started its read in
+        if started is None:
+            started = self.sub_started = {}
+        gs = main
+        if RES_STREAM:
+            if self.rstream is None:
+                self.rstream = torch.cuda.Stream(self.dev)
+            gs = self.rstream
+            gs.wait_stream(main)
+        upd, merged, bupd, band_upd, wb_issue = [], [], [], [], []
+        landed = 0
+        for k in self._due(S):
+            if k[0] != 1 or not self._read_done(k, None):        # (promotions whose reads are done; the rest at the tick)
+                continue
+            del self.det_apply[k]
+            if started.pop((k[1], k[2]), -1) == S:                   # read and landed inside this forward (SAME)
+                self.n_sub_same = getattr(self, "n_sub_same", 0) + 1
+            if k in self.plan_late:
+                self.n_late[0] += 1
+                self.ticks_late[0] += S - self.plan_late.pop(k)
+            self._det_land_promo(k[1], k[2], gs, merged, upd, bupd, band_upd, wb_issue)
+            landed += 1
+        if merged:
+            ev = torch.cuda.Event()
+            ev.record(gs)
+            for buf in merged:
+                self.buf_ev[buf] = ev
+                self.free.append(buf)
+        jobs = []
+        self._plan_start_waiting(jobs, S - 1 if PROMPT_SAME else S)  # (K31_RES_PROMPT_SAME: may land in this forward)
+        upd, bupd, band_upd = _last(upd), _last(bupd), _last(band_upd)
+        if bupd:
+            with torch.cuda.stream(gs):
+                self._write(self.bank_map, bupd, gs)
+                if self.bank_map_wing is not None:
+                    self._write(self.bank_map_wing, [(j, e, -1 if self.wing_mask[j, e] else v) for j, e, v in bupd], gs)
+        if wb_issue:
+            ev_u = torch.cuda.Event()
+            ev_u.record(gs)
+            self._wb_start(ev_u, wb_issue)
+            for j, _v, wslot, _wb, _st in wb_issue:
+                self.det_apply[(3, j, wslot)] = S + DET[1]
+        if upd:
+            with torch.cuda.stream(gs):
+                self._write(self.row_map, upd, gs)
+        if band_upd:
+            with torch.cuda.stream(gs):
+                self._write(self.band_map, band_upd, gs)
+        if gs is not main and (landed or jobs):
+            ev = torch.cuda.Event()
+            ev.record(gs)
+            main.wait_event(ev)                                      # this forward's later layers read the new maps
+            self.tick_ev = ev
+        free = self._row_free(gs) if jobs else None
+        for job in jobs:
+            j, e_in, row, v_out = job[:4]
+            buf = self.free.pop()
+            bslot = int(self.bank_slot[j, e_in]) if self.G else -1
+            if bslot >= 0 and self.bank_busy[j, bslot]:
+                bslot = -1
+            if bslot >= 0:
+                self.bank_ref[j, bslot] += 1
+            self.flight[(j, row)] = (e_in, self.pool.submit(self._job, j, e_in, buf, bslot, row, free), buf, bslot, v_out)
+            self.det_apply[(1, j, row)] = job[4] if len(job) > 4 else S + DET[1]
+            started[(j, row)] = S
+        self.n_sub += 1
+        self.n_sub_land += landed
+        return landed
+
     def _tick_det(self, tokens: int) -> None:
         """K31_RES_DET's tick (see DET): lands the jobs due at this tick in a fixed order (waiting for them if they are
         not done), decides at every P-th tick from the previous tick's scores, and copies this tick's scores. The
@@ -1145,9 +1283,22 @@ class Residency:
         P, D = DET
         S = self.det_step
         self.det_step += 1
+        self.sub_ev = None                                           # (K31_RES_PROMPT_SUB: the next forward's own chain)
+        self.sub_evs = []
         if not hasattr(self, "sect"):
             self.sect, self.sect_log = {}, {}
         t = time.perf_counter()
+        # K31_RES_PROMPT: this forward's prompt rows (counted alike on both stations); the decision at this tick reads the
+        # previous forward's scores, so it is a prompt decision when that forward read a prompt chunk
+        tot = getattr(self, "eager_total", 0)                        # (getattr: objects the tests build by hand)
+        rows_now = tot - getattr(self, "eager_mark", 0)
+        self.eager_mark = tot
+        big = RES_PROMPT and S > 0 and getattr(self, "fwd_rows_prev", 0) >= PROMPT_PLAN[0]
+        self.fwd_rows_prev = rows_now
+        if RES_PROMPT and S > 0 and (S % P == 0 or big):
+            prev = (S - 1) % RING                                    # (wait for the scores first: the reads started at
+            if self.det_ring_step[prev] == S - 1 and self.ring_ev[prev] is not None:   # the last decision are then done
+                self.ring_ev[prev].synchronize()                     # and land now, for the forward after this one)
         main = torch.cuda.current_stream(self.dev)
         gs = main
         if RES_STREAM:
@@ -1195,10 +1346,10 @@ class Residency:
         if PLAN:
             if self.plan.t != S:
                 raise RuntimeError(f"K31_RES_PLAN: the plan is at tick {self.plan.t}, the residency at {S}")
-            if not (S > 0 and S % P == 0):
+            if not (S > 0 and (S % P == 0 or big)):
                 self.plan.step(0, None)                          # the plan's landings (bookkeeping only)
             self._plan_start_waiting(jobs, S)                    # swaps that waited for their victim's row
-        if S > 0 and S % P == 0:
+        if S > 0 and (S % P == 0 or big):
             prev = (S - 1) % RING
             scores = None
             if self.det_ring_step[prev] == S - 1 and self.ring_ev[prev] is not None:
@@ -1218,7 +1369,7 @@ class Residency:
             if PLAN:                                                 # both universes decide; this station
                 if scores is None:                                   # realizes its own
                     raise RuntimeError(f"K31_RES_PLAN: no scores for the decision at tick {S}")
-                out = self.plan.step(ntok, scores)
+                out = self.plan.step(ntok, scores, big=big)
                 if PLAN_TRACE:
                     self.plan_trace.append(f"{S}/{ntok}/{_fingerprint(scores):08x}/{self.plan.last_hash & 0xFFFFFFFF:08x}")
                 self.plan_wait += [(j, e, v, land) for (u, j, e, v, land) in out["decided"] if u == self.me]
@@ -1924,6 +2075,13 @@ class Residency:
                     f"{len(self.plan_wait)} waiting for a victim's row or a buffer "
                     f"({self.n_plan_wait} waits), {self.n_plan_net} undone before their read, {self.n_plan_drop} dropped; "
                     f"hash {pl.last_hash:016x}")
+            if PROMPT_SUB > 0:                                       # K31_RES_PROMPT_SUB's sub-ticks since the last line
+                ns, nl, nsame = self.n_sub, self.n_sub_land, getattr(self, "n_sub_same", 0)
+                msg += (f", {ns - getattr(self, 'n_sub_log', 0)} prompt sub-ticks (every {PROMPT_SUB} MoE layers, the host "
+                        f"up to {PROMPT_LAG} ahead) landed {nl - getattr(self, 'n_sub_land_log', 0)} promotions, "
+                        f"{nsame - getattr(self, 'n_sub_same_log', 0)} of them read in the same forward"
+                        f"{' (K31_RES_PROMPT_SAME)' if PROMPT_SAME else ''}")
+                self.n_sub_log, self.n_sub_land_log, self.n_sub_same_log = ns, nl, nsame
             if len(self.plan_wait) > PLAN_FLIGHT:
                 msg += (f", WARNING: {len(self.plan_wait)} swaps behind the plan (the oldest was to land "
                         f"{pl.t - self.plan_wait[0][3]} ticks ago): this station's drive cannot keep up with "
