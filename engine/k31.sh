@@ -1,0 +1,423 @@
+#!/bin/bash
+# derpk31pro: serve Kimi K3.1 Pro on a DGX Station GB300 (+ RTX PRO 6000) with vLLM (kimi-k31 image) and the
+# k31_engine MegaMoE hook.
+#   k31.sh up [PROFILE]     start (PROFILE = profiles/PROFILE.env, default: default)
+#   k31.sh down | status | logs [N]
+#   k31.sh port [PROFILE]   print HOST:PORT, where `up` with the same settings would listen (starts nothing)
+# Paths and GPUs come from ../config.env (copy config.example.env and edit it) or the environment. The served model is
+# a stripped checkpoint (MODEL, no routed experts); the engine reads the resident experts from the official checkpoint
+# (NATIVE) and the 2-bit records from the record store (HI2_DIR, store/build_store.py).
+set -u
+D=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$D/.." && pwd)
+# Settings passed in the environment win over config.env and the profile for the variables in this list (snapshot
+# before sourcing, re-applied after); any other variable that config.env or the profile sets beats the environment
+# (`k31.sh port` prints where a server would listen)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER)=' || true)
+[ -f "$REPO/config.env" ] && . "$REPO/config.env"
+[ -f "$REPO/config.local.env" ] && . "$REPO/config.local.env"     # (one station's own settings, after the shared ones)
+PROFILE=${2:-default}
+[ -f "$D/profiles/$PROFILE.env" ] && . "$D/profiles/$PROFILE.env"
+eval "$_caller"
+# K31_POLICY (a container path, /engine/...; from the environment or the profile): its optional "env" object sets global
+# knobs that are not set yet (the environment and the profile win)
+if [ -n "${K31_POLICY:-}" ] && [ "${1:-}" = up ]; then
+  _pf=${K31_POLICY/#\/engine/$D}
+  [ -f "$_pf" ] || { echo "K31_POLICY $K31_POLICY: no file $_pf"; exit 1; }
+  _pe=$(python3 -I -c 'import json, os, shlex, sys
+cfg = json.load(open(sys.argv[1]))
+for k, v in cfg.get("env", {}).items():
+    if k not in os.environ:
+        print(f"export {k}={shlex.quote(str(v))}")' "$_pf") || { echo "K31_POLICY $_pf: unreadable"; exit 1; }
+  eval "$_pe"
+fi
+# K31_LATE=1 (the late tier, k31_engine/latetier.py; off by default) posts its jobs to the Grace pool: it implies
+# K31_POOL=1 and the pool's core layout below
+case "${K31_LATE:-0}" in ""|0) ;; *) export K31_POOL=1 ;; esac
+# K31_POOL=1 (the Grace pool, k31_engine/cpupool.py; off by default): the engine container also holds the pool's
+# cores (POOL_CPUS, default 0-71; the pool takes K31_POOL_CORE0.. = 24-71), the engine's own threads move to
+# K31_POOL_HOST_CPUS (0-21) and the band sidecar to BAND_CPUS (22-23)
+if [ "${K31_POOL:-0}" = 1 ]; then
+  CPUS=${POOL_CPUS:-0-71}
+  BAND_CPUS=${BAND_CPUS:-22-23}
+  export K31_POOL_HOST_CPUS=${K31_POOL_HOST_CPUS:-0-21}
+fi
+IMG=${IMG:-vllm/vllm-openai:kimi-k31}
+MODEL=${MODEL:?set MODEL (the stripped checkpoint, store/run_kstrip.sh) in config.env}
+# K31_EXACT_SRC=store: the resident experts' exact rows come from the record store's hi2 + lo2 records instead of the
+# official checkpoint, which then need not be on this station (NATIVE may be unset); native (the default) reads NATIVE
+K31_EXACT_SRC=${K31_EXACT_SRC:-native}
+case "$K31_EXACT_SRC" in
+  native) NATIVE=${NATIVE:?set NATIVE (the official moonshotai/Kimi-K3.1-Pro checkpoint) in config.env, or K31_EXACT_SRC=store} ;;
+  store) NATIVE=${NATIVE:-}; export K31_EXACT_SRC ;;
+  *) echo "K31_EXACT_SRC=$K31_EXACT_SRC: native (the official checkpoint) or store (the record store's hi2 + lo2 records)"; exit 1 ;;
+esac
+DRAFT=${DRAFT:-}
+HI2_DIR=${HI2_DIR:?set HI2_DIR (the record store, store/build_store.py) in config.env}
+STATE=${STATE:-$REPO/state}
+KLD_DIR=${KLD_DIR:-$STATE/kld}                     # the KLD harness's references and exact-KL outputs (/kl)
+MEANS_DIR=${MEANS_DIR:-}                           # the cut picks' mean tables (/means; K31_CUT_MEAN=/means)
+RUN_AS=${RUN_AS:-$(id -u):$(id -g)}
+gpu_uuid() { nvidia-smi --query-gpu=uuid,name --format=csv,noheader 2>/dev/null | awk -F', ' -v pat="$1" 'index($2, pat) {print $1; exit}'; }
+GB=${GB:-$(gpu_uuid GB300)}
+[ -n "$GB" ] || { echo "no GB300 found (nvidia-smi); set GB to its UUID"; exit 1; }
+PORT=${PORT:-8113}
+# K31_V_* (k31_engine/vstub.py): timing-only switches for test servers, whose outputs are wrong: refused on port 8113
+# and on any host but 127.0.0.1
+_vsw=$(env | grep -oE "^K31_V_[A-Z0-9_]*=." | cut -d= -f1 | tr '\n' ' ')
+if [ -n "$_vsw" ] && [ "${1:-}" = up ] && { [ "$PORT" = 8113 ] || [ "${HOST:-127.0.0.1}" != 127.0.0.1 ]; }; then
+  echo "timing-only switches (${_vsw% }) refused on port $PORT, host ${HOST:-127.0.0.1}: test servers only (another port, HOST=127.0.0.1)"
+  exit 1
+fi
+# K31_DUO_SHARED / K31_DUO_WING (k31_engine/duo.py): work on the other station, test switches as well: refused on port
+# 8113; the container gets both RDMA devices, the duo's build (build/duo at /duo) and its Python bindings (/duo-src)
+DUO_ARGS=""
+# K31_LS=A|B (k31_engine/lockstep.py, the sharded lockstep's MoE exchange): the same mounts, the same refusal
+if { [ "${K31_DUO_SHARED:-0}" != 0 ] || [ "${K31_DUO_WING:-0}" != 0 ] || [ -n "${K31_LS:-}" ]; } && [ "${1:-}" = up ]; then
+  [ "$PORT" = 8113 ] && { echo "K31_DUO_SHARED / K31_DUO_WING refused on port 8113: test servers only"; exit 1; }
+  [ -e "$REPO/build/duo/libduolink.so" ] && [ -e "$REPO/build/duo/libduok.so" ] || { echo "K31_DUO_SHARED: build/duo is not built (duo/build.sh)"; exit 1; }
+  for _u in /dev/infiniband/uverbs*; do [ -e "$_u" ] && DUO_ARGS="$DUO_ARGS --device $_u"; done
+  [ -n "$DUO_ARGS" ] || { echo "no /dev/infiniband/uverbs*: this host has no RDMA network device (or its driver is not loaded)"; exit 1; }
+  DUO_ARGS="$DUO_ARGS -v $REPO/build/duo:/duo:ro -v $REPO/duo:/duo-src:ro"
+fi
+# K31_LS_EAGER=1: a K31_LS engine loads every kernel at start (CUDA_MODULE_LOADING=EAGER; default 0: at first launch, CUDA's
+# default): a first launch mid-forward loads the kernel then, and a load can wait for all work queued on the GPU, the
+# exchange's receives included, which wait for the peer (one test thread launching both stations deadlocked that way;
+# two engines stall mid-forward). Kernels compiled while serving (Triton, DeepGEMM) still load when compiled. Costs a
+# longer start-up (UT7: the image's libraries still loading after 10 min, against 12 s lazily), so it is off by default;
+# lockstep.py logs both stations' mode at the rendezvous.
+[ -n "${K31_LS:-}" ] && [ "${K31_LS_EAGER:-0}" = 1 ] && DUO_ARGS="$DUO_ARGS -e CUDA_MODULE_LOADING=EAGER"
+# K31_LS_DD=1|2 (Data Direct: duo/duolink.cc registers GPU memory through the ConnectX-8's Data Direct function, 1 with
+# a fallback to plain dma-buf, 2 without): mlx5dv_reg_dmabuf_mr's Data Direct flag needs rdma-core 54+ (the hosts' 58;
+# the image has 50), so the host's libibverbs and libmlx5 go in read-only at /hostrdma, first on LD_LIBRARY_PATH (the
+# image's own entries kept after it), the provider under the name the host's libibverbs looks for, and the host's
+# driver list (mlx5 only: the image's lists 16 providers the host's libibverbs would warn about)
+if [ -n "${K31_LS:-}" ] && [ "${K31_LS_DD:-0}" != 0 ] && [ "${1:-}" = up ]; then
+  _rl=/usr/lib/aarch64-linux-gnu
+  _vb=$(readlink -f $_rl/libibverbs.so.1); _m5=$(readlink -f $_rl/libmlx5.so.1)
+  _pv=$(ls $_rl/libibverbs/libmlx5-rdmav*.so 2> /dev/null | head -1)
+  if [ -f "$_vb" ] && [ -f "$_m5" ] && [ -n "$_pv" ]; then
+    _ild=$(docker image inspect "${IMG:-vllm/vllm-openai:kimi-k31}" --format '{{range .Config.Env}}{{println .}}{{end}}' 2> /dev/null | grep '^LD_LIBRARY_PATH=' | cut -d= -f2-)
+    DUO_ARGS="$DUO_ARGS -v $_vb:/hostrdma/libibverbs.so.1:ro -v $_m5:/hostrdma/libmlx5.so.1:ro -v $_m5:/hostrdma/$(basename $_pv):ro -v /etc/libibverbs.d:/etc/libibverbs.d:ro -e LD_LIBRARY_PATH=/hostrdma${_ild:+:$_ild}"
+  elif [ "$K31_LS_DD" = 1 ]; then
+    echo "[k31] K31_LS_DD: no rdma-core on this host (libibverbs, libmlx5 and its provider): the plain path to GPU memory"
+    export K31_LS_DD=0
+  else
+    echo "K31_LS_DD: the host's rdma-core (libibverbs, libmlx5 and its provider) not found"; exit 1
+  fi
+fi
+NAME=${NAME:-derpk31pro}
+# where this script itself reaches the server: HOST, unless it listens everywhere
+case "${HOST:-}" in ""|0.0.0.0|127.0.0.1) HERE=127.0.0.1;; *) HERE=$HOST;; esac
+MAXLEN=${MAXLEN:-65536}
+log() { echo "[k31 $(date +%T)] $*"; }
+# KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
+# SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
+# read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
+# that leaves 20 GiB of host memory available (K31_KV_HOST_RESERVE_GB) and fits the engine's memory limit, up to 44 GiB
+# (K31_KV_HOST_AUTO_GB); under 20 GiB (K31_KV_HOST_MIN_GB) it stays off. The limit (MEM_LIMIT) grows by at most that
+# much, and never past the host's memory. KV_HOST_GB=N: exactly N GiB (the start stops with a plain message if it
+# does not fit). KV_HOST_GB=0 or empty: off. The store moves blocks of 16,384 tokens (585.7 MiB with the profiles'
+# drafter). A restart empties it.
+MEMINFO=${MEMINFO:-/proc/meminfo}        # (tests point it at a file of their own)
+mem_bytes() {    # a docker memory size (420g, 512m, 1t, bytes) in bytes; nothing if it is not one
+  local v=${1,,} n u
+  n=${v%%[!0-9]*}; u=${v#"$n"}
+  [ -n "$n" ] || return 1
+  case "$u" in ""|b) echo $n;; k|kb) echo $((n << 10));; m|mb) echo $((n << 20));; g|gb) echo $((n << 30));;
+    t|tb) echo $((n << 40));; *) return 1;; esac
+}
+meminfo_kb() { awk -v k="$1:" '$1 == k {print $2; exit}' "$MEMINFO" 2>/dev/null; }
+# RTX band (K31_BAND_N > 0): a sidecar container on the RTX PRO 6000 holds K31_BAND_N 2-bit records per layer (the
+# experts ranked K31_HBM .. K31_HBM + N - 1 by K31_RANK) and serves the engine's band calls through a /dev/shm mailbox
+RTX=${RTX:-$(gpu_uuid "RTX PRO 6000")}
+SIDECAR_BUILD=${SIDECAR_BUILD:-$REPO/build/sidecar}   # build.sh writes the sidecar's libraries here
+BAND_SEG=${BAND_SEG:-/dev/shm/k31band}
+[ "${K31_BAND_N:-0}" -gt 0 ] && export K31_BAND=$BAND_SEG
+
+band_down() {
+  if docker inspect $NAME-band >/dev/null 2>&1; then
+    docker stop -t 60 $NAME-band >/dev/null 2>&1
+    mkdir -p $STATE/logs; docker logs $NAME-band > $STATE/logs/$NAME-band-$(date +%Y%m%d-%H%M%S).log 2>&1
+    docker rm -f $NAME-band >/dev/null 2>&1
+    log "band sidecar down"
+  fi
+}
+
+band_up() {
+  [ "${K31_BAND_N:-0}" -gt 0 ] || return 0
+  band_down
+  [ -n "$RTX" ] || { log "no RTX PRO 6000 found (nvidia-smi); set RTX to its UUID or K31_BAND_N=0"; return 1; }
+  mkdir -p $STATE/band-home
+  log "starting the RTX band sidecar: $K31_BAND_N records per layer"
+  docker run -d --name $NAME-band --restart no --entrypoint python3 --ipc host --cpuset-cpus ${BAND_CPUS:-48-49} \
+    --memory 24g --ulimit core=0 --ulimit memlock=-1:-1 --user $RUN_AS -e HOME=/work/home -e CUDA_MODULE_LOADING=EAGER \
+    -e BAND_READAHEAD=${BAND_READAHEAD:-0} -e K31_FADV_RANDOM=${K31_FADV_RANDOM:-0} -e K31_ODIRECT=${K31_ODIRECT:-1} \
+    -e K31_BAND_RING=${K31_BAND_RING:-0} -e K31_BAND_PIPE=${K31_BAND_PIPE:-0} -e K31_BAND_AHEAD=${K31_BAND_AHEAD:-0} \
+    -e K31_BAND_BULK=${K31_BAND_BULK:-0} -e K31_BAND_BULK_ROWS=${K31_BAND_BULK_ROWS:-4096} \
+    -e K31_BAND_BULK2=${K31_BAND_BULK2:-0} -e K31_BAND_BULK_LOG=${K31_BAND_BULK_LOG:-0} \
+    --device nvidia.com/gpu=$RTX -v $REPO/sidecar:/work/code:ro -v $SIDECAR_BUILD:/work/build:ro \
+    -v $STATE/band-home:/work/home -v $D:/engine:ro -v $HI2_DIR:/hi2:ro \
+    -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro -w /work/code ${BAND_IMG:-$IMG} -m band.sidecar \
+    --build /work/build --hi2 /hi2 --rank ${K31_RANK:-/rank/rank-native.json} --hbm ${K31_HBM:-115} ${K31_HBM_MAP:+--hbm-map $K31_HBM_MAP} ${K31_BAND_MAP:+--band-map $K31_BAND_MAP} --n $K31_BAND_N \
+    --seg $BAND_SEG ${K31_LS:+--holes} >/dev/null
+}
+
+down() {
+  docker stop -t 30 $NAME >/dev/null 2>&1
+  if docker inspect $NAME >/dev/null 2>&1; then
+    mkdir -p $STATE/logs; docker logs $NAME > $STATE/logs/$NAME-$(date +%Y%m%d-%H%M%S).log 2>&1
+  fi
+  docker rm -f $NAME >/dev/null 2>&1
+  band_down
+  log "down"
+}
+
+recover_warmup() {
+  # RecoverSSM: vLLM compiles its commit kernels at the first step that samples, not in its own warm-up,
+  # and their variants for a step that mixes a prompt chunk with decode rows at the first such step. Two requests
+  # before "ready" do it: one decodes while a ~600-token prompt is read beside it. A failed request stops the start.
+  local t0=$(date +%s) a b
+  _wu_req() { curl -s -m 600 http://$HERE:$PORT/v1/chat/completions -H 'Content-Type: application/json' -d "$1" \
+    | python3 -I -c 'import json, sys
+try:
+    d = json.load(sys.stdin); c = d["choices"][0]
+    print("ok" if c.get("finish_reason") and d.get("usage", {}).get("completion_tokens") else "no tokens: " + json.dumps(d)[:200])
+except Exception as e:
+    print(f"no answer: {type(e).__name__}")'; }
+  _wu_req '{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":"Count from 1 to 300, separated by spaces."}],"max_tokens":600,"temperature":0,"reasoning_effort":"none"}' > $STATE/.recover-warmup-a &
+  sleep 2
+  b=$(_wu_req "$(python3 -I -c 'import json; print(json.dumps({"model": "kimi-k3.1-pro", "max_tokens": 8, "temperature": 0,
+    "reasoning_effort": "none", "messages": [{"role": "user", "content": "The harbour log lists tides, ferries and boats. " * 60
+    + "How many times is the word ferries in the text above? Answer with a number."}]}))')")
+  wait
+  a=$(cat $STATE/.recover-warmup-a 2>/dev/null); rm -f $STATE/.recover-warmup-a
+  if [ "$a" != ok ] || [ "$b" != ok ]; then
+    log "RecoverSSM: the warm-up requests failed (decoding: ${a:-no answer}; prompt beside it: ${b:-no answer}); the server is left running for its log"
+    return 1
+  fi
+  log "RecoverSSM: warm-up requests answered in $(( $(date +%s) - t0 )) s (the commit kernels are compiled)"
+  _rl=$(docker logs $NAME 2>&1 | grep -aE "KDA RecoverSSM (verify and commit|verify records)" | head -2 | sed 's/^.*\] //' | tr '\n' ' ')
+  [ -n "$_rl" ] && log "$_rl"
+  return 0
+}
+up() {
+  mkdir -p $STATE/{vllm,flashinfer,triton,dg,nv,torch_ext}
+  SPEC_ARGS=()
+  [ -n "${SPEC:-}" ] && SPEC_ARGS=(--speculative-config "$SPEC")
+  # DRAFT_REJECT=block: the drafter card's rejection sampler (vLLM rejection_sample_method; default standard)
+  # DRAFTS=n: the DSpark drafter (DRAFT dir, mounted at /draft) with n draft tokens per step, as tomcupr's recipe
+  # DRAFT_SAMPLE=greedy: vLLM's argmax drafts, verified against a one-hot q (default probabilistic: drafts sampled at
+  # the request's temperature, their logits cached for the verifier)
+  # SPEC_EXTRA: more fields for the speculative config, e.g. '"enable_adaptive_verification":true' (vLLM sizes each
+  # step's verify block from the drafter's confidence and a measured cost curve)
+  # K31_DRAFTS_BY=4,3,2,2: drafts per step with 1, 2, 3, 4 conversations decoding (k31_engine/drafts.py)
+  if [ -n "${K31_DRAFTS_BY:-}" ]; then
+    [[ "$K31_DRAFTS_BY" =~ ^[1-9](,[1-9])*$ ]] || { log "K31_DRAFTS_BY=$K31_DRAFTS_BY: counts of 1-9, with commas"; return 1; }
+    local _by="" _n=0 _k _m=${MAX_SEQS:-4} _a
+    _a=(${K31_DRAFTS_BY//,/ })                     # (as many as conversations at once; the last count for the rest)
+    for _k in "${_a[@]:0:$_m}"; do _n=$((_n + 1)); _by="$_by${_by:+,}[$_n,$_n,$_k]"; done
+    [ $_n -lt $_m ] && _by="${_by%\[*}[$_n,$_m,$_k]"
+    SPEC_EXTRA="${SPEC_EXTRA:+$SPEC_EXTRA,}\"num_speculative_tokens_per_batch_size\":[$_by]"
+  fi
+  [ -n "${DRAFTS:-}" ] && SPEC_ARGS=(--speculative-config "{\"model\":\"/draft\",\"num_speculative_tokens\":$DRAFTS,\"method\":\"dspark\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\"${DRAFT_REJECT:+,\"rejection_sample_method\":\"$DRAFT_REJECT\"}${SPEC_EXTRA:+,$SPEC_EXTRA}}")
+  # KDA_RECOVER (since 1.7 on by default): vLLM's RecoverSSM path for the linear-attention (KDA) layers
+  # (--use-replayssm). A running conversation keeps one saved state instead of one per draft position: each decode
+  # step checks the drafts from that one state without saving a state per row, and after sampling one commit rebuilds
+  # the state for the accepted tokens. It needs drafts. Unset: on whenever the profile has drafts (every shipped
+  # profile does), off with one line otherwise. 1: on (the start stops if there are no drafts). 0 or empty: off, and
+  # the server starts exactly as 1.6 did.
+  RECOVER_ARGS=()
+  RECOVER_ON=0
+  case "${KDA_RECOVER-auto}" in
+    auto) if [ -n "${DRAFTS:-}" ]; then
+            RECOVER_ARGS=(--use-replayssm); RECOVER_ON=1
+            log "RecoverSSM: on (a running conversation keeps 1 saved state instead of $((DRAFTS + 1))); KDA_RECOVER=0 turns it off"
+          else
+            log "RecoverSSM: off: this profile runs without drafts, which RecoverSSM needs"
+          fi ;;
+    0|"") log "RecoverSSM: off (KDA_RECOVER=${KDA_RECOVER:-<empty>})" ;;
+    1) [ -n "${DRAFTS:-}" ] || { log "KDA_RECOVER=1 needs drafts: RecoverSSM rebuilds the saved state for the accepted draft tokens, and vLLM refuses it without them. Set DRAFTS=n (every shipped profile has drafts), or leave KDA_RECOVER unset."; return 1; }
+       RECOVER_ARGS=(--use-replayssm); RECOVER_ON=1
+       log "RecoverSSM: on (KDA_RECOVER=1; a running conversation keeps 1 saved state instead of $((DRAFTS + 1)))" ;;
+    *) log "KDA_RECOVER=$KDA_RECOVER: 0 turns RecoverSSM off, 1 on; unset leaves it on whenever there are drafts"; return 1 ;;
+  esac
+  # HARNESS=1 (harness/sweep.sh): the KLD harness's forced-token logits processor and 64 log-probs per token; serving
+  # runs leave both out
+  HARNESS_ARGS=()
+  [ "${HARNESS:-0}" = 1 ] && HARNESS_ARGS=(--max-logprobs ${MAX_LOGPROBS:-64} --logits-processors ${LOGITS_PROCS:-k31_engine.force:ForceTokens})
+  # PREFIX_UNIT: prefix-cache hits land on multiples of this many tokens (vLLM --prefix-match-unit); without it they land
+  # on the hybrid KV blocks (16,384 tokens here), so a repeated long prompt recomputes up to 16K tokens
+  PREFIX_UNIT=${PREFIX_UNIT-64}
+  # ALLOC_CONF: PyTorch's CUDA allocator settings for the engine (PYTORCH_CUDA_ALLOC_CONF; unset = PyTorch's defaults).
+  # ALLOC_CONF=expandable_segments:True lets freed blocks of any size be merged and reused: the default allocator
+  # keeps blocks cached for one step shape that other shapes cannot use (3.4 GiB at a prompt chunk's peak)
+  # GEN_DEFAULTS: the sampling a request gets when it sets none (vLLM --override-generation-config): temperature 1.0,
+  # top-p 0.95, the model card's evaluation setting and the benchmarks' (requests may still send any value); empty =
+  # vLLM's own defaults (top-p 1.0)
+  GEN_DEFAULTS=${GEN_DEFAULTS-'{"temperature":1.0,"top_p":0.95}'}
+  GEN_ARGS=()
+  [ -n "$GEN_DEFAULTS" ] && GEN_ARGS=(--override-generation-config "$GEN_DEFAULTS")
+  mkdir -p $KLD_DIR
+  [ -z "${DRAFTS:-}" ] || [ -n "$DRAFT" ] || { log "DRAFTS needs DRAFT (the DSpark drafter checkpoint) in config.env"; return 1; }
+  if [ "$K31_EXACT_SRC" = store ]; then
+    _nh=$(ls "$HI2_DIR"/L*.hi2 2>/dev/null | wc -l); _nl=$(ls "$HI2_DIR"/L*.lo2 2>/dev/null | wc -l)
+    [ "$_nl" -gt 0 ] && [ "$_nl" = "$_nh" ] || { log "K31_EXACT_SRC=store needs a lo2 file beside every hi2 file in $HI2_DIR ($_nl of $_nh)"; return 1; }
+    log "exact rows from the record store's hi2 + lo2 records (K31_EXACT_SRC=store)${NATIVE:+; NATIVE is not read}"
+  fi
+  for p in $MODEL $NATIVE ${DRAFTS:+$DRAFT} $HI2_DIR ${MEANS_DIR:+$MEANS_DIR}; do   # docker would create missing paths as root
+    [ -e "$p" ] || { log "missing $p"; return 1; }
+  done
+  # K31_MM_ALLT=1 / K31_MM_FEW_COMBINE=1 (1.5, K: designs C1 / C3): the K build of the fork's two headers
+  # (overlay/megamoe_k31_k: overlay/megamoe_k31's plus C1's and C3's blocks, a separate JIT instantiation of every
+  # MegaMoE kernel); without the flags the fork's headers as they are (v1.4's)
+  FORK_INC=$D/overlay/megamoe_k31/include/deep_gemm
+  if [ "${K31_MM_ALLT:-0}" = 1 ] || [ "${K31_MM_FEW_COMBINE:-0}" = 1 ]; then
+    [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_ALLT / K31_MM_FEW_COMBINE need MEGAMOE_FORK=1 (C1 / C3 are built into the fork's headers)"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_k/include/deep_gemm
+  fi
+  # K31_MM_D=1 (MM-D, docs/mmd-design.md): the decode build (overlay/megamoe_k31_mmd) reads a task table per call
+  # that the engine does not write yet; only tests/fork/mmd_test.py runs it. Refused here until it does
+  if [ "${K31_MM_D:-0}" = 1 ]; then
+    log "K31_MM_D: the engine writes no MM-D task tables yet (tests/fork/mmd_test.py runs the build); not served"; return 1
+  fi
+  # K31_MM_K2=1 (DerpK31Duo round 8, design 1): the K2 build of the fork's two headers (overlay/megamoe_k31_k2: the
+  # served headers plus K2's bit-equal trims, DRP_K2 13 = the fair-wave skip, the walk, the combine without its poll;
+  # a separate JIT instantiation of every MegaMoE kernel). K31_MM_K2_BITS=N serves other bits (a copy of the K2 kernel
+  # header with "#define DRP_K2 N" in front, in $STATE/megamoe_k2_bN)
+  if [ "${K31_MM_K2:-0}" = 1 ]; then
+    [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_K2 needs MEGAMOE_FORK=1 (K2 is built into the fork's headers)"; return 1; }
+    [ "$FORK_INC" = "$D/overlay/megamoe_k31/include/deep_gemm" ] || { log "K31_MM_K2 and the K build (K31_MM_ALLT / K31_MM_FEW_COMBINE) are separate builds"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_k2/include/deep_gemm
+    if [ -n "${K31_MM_K2_BITS:-}" ]; then
+      [[ "$K31_MM_K2_BITS" =~ ^[0-9]+$ ]] && [ "$K31_MM_K2_BITS" -le 15 ] || { log "K31_MM_K2_BITS=$K31_MM_K2_BITS: 0-15"; return 1; }
+      _k2=$STATE/megamoe_k2_b$K31_MM_K2_BITS
+      mkdir -p $_k2/impls $_k2/scheduler || return 1
+      { echo "#define DRP_K2 $K31_MM_K2_BITS"; cat $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh; } > $_k2/impls/sm100_fp8_fp4_mega_moe_situ.cuh || return 1
+      cp $FORK_INC/scheduler/mega_moe.cuh $_k2/scheduler/mega_moe.cuh || return 1
+      FORK_INC=$_k2
+    fi
+    log "MegaMoE: the K2 build (DRP_K2 ${K31_MM_K2_BITS:-13}) from $FORK_INC"
+  fi
+  # K31_LS_KDA_HEADS=1 (docs/kda-heads.md): DeepGEMM's FP8 x FP4 GEMM with a station's-rows mode for the KDA input
+  # projection (engine/overlay/gemm_1d1d: the image's header plus that mode; a separate JIT instantiation)
+  GEMM_ARGS=""
+  if [ "${K31_LS_KDA_HEADS:-0}" = 1 ]; then
+    GEMM_ARGS="-v $D/overlay/gemm_1d1d/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh:ro"
+  fi
+  KV_ARGS=()
+  ENGINE_MEM=${MEM_LIMIT:-}
+  _total=$(meminfo_kb MemTotal); _total=$(( ${_total:-0} * 1024 ))
+  _lim=0
+  if [ -n "${MEM_LIMIT:-}" ]; then
+    _lim=$(mem_bytes "$MEM_LIMIT") || { log "MEM_LIMIT=$MEM_LIMIT: not a memory size (420g, 430000m, ...)"; return 1; }
+  fi
+  unset K31_KV_HOST K31_KV_HOST_GB K31_KV_HOST_AUTO
+  _kv=${KV_HOST_GB-auto}
+  case "$_kv" in
+    0|"") log "KV store in host memory: off (KV_HOST_GB=${_kv:-<empty>})" ;;
+    auto)
+      _cap=${K31_KV_HOST_AUTO_GB:-44}; _min=${K31_KV_HOST_MIN_GB:-20}
+      if [ $_lim -gt 0 ] && [ $_total -gt 0 ]; then
+        _room=$(( (_total - _lim) >> 30 )); [ $_room -lt 0 ] && _room=0
+        [ $_room -lt $_cap ] && _cap=$_room
+      fi
+      if [ $_cap -lt $_min ]; then
+        log "KV store in host memory: off. The engine's memory limit (MEM_LIMIT $MEM_LIMIT) leaves $_cap GiB of this host's $((_total >> 30)) GiB, under the $_min GiB a useful store needs. KV_HOST_GB=N sets a size."
+      else
+        KV_ARGS=(--kv-offloading-size $_cap --kv-offloading-backend native)
+        export K31_KV_HOST=1 K31_KV_HOST_GB=auto K31_KV_HOST_AUTO=1
+        if [ $_lim -gt 0 ]; then
+          _new=$(( _lim + (_cap << 30) ))
+          if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
+        fi
+        _ml=""; [ -n "$ENGINE_MEM" ] && _ml="; engine memory limit $MEM_LIMIT + $_cap GiB = $ENGINE_MEM"
+        log "KV store in host memory: automatic, up to $_cap GiB (sized after the model loads)$_ml"
+      fi ;;
+    *[!0-9]*) log "KV_HOST_GB=$KV_HOST_GB: give a whole number of GiB (0 turns the store off, unset sizes it automatically)"; return 1 ;;
+    *)
+      KV_HOST_GB=$((10#$_kv))
+      KV_ARGS=(--kv-offloading-size $KV_HOST_GB --kv-offloading-backend native)
+      export K31_KV_HOST=1 K31_KV_HOST_GB=$KV_HOST_GB
+      if [ $_lim -gt 0 ]; then
+        _new=$(( _lim + (KV_HOST_GB << 30) ))
+        if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
+        if [ $_total -gt 0 ] && [ $_new -gt $_total ]; then
+          _fit=$(( (_total - _lim) >> 30 ))
+          log "KV_HOST_GB=$KV_HOST_GB does not fit: the engine's memory limit would become $ENGINE_MEM (MEM_LIMIT $MEM_LIMIT + $KV_HOST_GB GiB), more than this host's $((_total >> 30)) GiB. MEM_LIMIT is the engine's memory without the store; $([ $_fit -gt 0 ] && echo "KV_HOST_GB=$_fit or less fits beside it" || echo "there is no room for a store beside it: KV_HOST_GB=0"), or leave KV_HOST_GB unset to size it automatically."
+          return 1
+        fi
+        log "KV store in host memory: KV_HOST_GB=$KV_HOST_GB; the engine's memory limit $MEM_LIMIT + $KV_HOST_GB GiB = $ENGINE_MEM"
+      else
+        if [ $_total -gt 0 ] && [ $(( (KV_HOST_GB + 20) << 30 )) -gt $_total ]; then
+          log "KV_HOST_GB=$KV_HOST_GB does not fit in this host's $((_total >> 30)) GiB with 20 GiB to spare; KV_HOST_GB=0 turns the store off."
+          return 1
+        fi
+        log "KV store in host memory: KV_HOST_GB=$KV_HOST_GB (no memory limit for the engine)"
+      fi ;;
+  esac
+  band_up || { log "the band sidecar did not start"; return 1; }
+  # K31_LOAD_STRATEGY=prefetch (off by default): vLLM reads the checkpoint's shards into the page cache with 8 threads
+  # while it loads them (vLLM does that by itself only on network file systems); for drives whose read-ahead holds
+  # the loader's page faults back (a stock md RAID's 128 KiB)
+  # K31_PROMPT_GRAPHS=8192,4096 (pgraphs.py): prompt chunks of these sizes from CUDA graphs, captured with the others
+  [ -n "${K31_PROMPT_GRAPHS:-}" ] && CAPTURE_SIZES=${CAPTURE_SIZES:-1,2,4,5,8,10,15,16,20,24,32,40},$K31_PROMPT_GRAPHS
+  log "starting: profile $PROFILE, model $MODEL, mode ${K31_MODE:-hbm}, port $PORT${K31_LOAD_STRATEGY:+, load strategy $K31_LOAD_STRATEGY}"
+  docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
+    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
+    --security-opt label=disable ${ENGINE_MEM:+--memory $ENGINE_MEM} ${CPUS:+--cpuset-cpus $CPUS} \
+    -v $MODEL:/model:ro ${NATIVE:+-v $NATIVE:/native:ro} -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
+    -v $STATE/vllm:/root/.cache/vllm -v $STATE/flashinfer:/root/.cache/flashinfer -v $STATE/triton:/root/.triton \
+    -v $STATE/dg:/root/.deep_gemm -v $STATE/nv:/root/.nv -v $STATE/torch_ext:/torch_ext -e TORCH_EXTENSIONS_DIR=/torch_ext \
+    -v $KLD_DIR:/kl ${MEANS_DIR:+-v $MEANS_DIR:/means:ro} -v $HI2_DIR:/hi2:ro -e K31_HI2=/hi2 -e K31_BANK=${K31_BANK:-300} -e K31_STRONG=${K31_STRONG:-3} \
+    -e K31_PROMOTE=${K31_PROMOTE:-0} -e K31_HALFLIFE=${K31_HALFLIFE:-32} -e K31_DG_SMS=${K31_DG_SMS:-0} \
+    -e K31_MERGE_BLOCKS=${K31_MERGE_BLOCKS:-152} -e K31_TIMING=${K31_TIMING:-1} \
+    ${OVERLAY:+-v $OVERLAY:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro} \
+    ${MEGAMOE_FORK:+-v $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro -v $FORK_INC/scheduler/mega_moe.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh:ro} \
+    $GEMM_ARGS -e PYTHONPATH=/engine/hook:/engine -e K31_ENGINE=1 -e K31_MODE=${K31_MODE:-hbm} ${NATIVE:+-e K31_NATIVE=/native} \
+    -e K31_RANK=${K31_RANK:-/rank/rank-native.json} -e K31_HBM=${K31_HBM:-115} ${K31_ROWMAP:+-e K31_ROWMAP=$K31_ROWMAP} \
+    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO -e PYTHONUNBUFFERED=1 ${EXTRA:-} $DUO_ARGS \
+    ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
+    ${K31_KV_HOST:+-e VLLM_USE_SIMPLE_KV_OFFLOAD=1} \
+    $(env | grep -o "^K31_[A-Z0-9_]*" | grep -vxE "K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)" | sed "s/^/-e /" | tr "\n" " ") \
+    --entrypoint /usr/bin/numactl $IMG --membind=0 \
+    vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code --language-model-only \
+    --tensor-parallel-size 1 --moe-backend deep_gemm_mega_moe --enable-expert-parallel \
+    --quantization ${QUANT:-fp8_per_block} ${QUANT_CONFIG:+--quantization-config "$QUANT_CONFIG"} --kv-cache-dtype ${KV_DTYPE:-fp8} \
+    --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \
+    --max-model-len $MAXLEN --max-num-seqs ${MAX_SEQS:-4} --max-num-batched-tokens ${MAX_BATCHED:-2048} \
+    --disable-flashinfer-autotune ${EAGER:+--enforce-eager} ${K31_LOAD_STRATEGY:+--safetensors-load-strategy $K31_LOAD_STRATEGY} "${SPEC_ARGS[@]}" "${RECOVER_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
+    ${CAPTURE_SIZES:+--cudagraph-capture-sizes ${CAPTURE_SIZES//,/ }} \
+    "${KV_ARGS[@]}" \
+    "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
+    --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \
+    --host ${HOST:-127.0.0.1} --port $PORT ${SERVE_EXTRA:+"$SERVE_EXTRA_FLAG"} ${SERVE_EXTRA:+"$SERVE_EXTRA"} >/dev/null || return 1
+  for i in $(seq 1 360); do
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' http://$HERE:$PORT/health)" = 200 ]; then
+      # (K31_LS: no warm-up requests to one engine alone: the twin engines take every request together, from the mirror;
+      # K31_NO_WARMUP=1: none either, for runs whose request history must repeat exactly, e.g. a determinism test of the
+      # step-indexed residency: the warm-up's two requests overlap by timing; the first real request compiles instead)
+      if [ "$RECOVER_ON" = 1 ] && [ -z "${K31_LS:-}" ] && [ "${K31_NO_WARMUP:-0}" != 1 ]; then recover_warmup || return 1; fi
+      log "ready on :$PORT after $((i * 10)) s"
+      if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)
+        _kvl=$(docker logs $NAME 2>&1 | grep -aE "K31_KV_HOST (KV store in host memory|the KV store in host memory is off)" | tail -1)
+        [ -n "$_kvl" ] && log "${_kvl#*K31_KV_HOST }"
+      fi
+      return 0
+    fi
+    if [ "$(docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null)" != running ]; then
+      log "server died"; docker logs $NAME 2>&1 | grep -vE "^\s*$" | tail -40; return 1
+    fi
+    sleep 10
+  done
+  log "not ready after 60 min"; return 1
+}
+
+case "${1:-}" in
+  up) up ;;
+  down) down ;;
+  status) docker ps -a --filter name=$NAME --format '{{.Names}} {{.Status}}'; curl -s http://$HERE:$PORT/v1/models | head -c 300; echo ;;
+  logs) docker logs --tail "${2:-60}" $NAME 2>&1 ;;
+  port) echo "${HOST:-127.0.0.1}:$PORT" ;;
+  *) sed -n 2,7p "$0"; exit 1 ;;
+esac

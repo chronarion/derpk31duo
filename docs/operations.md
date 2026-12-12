@@ -1,0 +1,204 @@
+# Running derpk31duo
+
+[Connecting the stations](#connecting-the-stations) · [Model files](#model-files) · [Starting and
+stopping](#starting-and-stopping) · [What status says](#what-status-says) · [When something
+fails](#when-something-fails) · [Problems and what to do](#problems-and-what-to-do) · [Updating](#updating) ·
+[Who can reach it](#who-can-reach-it)
+
+## Connecting the stations
+
+Once, before the first start. NVIDIA's [Connect two
+Stations](https://build.nvidia.com/station/connect-two-stations/overview) guide does the same and adds checks; one of
+its two cables is enough here.
+
+**1. The cable.** A 400 Gb/s QSFP cable from a ConnectX-8 port on one station to the same port on the other.
+
+**2. An address on each end.** Choose two private addresses that nothing else uses (say `10.10.10.1` and `10.10.10.2`)
+and put them into `pair.env` (`LINK_HERE`, `LINK_OTHER`; a second cable's into `LINK2_HERE`, `LINK2_OTHER`). Once the
+code is on both stations (`./duo.sh sync`, step 3 first), `./duo.sh net` prints the commands that set them up on both:
+for each cable the ConnectX-8 port that has a carrier, a NetworkManager profile with the address, MTU 9000 and pause
+frames on, kept across reboots. It changes nothing; `./duo.sh net --apply` runs those commands with `sudo`, after asking.
+By hand, on the first station (PORT: the ConnectX-8 port with a carrier,
+`for d in /sys/class/infiniband/*; do n=$(ls $d/device/net); echo "$n carrier $(cat /sys/class/net/$n/carrier)"; done`):
+
+```bash
+sudo nmcli connection add type ethernet con-name duo-cable1 ifname PORT ipv4.method manual ipv4.addresses 10.10.10.1/30 \
+  ipv6.method disabled 802-3-ethernet.mtu 9000 ethtool.pause-autoneg off ethtool.pause-rx on ethtool.pause-tx on
+sudo nmcli connection up duo-cable1
+```
+
+and on the other the same with `10.10.10.2/30`. `ping -M do -s 8972 10.10.10.2` from the first must answer.
+
+**3. ssh.** The station you run `duo.sh` on must reach the other one without a password:
+
+```bash
+ssh-keygen -t ed25519          # if this station has no key yet
+ssh-copy-id OTHER              # OTHER: the other station's name or user@address
+```
+
+That name goes into `pair.env` (`OTHER`).
+
+**4. Check.** `./duo.sh check` looks at both stations in a few seconds and changes nothing. Every line starts with `ok`,
+`note`, `warn` or `PROBLEM`; a `PROBLEM` must be fixed before `./duo.sh up` starts anything. A `warn` works, more
+slowly; the line says why and how to fix it. [What it looks at](#what-duosh-check-looks-at) lists every check.
+
+### The direct path
+
+Optional, and worth a few percent. On a DGX Station the network card and the GPU share a switch and can reach each other
+without the CPU (NVIDIA calls it Data Direct). The cable then carries 390 Gb/s instead of 227, and a layer's message
+takes 7 microseconds instead of 9. Without it everything works the same, a little slower. `./duo.sh check` says which of
+the two a station uses. To turn it on, on each station:
+
+```bash
+sudo apt install doca-basic-userspace     # NVIDIA's rdma-core (54 or newer is needed) and rdma_topo
+sudo rdma_topo write-grub-acs             # a PCI setting on the kernel's command line
+sudo reboot
+sudo rdma_topo check
+```
+
+### A second cable
+
+Also optional: between the cards' other two ports, with addresses of its own (`10.10.11.1/30` and `10.10.11.2/30`, made as
+above), which go into `pair.env` as `LINK2_HERE` and `LINK2_OTHER`. Half of each prompt message then crosses it. Answers
+do not get faster: their messages are too small.
+
+### What `./duo.sh check` looks at
+
+On each station, then the two compared. Nothing here is changed by `duo.sh`: each line names the fix, and the ones
+that change a host need `sudo`. `./duo.sh up` runs the same checks first and shows their warnings; each engine's start
+repeats the quick ones (files only, well under a second) at the top of its log (`state/logs/engine-up.log`).
+
+| what | if it is off | the fix |
+|---|---|---|
+| the cable's address on a ConnectX-8 port (RoCE v2), the port up | `PROBLEM`: nothing can cross | [Connecting the stations](#connecting-the-stations) |
+| the port's speed | `warn` under 400 Gb/s: every message takes longer | a 400 Gb/s QSFP cable, port to port, no switch |
+| MTU 9000 on both ends, RoCE packets of 4,096 bytes | `warn`: smaller packets, prompts' messages slower | MTU 9000 on both ends |
+| flow control (pause frames) | `warn`: under load the link drops packets and resends them; some steps much slower | `sudo ethtool -A PORT rx on tx on` on both |
+| the other station answers on the cable with 9,000-byte frames | `PROBLEM` if it does not answer at all | cable, addresses |
+| Data Direct: the card's Data Direct function has its driver, PCI ACS lets it reach the GPU (the two share an IOMMU group, as `rdma_topo check` tests), rdma-core 54 or newer | `warn`: the cable carries about 227 Gb/s instead of about 390, each message about 2 microseconds slower | [The direct path](#the-direct-path) (a reboot) |
+| a GB300 and an RTX PRO 6000 | `PROBLEM`: the duo profile needs both | |
+| the GPUs' persistence mode | `warn`: slower starts, first steps can stall | `sudo nvidia-smi -pm 1` |
+| the driver manages the GB300's memory (CDMM, driver 615 and newer) | `warn`: the file cache can fill GPU memory while the model loads | driver 615 or newer |
+| the same NVIDIA driver on both | `warn` | install the same version |
+| IOMMU in passthrough | `warn`: every transfer of the card and the GPU pays for address translation | `iommu.passthrough=1` (DGX OS's setting) |
+| automatic NUMA balancing off | `warn`: it moves pages under the GPU and the card, which stalls them now and then | `numa_balancing=disable` on the kernel's command line |
+| `init_on_alloc=0` on the kernel's command line | `note`: slightly slower starts | DGX OS's setting |
+| 64 KiB memory pages (NVIDIA's `-64k` kernel) | `warn`: not what it was built and measured on | DGX OS's default kernel |
+| the CPU governor | `note` if not `performance` | `sudo cpupower frequency-set -g performance` |
+| systemd-logind's RemoveIPC | `warn`: when your last login session ends, logind deletes your files in `/dev/shm`, where the engine keeps its link to the RTX PRO 6000; a running engine would fail | `sudo loginctl enable-linger $USER` (or `RemoveIPC=no` in `/etc/systemd/logind.conf`) |
+| Docker, with CDI names for the GPUs | `PROBLEM` without them | the NVIDIA Container Toolkit; `sudo nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml` |
+| the same vLLM image on both | `PROBLEM` | `docker pull vllm/vllm-openai:kimi-k31` on both |
+| the clock synchronized, and the two clocks within a second | `warn`: the logs do not line up | `sudo timedatectl set-ntp true` |
+| 440 GiB of memory | `PROBLEM` under it | |
+| the model files of `config.env`; the record store's 92 layers; the files of `MANIFEST.sha256` | `PROBLEM` if missing | download again: it fetches only what is missing |
+| a record store that holds only part of the experts (its other records are holes) | `note`: that station serves together, not alone; `PROBLEM` if `ALONE` lets it go on alone | `ALONE` in `pair.env`: the check says which value fits |
+| the model drive's read speed (2 seconds of reads, skipped while an engine runs) | `warn` under 3 GB/s, `note` under 6: experts arrive late, slower and less close | a local Gen5 NVMe drive, nothing else using it |
+
+After `./duo.sh up`, and in `./duo.sh status`, each engine says which path its GPU memory takes across the cable:
+Data Direct, or the plain path through the CPU's PCIe link.
+
+## Model files
+
+Both stations need derpk31pro's files: the stripped checkpoint, the record store (packed scales, `hi2-k2`), the drafter
+and the average-output tables. Download them on one station, as derpk31pro's Getting started says, then copy them to
+the other one over the cable:
+
+```bash
+./duo.sh sync --data          # about 1.6 TB; at the drives' speed, a few minutes
+```
+
+It copies the folders that `config.env` names to the folders that the other station's `config.env` names (the same
+ones if it has none), in 8 parallel streams over each cable, and checks the receiving drive's free space first. A copy
+that stopped part way goes on where it stopped when you run it again. rsync checks every file it copies, and for a
+Hugging Face download it then checks every file there against `MANIFEST.sha256`. `--pull` copies from the other
+station to this one; `--dry-run` shows the plan. It refuses to send a record store that holds only part of the experts.
+
+With `K31_EXACT_SRC=store` in a station's `config.env` the engine reads everything from the record store, and the
+official checkpoint (1.56 TB) can be deleted from that station.
+
+Both stations must hold the same files. The engines compare what they compute in every step, so a difference shows up
+at once, as `inputs unlike the other station's` in `./duo.sh status`.
+
+## Starting and stopping
+
+| command | what it does |
+|---|---|
+| `./duo.sh up` | checks both stations, copies and builds the code if it changed, starts both engines, then the service |
+| `./duo.sh status` | shows how it is doing |
+| `./duo.sh logs service`, `logs here`, `logs other` | the last lines of the service's log, or an engine's |
+| `./duo.sh down` | stops everything on both stations |
+| `./duo.sh restart` | down, then up |
+
+A start takes 10 to 15 minutes: each engine reads about 550 GB from its drive. It ends with requests of the service's
+own, which take a few seconds; the first time on a station they compile code for the GPU, for about ten minutes more.
+`./duo.sh sync` gives a station whose cache of compiled code is empty the other station's, so once one station
+has started, the other's first start skips most of that.
+Clients that ask before that is over get HTTP 503 and should try again.
+
+Nothing starts by itself when a station boots. Run `./duo.sh up`.
+
+## What status says
+
+```
+serving, both stations as one; http://127.0.0.1:8113
+  requests     214 so far, 2 running, 0 failed
+  agreement    212 answers alike on both stations, 0 not; left the lockstep 0 times
+  this station       up; 48210 steps together, 0 messages lost, 0 inputs unlike the other station's
+  the other station  up; 48210 steps together, 0 messages lost, 0 inputs unlike the other station's
+```
+
+- **agreement**: both stations write every answer; the service compares the two. The second number should stay 0.
+- **left the lockstep**: how often the stations stopped working as one (a failure, or inputs that differed) since the
+  service started.
+- **messages lost**: steps in which a station gave up waiting for the other.
+- **inputs unlike**: messages whose fingerprint did not match the receiver's own. Should stay 0.
+- **after the other station left**: after a station fails, or a mismatch sends both home, the station left behind
+  counts a few more lost messages and unlike tables: its receives already under way give up and read old slots. They
+  are expected, not a fault, and never send a station home; the two counts before it cover only the steps the stations
+  took together.
+
+`curl http://127.0.0.1:8113/duo/health` gives the same and more as JSON. Its `ready` is true when requests are
+accepted.
+
+## When something fails
+
+| what happens | what the service does | what you do |
+|---|---|---|
+| a station stops, or the cable is pulled | after about a second the other station goes on alone: it reads the conversations under way again, which takes as long as reading prompts of their length, and their answers continue | `./duo.sh restart` when both are back (10 to 15 minutes) |
+| the two stations' inputs differ once | the same on one station; new requests wait up to a minute for those answers to end, then both start together again | nothing, if it is rare; if it repeats, see the next section |
+| the service (not an engine) stops | it starts again by itself; requests under way at that moment are lost | nothing |
+| an engine does not start | `./duo.sh up` shows the last lines of its log and stops the other one | fix what they say |
+
+A station goes on alone only if its own record store holds every expert. If one station's does not, say so in
+`pair.env` (`ALONE=here` or `ALONE=other`); when the complete one fails, the service stops.
+
+## Problems and what to do
+
+| you see | likely cause | what to do |
+|---|---|---|
+| `./duo.sh check`: the address does not answer | cable, or an address missing on one end | [Connecting the stations](#connecting-the-stations) |
+| `./duo.sh check`: not to 9,000-byte frames | MTU 1500 on one end | set MTU 9000 on both; it works without, slower |
+| `./duo.sh check`: no RDMA (RoCE v2) port has the address | the address is on an ordinary network port, or on none | move it to the ConnectX-8 port with the cable |
+| an engine waits at its start (`accept A on port`, `connect to B`) | the other engine is not that far yet, or a firewall drops connections on the direct link | wait; allow ports 18114 to 18117 on the link's addresses |
+| `messages lost` grows by one now and then | something on one station holds its GPU or CPU up for over a second | look for other work on the stations; a larger `K31_LS_TIMEOUT_MS` hides it |
+| `inputs unlike` above 0 | the stations compute differently: different model files, images or builds | `./duo.sh sync`, the same vLLM image on both, compare the files' sizes |
+| slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
+
+Where the logs are: `./duo.sh logs ...` while it runs; `state/logs/` on each station afterwards.
+
+Reporting a problem: the output of `./duo.sh check` and `./duo.sh status`, and the last 200 lines of `./duo.sh logs
+service`, `logs here` and `logs other`, in an [issue](https://github.com/chronarion/derpk31duo/issues).
+
+## Updating
+
+```bash
+./duo.sh down
+git pull
+./duo.sh up        # copies the new code to the other station and builds it on both
+```
+
+## Who can reach it
+
+- The service listens on `SERVE_HOST:SERVE_PORT`, by default only for programs on the same station. `SERVE_HOST=0.0.0.0`
+  opens it to your network. It has no password: put it behind something that has one before opening it further.
+- The engines listen only on the direct cable's addresses (ports 18114 to 18117).

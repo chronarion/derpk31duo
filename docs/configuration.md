@@ -1,0 +1,169 @@
+# Settings
+
+Three files hold every setting. Most people change only the first two.
+
+- [`pair.env`](#pairenv-the-two-stations): where the other station is. On the station you run `duo.sh` on.
+- [`config.env`](#configenv-one-stations-files): where the model files are. On each station.
+- [`engine/profiles/duo.env`](#engineprofilesduoenv-how-the-engines-run): how the engines run. `./duo.sh sync` copies it
+  to both.
+
+A variable set in the environment of `./duo.sh` wins over the files. Engine settings (`K31_...`) set that way go to
+both engines, which must run with the same ones:
+
+```bash
+SERVE_PORT=9000 K31_LS_DECODE_BETWEEN=32 ./duo.sh up
+```
+
+## `pair.env`: the two stations
+
+Copy `pair.example.env` to `pair.env` and edit it.
+
+| variable | default | meaning |
+|---|---|---|
+| `OTHER` | | the other station, as `ssh` reaches it (a name, or `user@address`; with a key, no password) |
+| `OTHER_DIR` | `derpk31duo` | the folder there that `./duo.sh sync` copies the code to |
+| `LINK_HERE`, `LINK_OTHER` | | the direct cable's address on this station and on the other |
+| `LINK2_HERE`, `LINK2_OTHER` | | a second cable's addresses, if there is one ([what it gives](operations.md#a-second-cable)) |
+| `SERVE_HOST`, `SERVE_PORT` | `127.0.0.1`, `8113` | where the service listens. `0.0.0.0`: on every network of this station |
+| `ALONE` | `both` | which stations may go on alone when the other fails: `both`, `here` or `other`. A station can if its record store holds every expert |
+| `ROLE` | `A` | which half of the experts is this station's, `A` or `B` |
+| `ENGINE_PORT` | `18114` | the engines' port on the direct link; the three ports above it are used too |
+
+The RDMA device, its port and RoCE v2 GID index and the network interface of each cable are found at every start from
+these addresses (`duo/rdmaaddr.py ADDRESS` prints them; `./duo.sh check` and each engine's log say what was found), and
+the GPUs by name (GB300, RTX PRO 6000). Only if that fails, set them on the station where it fails, in the environment
+of its engine's start: `K31_DUO_DEV` and `K31_DUO_GID` (the first cable), `K31_LS_DEV2` and `K31_LS_GID2` (the second),
+and `GB` / `RTX` (the GPUs' UUIDs) in `config.env`.
+
+`ALONE` must leave out a station whose record store holds only part of the experts (a store copied for one half only:
+its other records are holes). `./duo.sh check` says when it does not, and which value fits.
+
+## `config.env`: one station's files
+
+Copy `config.example.env` to `config.env` on each station and set the paths. They may differ between the stations.
+Settings for one station only can also go into a `config.local.env` beside it, read after `config.env`.
+
+| variable | meaning |
+|---|---|
+| `MODEL` | the stripped checkpoint: the model without its experts (107 GB) |
+| `HI2_DIR` | the record store: every expert, in two parts (1.3 TB) |
+| `K31_EXACT_SRC` | `store`: read the exact experts from the record store too (the official checkpoint is not needed). `native`: from the official checkpoint, `NATIVE` |
+| `DRAFT` | the draft model |
+| `MEANS_DIR` | the average-output tables |
+| `STATE` | caches and logs |
+| `GB`, `RTX` | the two GPUs' UUIDs; only if they are not found by name |
+
+`PORT` and `KV_HOST_GB` from derpk31pro's `config.env` are ignored here.
+
+## `engine/profiles/duo.env`: how the engines run
+
+It starts from derpk31pro's `fast` profile and adds what follows.
+
+<details>
+<summary>Working as one</summary>
+
+| variable | value | meaning |
+|---|---|---|
+| `K31_LS_TIMEOUT_MS` | 1000 | how long a step of answers waits for the other station, in milliseconds, before this one goes on alone |
+| `K31_LS_EAGER_TIMEOUT_MS` | 20000 | the same for a piece of a prompt |
+| `K31_DUO_WARM_MS` | 600000 | the same until the first requests are through (they compile GPU code): ten minutes |
+| `K31_LS_DECODE_BETWEEN` | 16 | steps of answers between two pieces of a prompt, while anything is being answered. More: answers go on faster beside a prompt, and the prompt takes longer |
+| `K31_LS_SPLIT` | 0.5 | the first station's share of the experts (needs matching expert lists: `tools/own_rank.py`) |
+| `K31_LS_CORE`, `K31_LS_VSPLIT_CORE` | 52, 53 | the CPU cores that do nothing but send messages. They must be in `CPUS` |
+| `CPUS` | 0-47,52,53 | the engine's CPU cores |
+| `K31_DUO_MODES`, `K31_LS_ADMIT`, `K31_LS_JOINT` | 1 | needed for several conversations, and for going on alone |
+| `K31_DSA_UPSTREAM` | 1 | choose which tokens attention looks at in a way that repeats exactly |
+| `K31_RES_PLAN`, `K31_SCORE_INT`, `K31_RES_DET`, `K31_RES_PLAN_FLIGHT` | 1, 1, 3,3, 42 | which experts move into GPU memory, and at which step, worked out alike on both stations: every third step, at most 42 at a time |
+| `K31_LS_WIRE`, `K31_LS_NCH`, `K31_LS_TBIG` | 0, 4, 8192 | the messages: full precision, in four pieces, prompts of up to 8,192 tokens at a time |
+| `K31_LS_DD` | 1 where it can | the network card reaches GPU memory without the CPU ([the direct path](operations.md#the-direct-path)); 0: never |
+| `KV_HOST_GB` | 0 | no old conversations in CPU memory |
+
+</details>
+
+<details>
+<summary>Speed</summary>
+
+Each was kept because it made a step of one conversation faster without moving the answers away from the official model.
+
+| variables | what they do |
+|---|---|
+| `K31_LS_LEAN`, `K31_LS_UPST` | the GPU program that finishes a layer's sum also sends it, and the one that needs the other half receives it |
+| `K31_KDA_CORE` | the linear attention's core in one GPU program instead of four |
+| `K31_MM_K2` | the expert program without waits it does not need here |
+| `K31_COMMIT_SIDE`, `K31_RES_STREAM`, `K31_WB_LATE` | a step's bookkeeping runs beside the next step |
+| `K31_MERGE_BLOCKS`, `K31_EXTRACT_BLOCKS` | moving experts disturbs the answers less |
+| `K31_LS_SHARED_HALF`, `K31_SHARED_I8`, `K31_SHARED_FIRST`, `K31_SHARED_I8_GU`, `K31_SHARED_I8_WAIT`, `K31_SHARED_I8_RING` | each station computes half of the part of a layer that every token shares, in 8-bit, as early as it can |
+| `K31_LS_KDA_HEADS` | each station computes half of the linear attention's heads |
+| `K31_LS_VSPLIT`, `K31_LS_VSPLIT_MODE` | each station scores half of the vocabulary |
+| `K31_MEGAMOE_NOPREP`, `K31_NOPREP_FRONT`, `K31_ROUTER_SPLITK`, `K31_ATTNRES7` | choosing a token's experts and planning the layer's work in one GPU program |
+| `K31_BAND_QSEND`, `K31_BAND_HINT`, `K31_FRONT_HINT`, `K31_BAND_SEND_AUX`, `K31_BAND_FIN_ROWS` | the RTX PRO 6000 starts earlier, and its results are added row by row |
+| `K31_LS_UP_AHEAD`, `K31_LS_UP_WARM`, `K31_FIN_PARTS`, `K31_FIN_WORD` | the program that waits for the other station's half is started early, with what it needs in place, and takes the half in pieces as they arrive |
+| `K31_HQ`, `K31_HQ_LATE`, `K31_HQ_DOWN`, `K31_HQ_EARLY`, `K31_HQ_CHAIN`, `K31_CARVEOUT`, `K31_STAGER_STAGES` | the router, the step down to the experts' size and the part every token shares read a layer's input in one GPU program, launched before the input is there; the shared part's last product right after it, while the memory is idle |
+| `K31_DSA_CHAIN`, `K31_DSA_CHAIN_HEADS`, `K31_DSA_CHAIN_ROWS`, `K31_DSA_SCORE_SMS`, `K31_DSA_VALUE_FORM`, `K31_DSA_VALUE_TRIG` | each station computes half of the sparse attention's heads, in steps of up to 24 rows |
+| `K31_COMMIT_CUDA`, `K31_COMMIT_CUDA_BLOCKS` | the linear attention's states are brought up to date by one GPU program, beside the draft model |
+| `K31_HEAD_W8`, `K31_LS_VSPLIT_DRAFT`, `K31_MARKOV_I8` | the output layers in 8-bit; each station scores half of the draft model's vocabulary too |
+| `K31_DRAFT_CTX_EARLY`, `K31_DRAFT_CAND`, `K31_DRAFT_ACT`, `K31_VERIFY1`, `K31_SCORE_SIDE`, `K31_MERGE_FAST`, `K31_LEAN_ENDS`, `K31_PREP_SIDE` | what happens between two steps (checking the guesses, guessing again, preparing the next step), shortened or moved beside other work |
+| `K31_ROUTER_V2`, `K31_AR_MX8`, `K31_SIDE_PRIO`, `K31_H2D_KERNEL`, `K31_LAND_MAX`, `K31_BANK_OWN` | a faster router; small programs get the GPU ahead of large ones; a station's CPU memory holds its own experts only |
+
+</details>
+
+<details>
+<summary>Several conversations, and prompts</summary>
+
+| variable | value | meaning |
+|---|---|---|
+| `MAX_SEQS` | 8 | conversations at once |
+| `K31_DRAFTS_BY` | 4,3,4,3,2,2,2,2 | guesses checked in a step for each conversation, with one, two, three, ... conversations being answered |
+| `K31_DRAFT_FEW` | 1 | the guessing model makes only as many guesses as the next step checks |
+| `K31_LS_DRAFT_CAP` | 1 | a step checks, for each conversation, at most the guesses `K31_DRAFTS_BY` gives for that step's number of conversations (without it, when conversations join, a step checks guesses made for fewer) |
+| `K31_DECODE_SPLIT_MAX`, `CAPTURE_SIZES` | 32; 4 to 32 | steps of up to 32 rows run as answer steps, from CUDA graphs; a step of 33 to 40 rows, and a prompt of 33 to 40 tokens, is read as longer prompts are (about 0.7 s to its first token) |
+| `K31_VERIFY1` | 3 | the guesses of up to eight conversations checked in one GPU program, each station over half of the vocabulary |
+| `K31_DRAFT_W8_ONLY`, `K31_EMBED_HOST` | 1 | the draft model's layers only in 8-bit, the table of word vectors in CPU memory: 6.2 GiB of GPU memory, for the conversations' keys and values |
+| `KV_BYTES` | 22 GiB | GPU memory for the conversations' keys and values: 524,288 tokens (as vLLM reports it), shared by all conversations |
+| `K31_LS_LEAN_ROWS`, `K31_JOINT_FRONT`, `K31_DECODE_JOINT_DENSE`, `K31_STAGE_MANY`, `K31_DECODE_SPLIT_FULL`, `K31_LS_JOINT_LEAN` | | several conversations go through a layer in one GPU program instead of one each |
+| `K31_BAND_PIPE`, `K31_BAND_AHEAD`, `K31_BAND_QSEND_J`, `K31_BAND_HINT_J` | | the RTX PRO 6000 works on the next request while it finishes one, and reads likely experts ahead |
+| `K31_BAND_BULK2`, `K31_PROMPT_STATIC`, `K31_LS_WIRE_BIG`, `K31_LS_X_BLOCKS` | | prompts: the RTX PRO 6000's part of a piece in one call, the piece planned without waiting for the GPU, the stations' halves crossing in 8-bit |
+| `K31_LS_PROMPT_ROWS` | 4096 | tokens in a piece of a prompt while other conversations wait (8,192 otherwise) |
+| `K31_HBM_MAP` | `hbm-map-duo.json` | how many experts of each layer stay in GPU memory |
+
+</details>
+
+<details>
+<summary>The service (<code>duo/front.py</code>)</summary>
+
+`./duo.sh up` starts it with these; `python3 duo/front.py --help` lists them.
+
+| option | from | meaning |
+|---|---|---|
+| `--host`, `--port` | `SERVE_HOST`, `SERVE_PORT` | where it listens |
+| `--max` | `MAX_SEQS` (8) | requests at once; more wait their turn |
+| `--homes` | `ALONE` | the stations that may go on alone |
+| `--warm` | | a few requests of its own before the first client's |
+| `--a`, `--b`, `--a-ctl`, `--b-ctl` | `LINK_*`, `ENGINE_PORT` | the engines and their control ports |
+
+</details>
+
+## Switches that are off: experiments and diagnostics
+
+The code reads more switches than `duo.env` sets. Everything above is what the release runs and was measured with.
+The switches below are off by default, and nothing in the README was measured with them: some were tried and lost
+([sharding-attempts.md](sharding-attempts.md) says which and why), some are built but not yet measured in serving, some
+only write diagnostics. Leave them off for serving.
+
+<details>
+<summary>The main ones</summary>
+
+| switches | what they are | why off |
+|---|---|---|
+| `K31_LS_MANY_UP`, `K31_LS_MANY_HALF` | steps of 9 to 32 rows end in one kernel that adds the other station's half (and, with the second, each station computes one of the two shared experts for them) | their unit tests pass; not yet measured in serving |
+| `K31_MANY_NOPREP` | steps of 9 to 24 rows without vLLM's preparation kernel | not measured in serving |
+| `K31_I8_T`, `K31_I8_TC`, `K31_I8_ROWS_XA` | other forms of the 8-bit products for a few rows | not the shipped forms; not measured in serving |
+| `K31_PROMPT_SHARED_LATE` | the shared experts of a prompt piece later in the layer | slower, and 4.5 GiB less GPU memory free |
+| `K31_LS_EAGER` | every GPU program loaded at the engine's start | starts take many minutes longer |
+| `K31_DUO_SHARED`, `K31_DUO_WING` | an earlier design: one station's service computes part of the other's layers | test servers only (refused on port 8113); the lockstep replaced it |
+| `K31_MM_D`, `K31_MM_ALLT`, `K31_MM_FEW_COMBINE` | other builds of the expert program | `K31_MM_D` is unfinished and refused; the others are derpk31pro's, not used here (`duo.env` runs `K31_MM_K2`) |
+| `K31_LATE`, `K31_POOL` | experts computed by the Grace cores (derpk31pro's late tier) | not used in the duo profile |
+| `K31_LS_STAMPS`, `K31_LS_DUMPS`, `K31_LS_STAMP_DUMP_S` | diagnostics: the times of every message, and the inputs of the first steps whose fingerprints differ (`K31_LS_DUMPS`, 3 by default) | they only write files |
+| `K31_V_...` | timing stand-ins whose outputs are wrong | refused on port 8113 and on any address but 127.0.0.1 |
+
+</details>

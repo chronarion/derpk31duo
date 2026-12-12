@@ -1,0 +1,194 @@
+"""duomode (K31_DUO_MODES): the mode of every forward, and the watch on the lockstep, on the CPU with stand-ins for the
+lockstep's status words and vLLM's scheduler:
+  - HOME until an epoch; the epoch's forwards counted from its number; a new epoch from inside the lockstep;
+  - anything the kernels count since the epoch began (a receive or send that gave up, inputs that differ), the sampling
+    head's own exchange, or the front's word that the other station is gone takes the engine HOME, with every running
+    request read again (reset_prefix_cache), before the next batch or the next output;
+  - what was counted before the epoch does not; nothing happens in HOME; an idle engine resets nothing; a prefix cache
+    that cannot be reset does not stop the engine;
+  - the receive bound's floor: the epoch's grace, then POST /grace's.
+   python3 -I test_duomode_cpu.py      ("DUOMODE: ALL PASS")"""
+import os
+import sys
+
+os.environ["K31_DUO_MODES"] = "1"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from k31_engine import duomode  # noqa: E402
+
+fails = 0
+
+
+def check(name, cond, info=""):
+    global fails
+    fails += not cond
+    print(f"{'PASS' if cond else 'FAIL'}  {name} {info}", flush=True)
+
+
+class Seq:
+    v = 0
+
+    def fill_(self, x):
+        self.v = x
+
+
+class Words(list):
+    def tolist(self):
+        return list(self)
+
+
+class Ls:
+    def __init__(self):
+        self.status, self.seq, self.serving, self.role = Words([0] * 16), Seq(), True, "A"
+
+
+class Sched:
+    def __init__(self, running):
+        self.running, self.resets, self.fail = running, [], False
+
+    def reset_prefix_cache(self, reset_running_requests=False):
+        self.resets.append(reset_running_requests)
+        self.running = []
+        if self.fail:
+            raise RuntimeError("blocks still held")
+        return True
+
+
+class Wire:
+    bad = None
+
+    def failure(self):
+        b, self.bad = self.bad, None
+        return b
+
+
+def engine(hold=0):
+    duomode.WARM_MS = hold
+    d = duomode.Duo()
+    ls = Ls()
+    ls.status[0], ls.status[1] = 3, 5                     # counted before any epoch (a unit, an earlier run)
+    vs = type("Vs", (), {"wire": Wire()})()
+    d.start(None, ls, None, vs)
+    return d, ls, vs
+
+
+def run(d, n=1):
+    for _ in range(n):
+        d.before_forward(None)
+
+
+d, ls, vs = engine()
+s = Sched(["r"])
+run(d, 2)
+check("HOME until an epoch", d.cur == duomode.HOME and not d.lock_now() and d.m.n["home"] == 2)
+d.watch(s)
+check("nothing is watched in HOME", s.resets == [])
+d.epoch(1, 40)
+s.running = []                                            # (the front starts an epoch only when nothing runs)
+d.watch(s)
+d.watch(s)
+check("before an epoch: the prefix cache emptied, once (both stations start it alike)", s.resets == [False])
+s.resets = []
+run(d)
+check("an epoch: LOCK, counted from its number", d.cur == duomode.LOCK and d.lock_now() and d.m.seq == 41 and
+      ls.seq.v == 40)
+check("its first forwards have a grace", ls.status[10] == duomode.GRACE_MS)
+run(d, 2)
+check("... then none", ls.status[10] == 0 and d.m.seq == 43)
+d.watch(s)
+check("what was counted before the epoch does not break it", d.m.mode == duomode.LOCK and s.resets == [])
+
+for name, word in (("a receive that gave up", 0), ("a send that gave up", 3), ("inputs that differ", 1)):
+    d, ls, vs = engine()
+    s = Sched(["r1", "r2"])
+    d.epoch(1, 10)
+    run(d, 5)
+    ls.status[word] += 1
+    d.watch(s)
+    ok = d.m.mode == duomode.HOME and not d.lock_now() and s.resets == [True]
+    run(d)
+    check(f"{name}: HOME, every running request read again", ok and d.cur == duomode.HOME and d.m.seq == 15, d.m.why)
+    d.watch(s)
+    check("... once", s.resets == [True])
+    d.epoch(2, 99)
+    run(d)
+    d.watch(Sched(["r"]))
+    check("... and the next epoch starts clean", d.m.mode == duomode.LOCK and d.m.seq == 100)
+
+d, ls, vs = engine()
+s = Sched(["r"])
+vs.wire.bad = "a message of before"
+d.epoch(1, 10)
+run(d)
+d.watch(s)
+check("the sampling head's failure before the epoch does not break it", d.m.mode == duomode.LOCK)
+vs.wire.bad = "lost"
+d.watch(s)
+check("... one after it does", d.m.mode == duomode.HOME and s.resets == [True], d.m.why)
+
+d, ls, vs = engine()
+s = Sched(["r"])
+d.epoch(1, 10)
+run(d, 3)
+d.home()
+check("the front's word that the other station is gone waits for the next batch", d.m.mode == duomode.LOCK)
+d.watch(s)
+check("... then HOME, read again", d.m.mode == duomode.HOME and s.resets == [True])
+
+d, ls, vs = engine()
+s = Sched([])
+d.epoch(1, 10)
+run(d, 3)
+ls.status[0] += 1
+d.watch(s)
+check("an idle engine resets nothing", d.m.mode == duomode.HOME and s.resets == [])
+
+d, ls, vs = engine()
+s = Sched(["r"])
+s.fail = True
+d.epoch(1, 10)
+run(d, 3)
+ls.status[0] += 1
+d.watch(s)
+check("a prefix cache that cannot be reset does not stop the engine", d.m.mode == duomode.HOME)
+
+d, ls, vs = engine()
+s = Sched([])
+d.epoch(1, 10)
+run(d, 3)
+d.epoch(2, 70)
+d.watch(s)
+run(d)
+check("a new epoch from inside the lockstep", d.m.mode == duomode.LOCK and d.m.epoch == 2 and d.m.seq == 71 and
+      ls.seq.v == 70)
+
+d, ls, vs = engine(hold=60000)
+check("the warm-up's bound from the start", ls.status[10] == 60000)
+d.epoch(1, 10)
+run(d, 5)
+check("... kept past the epoch's first forwards", ls.status[10] == 60000)
+d.grace(0)
+run(d)
+check("... until POST /grace", ls.status[10] == 0 and d.state()["warm_ms"] == 0)
+# the status words split: counted in the lockstep, or after this station left it (its receives in flight then give up
+# and read stale slots: LC3e's A after the kill, 93 owner tables unlike; expected, never a fault)
+d, ls, vs = engine()                                     # (3 timeouts and 5 inputs before serving: in neither)
+s = Sched(["r"])
+d.epoch(1, 10)
+run(d, 3)
+ls.status[4] += 2                                        # sends that waited, in the lockstep
+ls.status[0] += 1                                        # the receive that gave up: the departure's own cause
+d.watch(s)
+ls.status[0] += 2                                        # after leaving: more receives give up,
+ls.status[2] += 93                                       # and the stale slots' owner tables are unlike
+t = d.state()["tally"]
+check("the words in the lockstep and after leaving it apart", t == {"lockstep": [1, 0, 0, 0, 2],
+                                                                     "after_leaving": [2, 0, 93, 0, 0]}, f"({t})")
+d.epoch(2, 50)
+run(d)
+ls.status[4] += 1
+t = d.state()["tally"]
+check("... and the next epoch's add to the lockstep's", t == {"lockstep": [1, 0, 0, 0, 3],
+                                                              "after_leaving": [2, 0, 93, 0, 0]}, f"({t})")
+
+print("DUOMODE: ALL PASS" if not fails else f"DUOMODE: {fails} FAILED")
+sys.exit(1 if fails else 0)

@@ -1,0 +1,252 @@
+# derpk31duo
+
+A very fast way to serve Kimi K3.1 Pro on two DGX Station GB300s, each with an RTX PRO 6000.
+
+The two stations run every conversation together. Each owns half of the model's experts and computes the ones it owns,
+and a direct cable between the two carries the halves across. If one station fails, the other finishes every answer
+alone. It is built on top of [derpk31pro](https://github.com/chronarion/derpk31pro), which runs the model on one DGX
+Station, and of [vLLM](https://github.com/vllm-project/vllm).
+
+## How fast and how close
+
+| | one station, `default` | one station, `fast` | two stations |
+|---|---|---|---|
+| answering, one conversation (tokens per second) | 76 | 103 | 142 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 227 / 296 / 358 / 509 |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 5,569 / 5,836 |
+| distance from the official model (KLD on fixed text, 32 samples; lower is closer) | 0.0452 (1.8); 0.041 (12-09) | 0.0896 (1.8); 0.071-0.073 (12-09) | 0.0340 |
+| GPQA Diamond, of 198 questions | 186.3 | 188 | 189 |
+
+The one-station numbers are derpk31pro 1.8's as released (its README; the KLD of 2026-11-21), and for the KLD also one
+station on the same harness with the tree of 2026-12-09, a newer tree of the same engine. Both one-station KLD readings
+come before the fix, in this release, of a fault in how the experts' maps were written. The two-station numbers are the
+release panel's of 2026-12-11: lil-bench through the service (30-second cells at temperature 1, the mean of two runs;
+prompts timed to their first token), GPQA Diamond at the model card's settings with 8 questions at a time, and the KLD
+with derpk31pro's harness. Failover capacity, from the same panel: after one station's engine was stopped, the other one
+alone answered at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped
+station's half of the experts from its drive as they were needed; this is not a one-station comparison, and the KLD was
+not measured while alone.
+
+## What you need
+
+This needs **two DGX Station GB300s joined by a cable between their ConnectX-8 network cards**. It does not run on one
+station (use derpk31pro), over ordinary Ethernet, or on other GPUs. On each station:
+
+- an RTX PRO 6000 Blackwell in the second slot,
+- a fast local NVMe drive with derpk31pro's model files (about 1.6 TB),
+- 440 GiB of CPU memory for the engine (a DGX Station has 512 GB),
+- the NVIDIA driver 615 or newer, the same version on both stations,
+- Docker with the NVIDIA Container Toolkit, and the `vllm/vllm-openai:kimi-k31` image,
+- ssh from the station you run `duo.sh` on to the other one.
+
+The cable is one 400 Gb/s QSFP cable from a ConnectX-8 port on one station to the same port on the other, without a
+switch. A second one makes reading prompts a little faster ([how](docs/operations.md#a-second-cable)), and one setting
+lets the cable carry nearly twice as much ([the direct path](docs/operations.md#the-direct-path)).
+
+Nothing else has to be tuned to run. `./duo.sh check` looks at both stations before the first start, and each engine
+looks again in the first seconds of every start; both say what is off, what it costs and how to fix it
+([below](#if-the-log-warns)).
+
+### If the log warns
+
+`./duo.sh check` prints a line for every check: `ok`, `note` (worth knowing), `warn` (slower, or a running service at
+risk) or `PROBLEM` (it will not start until that is fixed). The answers stay correct in every case. The warnings that
+cost the most, first:
+
+- **The user's shared memory is removed at logout** (systemd-logind's RemoveIPC, without lingering): when the last
+  session of the user who started the engines ends, the engines stop. Fix: `sudo loginctl enable-linger USER`.
+- **Flow control is off on the cable**: under load the link drops packets and sends them again, and some steps take
+  much longer. Fix: `sudo ethtool -A INTERFACE rx on tx on` on both stations, kept in the network settings.
+- **The direct path is off** (the network card's Data Direct function cannot reach the GPU: most often the PCI ACS
+  setting, sometimes its driver or an old rdma-core): the cable carries about 227 Gb/s instead of about 390, a layer's
+  message takes about 9 microseconds instead of 7, and long prompts read about 5% slower. Fix: [the direct
+  path](docs/operations.md#the-direct-path) (one kernel setting and a reboot).
+- **The model drive is slow** (under 3 GB/s in a 2-second test at start): the experts the answers need arrive late.
+  Fix: a local Gen5 NVMe drive with nothing else running on it.
+- **The cable is not at 400 Gb/s, or its MTU is below 9000**: slower messages. Fix: a 400G cable port to port, and
+  MTU 9000 on both ends ([connecting the stations](docs/operations.md#connecting-the-stations)).
+
+[docs/operations.md](docs/operations.md#what-duosh-check-looks-at) lists every check, with what it costs and its fix.
+
+## Getting started
+
+1. Get the model files onto one station, as [derpk31pro's Getting
+   started](https://github.com/chronarion/derpk31pro#getting-started) describes (a station that runs derpk31pro has
+   them already). `./duo.sh sync --data` copies them to the other station over the cable.
+2. Connect the stations: [the cable, an address at each end, ssh](docs/operations.md#connecting-the-stations).
+3. On one of them:
+
+```bash
+git clone https://github.com/chronarion/derpk31duo && cd derpk31duo
+cp pair.example.env pair.env         # edit it: the other station's name, the cable's two addresses
+cp config.example.env config.env     # edit it: where the model files are
+./duo.sh sync                        # the code (and config.env, if the other has none) to the other station, built on both
+./duo.sh net                         # prints the cable's settings for both stations; --apply sets them
+./duo.sh sync --data                 # only if the other station has no model files yet
+./duo.sh check                       # what is missing, slow, or different between the two stations
+./duo.sh up                          # 10 to 15 minutes (the first time, about 25)
+```
+
+The service is then an OpenAI-compatible API on `http://127.0.0.1:8113`, model name `kimi-k3.1-pro`. `./duo.sh status`
+shows how it is doing, `./duo.sh down` stops both stations. [docs/operations.md](docs/operations.md) covers the rest.
+
+## How it works
+
+**Sharded dynamic expert caching across machines, with coordination-free cache decisions.** Each station owns half of
+the experts and keeps the ones in use in its GPU memory. Which ones those are changes as the conversations go on, and
+both stations decide each change alike from the routing they both computed, without a message about it.
+
+**Each station computes half of the heavy parts.** Kimi K3.1 Pro is a mixture of experts: at each of its 92 expert
+layers, a token is worked on by 16 of 896 small networks. Each expert belongs to one of the two stations. Both run the
+same model on the same tokens with the same arithmetic, so both know which experts a token picked without asking. Each
+then computes the picked experts it owns, sends their sum across, and adds the sum that arrives. Half of the attention
+and half of the output layer are shared out the same way. The stations trade halves some 160 times for every step of a
+few tokens, about 57 steps a second.
+
+**Why two stations help.** An expert answers exactly, and fastest, when it sits in GPU memory, and one
+station's GPU memory holds only an eighth of the experts. With half of the experts each, the pair keeps twice as many
+there.
+
+**Staying in step.** The two must never do different things: they would add halves of different answers. So every
+request gets a number, and both stations start it, and end it, at the same step; random choices come from the same
+seed; experts move into GPU memory by a rule that both work out alike. And every message across the cable carries a
+fingerprint of what its sender computed from, which the receiver compares with its own. Strategy games have kept
+players' computers in step this way since the 1990s.
+
+**When something fails.** A station that hears nothing from the other for a second goes on alone, at one station's
+speed: it reads the conversations under way again, and their answers continue where they were. If the fingerprints ever
+differ, the same happens on one station, and the two start together again once those answers are done. No word computed
+from a broken step is ever sent.
+
+**Several conversations.** Up to eight run at once, each on both stations, sharing room for 524,288 tokens of
+context in GPU memory. A step guesses a few words ahead of each answer and checks the guesses; the more answers at
+once, the fewer guesses for each, since wrong ones cost the most then. While a long prompt is being read, the others
+keep answering: each piece of the prompt is followed by 16 steps of answers. That leaves the prompt about 63% of its
+speed and the answers about 30% of theirs (a 25,000-token prompt beside three answers).
+
+[docs/sharding-attempts.md](docs/sharding-attempts.md) lists every way we tried to split the model between the two
+stations, what each gave, and why it stayed or went.
+
+## How it relates to other work
+
+Much of the layout is borrowed. Running the router on every machine and giving each machine whole experts, whose
+partial results are then added, was described for training by Chen et al. (Pipeline MoE, 2023) and is what vLLM's
+expert parallelism does with one data-parallel rank; Wang et al. (Moebius) measured why adding results suits small
+batches better than sending tokens to their experts. Running the same computation on every machine from the same inputs,
+numbering the turns and comparing a checksum of the state, comes from networked games (Age of Empires, Glenn Fiedler's
+deterministic lockstep, GGPO) and from deterministic databases (Calvin).
+
+Here both machines also work out, step by step, the same plan of which experts sit in GPU memory, and every message
+between them carries a check that they still agree; we have not found another system that keeps such a plan in step
+without messages.
+
+## What it does not do
+
+- It serves the Chat Completions and Completions APIs, one answer per request: no `n` above 1 and no beam search.
+- It does not keep old conversations in CPU memory, as derpk31pro does: one that GPU memory no longer holds is read
+  again from its first token.
+- A station that failed joins again only with `./duo.sh restart`, which takes 10 to 15 minutes.
+- It reads text only; images come in a later release.
+
+<details>
+<summary>Settings</summary>
+
+Three files; [docs/configuration.md](docs/configuration.md) explains every line.
+
+| file | what it says | where |
+|---|---|---|
+| `pair.env` | where the other station is, the cable's addresses, the service's address | the station you run `duo.sh` on |
+| `config.env` | where the model files are | each station |
+| `engine/profiles/duo.env` | how the engines run (nothing to change) | copied to both by `./duo.sh sync` |
+
+| setting | default | meaning |
+|---|---|---|
+| `SERVE_HOST`, `SERVE_PORT` | 127.0.0.1, 8113 | where the service listens |
+| `ALONE` | both | which stations may go on alone when the other fails |
+| `K31_LS_TIMEOUT_MS` | 1000 | how long a step waits for the other station before going on alone, in milliseconds |
+| `K31_LS_DECODE_BETWEEN` | 16 | steps of answers between two pieces of a prompt |
+| `MAX_SEQS` | 8 | conversations at once |
+
+</details>
+
+<details>
+<summary>Files</summary>
+
+| path | what it is |
+|---|---|
+| `duo.sh` | starts, stops and checks both stations |
+| `duo/front.py` | the service: hands every request to both engines, passes on the answer |
+| `duo/duolink.cc`, `duo/duok.cu`, `duo/upst.cu` | the messages between the two GPUs |
+| `engine/k31_engine/lockstep.py`, `owner.py` | a layer's exchange; which station owns which expert |
+| `engine/k31_engine/duomode.py`, `lsadmit.py` | working together or alone; which requests start and stop at which step |
+| `duo/sim/` | the whole service without GPUs, for testing |
+| everything else | derpk31pro |
+
+</details>
+
+<details>
+<summary>Tests without a GPU</summary>
+
+`bash duo/run_cpu_tests.sh` runs every test that needs no GPU, each in the vLLM image, and ends with
+`CPU TESTS: ALL PASS (N passed, M skipped: ...)`. A test whose native library is not built yet is skipped and says
+which; `BUILD=1 bash duo/run_cpu_tests.sh` builds them first (about 5 minutes). `bash duo/sim/run.sh` runs the whole
+service, both engines and the front, without GPUs.
+
+</details>
+
+## Citing
+
+```bibtex
+@misc{derpk31duo,
+  author = {chronarion},
+  title  = {derpk31duo: Sharded dynamic expert caching across machines, with coordination-free cache decisions},
+  year   = {2026},
+  url    = {https://github.com/chronarion/derpk31duo}
+}
+```
+
+## Credits
+
+Built on top of:
+
+- [derpk31pro](https://github.com/chronarion/derpk31pro), the engine on each station; its README credits what that
+  engine builds on.
+- [vLLM](https://github.com/vllm-project/vllm), which serves the model in its `kimi-k31` image, with
+  [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)'s MegaMoE kernel for the experts.
+- Moonshot AI's Kimi K3.1 Pro and Inferact's DSpark draft model.
+
+Papers and articles behind what is here:
+
+- The model's own parts this design has to keep in step: its sparse attention and the indexer that picks the tokens
+  each row reads, DeepSeek-AI, [DeepSeek-V3.2: Pushing the Frontier of Open Large Language
+  Models](https://arxiv.org/abs/2512.02556); its linear attention, split here between the stations by heads, Kimi
+  Team, [Kimi Linear: An Expressive, Efficient Attention Architecture](https://arxiv.org/abs/2510.26692).
+- Guessing a few words ahead and checking the guesses in one step: Leviathan, Kalman and Matias, [Fast Inference from
+  Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192); Chen et al., [Accelerating Large Language
+  Model Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318). Fewer guesses for each answer when more
+  answers run at once: Liu et al., [TurboSpec: Closed-loop Speculation Control System for Optimizing LLM Serving
+  Goodput](https://arxiv.org/abs/2406.14066).
+- Every machine routes for itself, owns whole experts, and adds up partial results: Chen et al., [Pipeline MoE: A
+  Flexible MoE Implementation with Pipeline Parallelism](https://arxiv.org/abs/2304.11414); vLLM's [expert
+  parallelism](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html). Why that suits few
+  conversations at a time: Wang et al., [Moebius: Serving Mixture-of-Expert Models with Seamless Runtime Parallelism
+  Switch](https://arxiv.org/abs/2606.26607).
+- Keeping machines in step by running the same computation on the same commands, numbering the turns and comparing
+  checksums: Bettner and Terrano, [1500 Archers on a
+  28.8](https://www.gamedeveloper.com/programming/1500-archers-on-a-28-8-network-programming-in-age-of-empires-and-beyond);
+  Fiedler, [Deterministic Lockstep](https://gafferongames.com/post/deterministic_lockstep/); the [GGPO developer
+  guide](https://raw.githubusercontent.com/pond3r/ggpo/master/doc/DeveloperGuide.md)'s sync test, which repeats each
+  step and compares. Agreeing on the order of requests, then running them without further talk: Thomson et al.,
+  [Calvin: Fast Distributed Transactions for Partitioned Database
+  Systems](https://www.cs.princeton.edu/courses/archive/fall19/cos418/papers/calvin.pdf).
+- The same bits from the same work: He, [Defeating Nondeterminism in LLM
+  Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/); sums kept in integers, so
+  their order does not change the result, Le Grand, Götz and Walker, [SPFP: Speed without compromise, a mixed precision
+  model for GPU accelerated molecular dynamics simulations](https://doi.org/10.1016/j.cpc.2012.09.022).
+- A CPU thread that sends the GPU's messages: Mao et al., [UCCL-EP: Portable Expert-Parallel
+  Communication](https://arxiv.org/abs/2512.19849); how such a thread compares with the GPU sending them itself:
+  Hamidouche et al., [GPU-Initiated Networking for NCCL](https://arxiv.org/abs/2511.15076).
+
+## License
+
+MIT (see LICENSE); third-party parts are listed in NOTICE.

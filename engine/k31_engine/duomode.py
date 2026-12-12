@@ -1,0 +1,414 @@
+"""K31_DUO_MODES=1 (with K31_LS and K31_LS_ADMIT): one engine, two modes (docs/release-architecture.md).
+
+  LOCK   the sharded lockstep (lockstep.py): both stations compute every forward, each the experts it owns
+  HOME   this station alone: no owner mask, no exchange, a plain engine's code and graphs
+
+Each mode has its own CUDA graphs, captured at start-up: first the HOME set (everything a plain engine captures), then
+the LOCK set (vLLM's own capture_model: the drafter's graphs and the workspace lock come with it). hook.py calls
+before_forward / after_forward around every forward; the mode picks the set: it is part of the breakable graphs' key
+(key) and selects the FULL graphs' dict. lock_now() is what hook.py's forward paths ask (_ls(): the LockStep in LOCK,
+None in HOME; always the LockStep without K31_DUO_MODES, as before).
+
+HOME -> LOCK: an epoch (control port): the message counter starts again from a number both stations get, and from the
+next forward this station runs LOCK. The front asks only when nothing is in flight.
+
+LOCK -> HOME: when the lockstep has broken (a receive gave up, so the other station is gone or much too late; or the
+stations' inputs differed), or the front says that the other station is gone. The kernels count both in the lockstep's
+status words (mapped host memory), and lsadmit.py's hooks in vLLM's scheduler look at them (watch) before every batch
+is made and before every batch's output is taken. An output is taken only once its forward has finished, so no token
+of a broken forward ever goes out. Then everything in flight is dropped and every running request is read again from
+its tokens (vLLM's reset_prefix_cache(reset_running_requests=True)): nothing a broken forward wrote into the KV cache or
+the linear-attention states is kept. While the lockstep holds this costs nothing.
+
+  K31_DUO_CTL=addr:port the control port (GET /state, POST /home, POST /epoch {"n": .., "seq0": .., "cmd0": ..},
+                        POST /cmd {"n": .., "abort": id} or {"n": .., "end": M}: lsadmit.py, POST /grace {"ms": ..})
+  K31_DUO_WARM_MS=0     how long every receive waits at least (ms) until POST /grace {"ms": 0}: the first requests
+                        compile and load kernels, on each station in its own time, which must not look like a lost
+                        station (the front's warm-up requests, then its POST /grace)
+  K31_DUO_GRACE_MS=5000 the same for an epoch's first forwards (the stations' first requests arrive a little apart)
+"""
+import collections
+import json
+import os
+import sys
+import threading
+import time
+
+ON = os.environ.get("K31_DUO_MODES", "0") == "1"
+CTL = os.environ.get("K31_DUO_CTL", "")
+GRACE_MS = int(os.environ.get("K31_DUO_GRACE_MS", "5000") or 0)
+WARM_MS = int(os.environ.get("K31_DUO_WARM_MS", "0") or 0)
+LOCK, HOME = "LOCK", "HOME"
+_LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
+
+
+class Machine:
+    """Which mode each forward runs in, on one station: bookkeeping only (tests/test_duomode_cpu.py). Forwards are
+    counted by the lockstep's message counter (`seq`), which advances once per LOCK forward on both stations alike."""
+
+    def __init__(self):
+        self.mode = HOME
+        self.seq = 0                           # the counter after the last launched LOCK forward
+        self.base = 0                          # the counter this epoch started from
+        self.epoch = 0
+        self.want_epoch = None                 # (n, seq0), applied at the next forward
+        self.want_home = False                 # home before the next batch (the other station is gone)
+        self.why = ""                          # why this station last left LOCK
+        self.n = {"lock": 0, "home": 0, "epochs": 0, "left": 0}
+
+    def launch(self):
+        """A forward is about to be launched: (its mode, the counter to start from when it begins an epoch or None)."""
+        start = None
+        if self.want_epoch is not None:
+            self.epoch, start = self.want_epoch
+            self.want_epoch = None
+            self.want_home = False
+            self.mode, self.base, self.seq = LOCK, start, start
+            self.n["epochs"] += 1
+        if self.mode == LOCK:
+            self.seq += 1
+        self.n["lock" if self.mode == LOCK else "home"] += 1
+        return self.mode, start
+
+    def leave(self, why: str) -> None:
+        self.mode, self.want_home, self.why = HOME, False, why
+        self.n["left"] += 1
+
+    def state(self) -> dict:
+        return {"mode": self.mode, "epoch": self.epoch, "seq": self.seq, "base": self.base,
+                "epoch_pending": self.want_epoch, "home_pending": self.want_home, "left_lock": self.why,
+                "counts": dict(self.n)}
+
+
+class Duo:
+    """The engine's side: the graph sets, the mode of every forward, the watch on the lockstep."""
+
+    def __init__(self):
+        self.m = Machine()
+        self.runner = None
+        self.ls = None
+        self.res = None
+        self.vs = None                         # K31_LS_VSPLIT's VSplit (its own messages can be lost too)
+        self.sets = None                       # {mode: FULL graphs dict} once captured
+        self.draft = None                      # the drafter's (graph manager, {mode: graphs}), if its graphs differ too
+        self.force = None                      # capture: the mode being captured
+        self.cur = LOCK if not ON else HOME    # the mode of the forward now running (or last run)
+        self.ends = collections.deque()        # (seq, end event) of LOCK forwards not yet known complete
+        self.last_t = 0.0
+        self.base0 = (0, 0, 0)                 # the status words' counts at the epoch's start
+        # the status words [0]-[4] (receives that gave up, inputs and owner tables unlike, sends that gave up, sends that
+        # waited) split by where they were counted: in the lockstep, or after this station left it (the receives in
+        # flight then give up and read stale slots: expected, never a fault); duo.sh status shows the two apart
+        self.tally = {"lockstep": [0] * 5, "after_leaving": [0] * 5}
+        self.mark = None                       # (the words, the bucket) when the current mode began
+        self.hold_ms = WARM_MS                 # the receive bound's floor now (POST /grace)
+        self.cache_reset = None                # the epoch (n, seq0) whose prefix cache was emptied before it began
+
+    # -------------------------------------------------------------------------------------------- which path
+    def lock_now(self) -> bool:
+        """Whether this forward (or this capture) runs the lockstep."""
+        return (self.force or self.cur) == LOCK
+
+    def key(self, *a, **kw):
+        """The breakable graphs' extra key: the mode (a set per mode; one set for prompt chunks, pgraphs.py)."""
+        from . import pgraphs
+        return pgraphs.key(kw, self.force or self.cur)
+
+    # -------------------------------------------------------------------------------------------- capture
+    def capture(self, runner, orig, a, kw):
+        """capture_model with a set of graphs per mode: HOME (all of a plain engine's), then vLLM's own capture_model
+        in LOCK (the drafter's graphs and the workspace lock come with it)."""
+        import torch
+        from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+        mgr, dm = runner.cudagraph_manager, self._drafter(runner)
+        if mgr is None or not mgr.needs_capture():
+            return orig(runner, *a, **kw)
+        if not mgr.use_breakable_cg and mgr.cudagraph_mode.has_piecewise_cudagraphs():
+            raise RuntimeError("K31_DUO_MODES needs vLLM's breakable CUDA graphs (VLLM_USE_BREAKABLE_CUDAGRAPH=1)")
+        if mgr.use_breakable_cg:
+            mgr.init_breakable_cg_runner(runner.model, key_fn=self.key)
+        t0, free0 = time.time(), torch.cuda.mem_get_info()[0]
+        self.force = HOME
+        try:
+            with freeze_gc_for_cudagraph_capture():
+                torch.accelerator.empty_cache()
+                buf = runner.pcp_manager.input_buffers if runner.pcp_manager is not None else runner.input_buffers
+                mgr.capture(runner.model, runner.model_state, buf, runner.intermediate_tensors, runner.block_tables,
+                            runner.attn_groups, runner.kv_cache_config, pcp_manager=runner.pcp_manager,
+                            has_lora=runner.lora_config is not None,
+                            use_aux_hidden_state_outputs=runner.use_aux_hidden_state_outputs,
+                            progress_bar_desc="Capturing HOME CUDA graphs")
+                if dm is not None:
+                    from vllm.v1.worker.workspace import use_workspace_lane
+                    with use_workspace_lane(runner._draft_workspace_lane):
+                        runner.speculator.capture()
+        finally:
+            self.force = None
+        home = mgr.graphs
+        if dm is not None:
+            draft_home, dm.graphs, dm._graphs_captured = dm.graphs, {}, False
+        torch.accelerator.empty_cache()
+        t1, free1 = time.time(), torch.cuda.mem_get_info()[0]
+        mgr.graphs, mgr._graphs_captured = {}, False
+        self.force = LOCK
+        try:
+            out = orig(runner, *a, **kw)
+        finally:
+            self.force = None
+        lock = mgr.graphs
+        self.sets = {HOME: home, LOCK: lock}
+        mgr.graphs = home
+        if dm is not None:
+            self.draft = (dm, {HOME: draft_home, LOCK: dm.graphs})
+            dm.graphs = draft_home
+            from . import draftfew                           # (K31_DRAFT_FEW: its own managers, one per count and set)
+            draftfew.set_mode(HOME)
+        t2, free2 = time.time(), torch.cuda.mem_get_info()[0]
+        gib = 1 << 30
+        _LOG(f"K31_DUO_MODES: two graph sets: HOME ({len(home)} FULL) in {t1 - t0:.0f} s, "
+             f"{(free0 - free1) / gib:.2f} GiB; LOCK ({len(lock)} FULL) and the drafter's in {t2 - t1:.0f} s, "
+             f"{(free1 - free2) / gib:.2f} GiB; {free2 / gib:.2f} GiB of GPU memory free")
+        return out
+
+    @staticmethod
+    def _drafter(runner):
+        """The drafter's graph manager where its graphs depend on the mode (K31_LS_VSPLIT_DRAFT: half of its head, and
+        an exchange for the other half, inside them); else None."""
+        from . import vsplit
+        spec = getattr(runner, "speculator", None)
+        return getattr(spec, "query_cudagraph_manager", None) if vsplit.ON and vsplit.DRAFT else None
+
+    # -------------------------------------------------------------------------------------------- serving
+    def start(self, runner, ls, res=None, vs=None) -> None:
+        """vLLM's start-up is over (after LockStep.start_serving): HOME from here until an epoch; the control port."""
+        self.runner, self.ls, self.res, self.vs = runner, ls, res, vs
+        self.m = Machine()
+        ls.status[10] = self.hold_ms
+        self._roll("after_leaving")                          # (HOME until the first epoch: counted apart)
+        self._set(HOME)
+        _LOG("K31_DUO_MODES: serving in HOME until the front starts the lockstep")
+        if CTL:
+            self._control(CTL)
+
+    def _words(self) -> list:
+        return [int(x) for x in self.ls.status[:5]] if self.ls is not None else [0] * 5
+
+    def _roll(self, bucket: str) -> None:
+        """The words counted since the last mode change go to its bucket; from here on they go to `bucket`."""
+        w = self._words()
+        if self.mark is not None:
+            old, b = self.mark
+            self.tally[b] = [t + max(0, x - y) for t, x, y in zip(self.tally[b], w, old)]
+        self.mark = (w, bucket)
+
+    def tallies(self) -> dict:
+        """tally, with the words counted since the last mode change in their bucket."""
+        out = {k: list(v) for k, v in self.tally.items()}
+        if self.mark is not None and self.ls is not None:
+            old, b = self.mark
+            out[b] = [t + max(0, x - y) for t, x, y in zip(out[b], self._words(), old)]
+        return out
+
+    def _set(self, mode: str) -> None:
+        """Whatever runs next runs in `mode`: the graphs, the residency."""
+        self.cur = mode
+        if self.sets is not None:
+            self.runner.cudagraph_manager.graphs = self.sets[mode]
+        if self.draft is not None:
+            self.draft[0].graphs = self.draft[1][mode]
+            from . import draftfew                           # (each smaller draft count's graphs of this set)
+            draftfew.set_mode(mode)
+        res = self.res
+        if res is None:
+            return
+        from . import resmode
+        resmode.set_mode(res, mode == LOCK)                  # whose experts come in; HOME: every one's
+
+    def before_forward(self, so) -> None:
+        """Before a forward (execute_model, a step that scheduled tokens): its mode, its graphs, the epoch's start."""
+        if self.ls is None or not self.ls.serving:
+            return
+        m = self.m
+        while self.ends and self.ends[0][0] <= m.seq - 1:    # every LOCK forward but the last one is complete now
+            self.ends.popleft()[1].synchronize()
+        mode, start = m.launch()
+        if start is not None:
+            self._begin(start)
+            _LOG(f"K31_DUO_MODES: LOCK from lockstep forward {m.seq} on (epoch {m.epoch})")
+        if mode != self.cur:
+            self._set(mode)
+        if self.res is not None:
+            from . import resmode
+            resmode.feed(self.res)
+        if mode == LOCK:
+            from . import lsadmit
+            lsadmit.before_forward(m.seq)                    # this forward's control byte
+            if m.seq == m.base + 3:                          # (the epoch's first forward has finished)
+                self.ls.status[10] = self.hold_ms
+
+    def after_forward(self, so) -> None:
+        """After a forward was launched: its end event."""
+        self.last_t = time.time()
+        if self.ls is None or not self.ls.serving or self.cur != LOCK:
+            return
+        import torch
+        ev = torch.cuda.Event()
+        ev.record()
+        self.ends.append((self.m.seq, ev))
+
+    # -------------------------------------------------------------------------------------------- the watch
+    def counts(self) -> tuple:
+        st = self.ls.status
+        return int(st[0]), int(st[3]), int(st[1])
+
+    def broken(self):
+        """Why the lockstep cannot go on (None: it can): anything counted since the epoch began."""
+        c, b = self.counts(), self.base0
+        if c[0] != b[0] or c[1] != b[1]:
+            return "the other station's part of a step did not come in time"
+        if c[2] != b[2]:
+            s = int(self.ls.status[7]) & 0xFFFFFFFF
+            return f"the stations' inputs differed (first in step {s >> 8}, layer tag {s & 255})"
+        f = self.vs.wire.failure() if self.vs is not None else None
+        return f"the sampling head's exchange failed ({f})" if f is not None else None
+
+    def watch(self, sched) -> None:
+        """vLLM's scheduler `sched` is about to make a batch, or to take one's output: if the lockstep has broken (or
+        its other station is gone, or the front starts a new epoch), HOME, and every running request read again."""
+        m = self.m
+        if m.mode != LOCK and m.want_epoch is not None and self.ls is not None and m.want_epoch != self.cache_reset:
+            # a lockstep epoch begins at the next forward: both stations start it with an empty prefix cache, since what
+            # each cached alone differs (a conversation that one station went on with alone would otherwise find other
+            # cached rows on each). Nothing runs then (the front starts an epoch only when nothing is in flight)
+            self.cache_reset = m.want_epoch
+            try:
+                ok = sched.reset_prefix_cache()
+            except RuntimeError as ex:
+                ok, _ = False, ex
+            if ok is False:
+                _LOG("K31_DUO_MODES: the prefix cache could not be emptied before the epoch (requests still hold blocks): "
+                     "the stations may find different cached rows")
+            return
+        if m.mode != LOCK or self.ls is None or not self.ls.serving:
+            return
+        why = self.broken()
+        if why is None and m.want_home:
+            why = "the other station is gone"
+        if why is None and m.want_epoch is not None:
+            why = "a new epoch"
+        if why is None:
+            return
+        n = len(getattr(sched, "running", ()))
+        m.leave(why)
+        self._roll("after_leaving")
+        self.ends.clear()
+        self._set(HOME)
+        _LOG(f"K31_DUO_MODES: HOME after lockstep forward {m.seq}: {why}; {n} running requests are read again")
+        if n:
+            try:
+                sched.reset_prefix_cache(reset_running_requests=True)
+            except RuntimeError as ex:                       # (they were preempted all the same)
+                _LOG(f"K31_DUO_MODES: the prefix cache was not reset: {ex}")
+
+    # -------------------------------------------------------------------------------------------- switches
+    def _begin(self, start: int) -> None:
+        """An epoch begins with this forward: the message counter, what counts as broken from here on."""
+        ls = self.ls
+        ls.seq.fill_(int(start))
+        ls.status[7] = ls.status[9] = 0
+        ls.status[10] = max(GRACE_MS, self.hold_ms)
+        if self.vs is not None:
+            self.vs.wire.failure()                           # (what failed before the epoch counts no more)
+        self.base0 = self.counts()
+        self._roll("lockstep")
+        self.ends.clear()
+        if self.res is not None:
+            from . import resmode
+            resmode.set_mode(self.res, True)
+            resmode.begin_epoch(self.res)                    # (the plan: both stations from the same state)
+
+    def home(self) -> dict:
+        """Home before the next batch (the other station is gone)."""
+        self.m.want_home = True
+        return self.state()
+
+    def grace(self, ms: int) -> dict:
+        """Every receive waits at least this long from now on (0: the bounds as set): the warm-up's end."""
+        self.hold_ms = int(ms)
+        if self.ls is not None:
+            self.ls.status[10] = self.hold_ms
+        return self.state()
+
+    def epoch(self, n: int, seq0: int, cmd0: int = 1) -> dict:
+        """An epoch at the next forward; cmd0: the front's first command of it (lsadmit.py)."""
+        from . import lsadmit
+        if lsadmit.STATE is not None:
+            lsadmit.STATE.adm.reset(int(cmd0) - 1)
+        self.m.want_epoch = (int(n), int(seq0))
+        return self.state()
+
+    def state(self) -> dict:
+        d = self.m.state()
+        d["role"] = getattr(self.ls, "role", None)
+        d["serving"] = bool(self.ls is not None and self.ls.serving)
+        d["status"] = self.ls.status.tolist() if self.ls is not None else None
+        d["tally"] = self.tallies() if self.ls is not None else None   # (status [0]-[4]: in the lockstep / after leaving it)
+        d["last_forward_s"] = round(time.time() - self.last_t, 3) if self.last_t else None
+        d["warm_ms"] = self.hold_ms
+        from . import lsadmit
+        d["admit"] = lsadmit.state()
+        return d
+
+    def _control(self, addr: str) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        host, port = addr.rsplit(":", 1)
+        duo = self
+
+        class H(BaseHTTPRequestHandler):
+            def _send(self, code, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path.split("?")[0] in ("/state", "/health"):
+                    return self._send(200, duo.state())
+                return self._send(404, {"error": "GET /state"})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    p = self.path.split("?")[0]
+                    if p == "/home":
+                        return self._send(200, duo.home())
+                    if p == "/epoch":
+                        return self._send(200, duo.epoch(body["n"], body["seq0"], body.get("cmd0", 1)))
+                    if p == "/grace":
+                        return self._send(200, duo.grace(body["ms"]))
+                    if p == "/cmd":                          # an abort of the front's, or the end of an earlier
+                        from . import lsadmit                # front's requests (lsadmit.py)
+                        if "end" in body:
+                            return self._send(200, lsadmit.end(body["n"], body["end"]))
+                        return self._send(200, lsadmit.abort(body["n"], body["abort"]))
+                    return self._send(404, {"error": "POST /home, /epoch, /grace, /cmd"})
+                except (KeyError, ValueError, TypeError) as ex:
+                    return self._send(400, {"error": f"{type(ex).__name__}: {ex}"})
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer((host, int(port)), H)
+        threading.Thread(target=srv.serve_forever, name="k31-duo-control", daemon=True).start()
+        _LOG(f"K31_DUO_MODES: the control port on {addr}")
+
+
+DUO = Duo()
+
+
+def lock_now() -> bool:
+    """hook.py's _ls(): whether the LockStep is in use now."""
+    return DUO.lock_now() if ON else True

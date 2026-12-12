@@ -1,0 +1,144 @@
+"""K31_HQ=1 (docs/hq.md; needs K31_NOPREP_FRONT, K31_SHARED_I8, K31_LS_SHARED_HALF): everything that reads h in a lean
+decode call's MoE layer in one kernel (duo/hq.cu): the router's logits (as sums the routing front polls), the latent down
+(with MegaMoE's MXFP8 rows), the station's shared half up to its act, h's checksum."""
+import ctypes
+import os
+import sys
+
+import torch
+
+ON = os.environ.get("K31_HQ", "0") == "1"
+PDL = os.environ.get("K31_PDL", "0") == "1"
+FORM = int(os.environ.get("K31_HQ_FORM", "2"))       # 2: k_hq; 3: k_hq3 (the latent rows first; docs/hq.md)
+RING = int(os.environ.get("K31_HQ_RING", "5" if FORM == 3 else "3"))   # rounds in flight per block (of 16 KB; 32 KB)
+# K31_CARVEOUT=1: our kernels ask for all of an SM's memory as shared memory. The driver picks the split between shared
+# memory and L1 per kernel, and a block only joins an SM whose split suits it: without this the routing front's block waits
+# 15 us for one of the merged kernel's SMs (tests/test_hq_gpu.py)
+CARVEOUT = os.environ.get("K31_CARVEOUT", "0") == "1"
+EARLY = ON and os.environ.get("K31_HQ_EARLY", "0") == "1"
+_MARK: dict = {"ev": None, "idx": -1}
+NR, NL, NU, H = 896, 3584, 3072, 7168
+_LIB: dict = {}
+_LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
+
+
+class HqArgs(ctypes.Structure):
+    """duo/hq.cu's HqArgs."""
+    _fields_ = [(n, ctypes.c_void_p) for n in
+                ("x", "wr", "wl", "wg", "wu", "sl", "sg", "su", "acc", "y", "xq", "xsf", "act", "cnt", "cks", "nrows",
+                 "word_l", "seq_ctr", "stamps", "times")] + \
+        [(n, ctypes.c_longlong) for n in ("row0", "xq_sm", "xsf_sm")] + [("tag", ctypes.c_ulonglong)] + \
+        [("beta", ctypes.c_float), ("lbeta", ctypes.c_float), ("T", ctypes.c_int), ("R", ctypes.c_int),
+         ("stamp_mask", ctypes.c_uint32), ("early", ctypes.c_int)]
+
+
+def lib():
+    if "l" not in _LIB:
+        l = ctypes.CDLL(os.environ.get("K31_HQ_LIB", "/duo/libhq.so"))
+        V, I = ctypes.c_void_p, ctypes.c_int
+        l.hq_launch.argtypes = [V, V, I]
+        l.hq_down.argtypes = [V, V, V, I, I, V, V, I, I, V, V, I, I]
+        if l.hq_args_bytes() != ctypes.sizeof(HqArgs):
+            raise RuntimeError(f"K31_HQ: libhq.so's arguments are {l.hq_args_bytes()} B, this module's "
+                               f"{ctypes.sizeof(HqArgs)} B (rebuild it: duo/build.sh)")
+        if l.hq_form(FORM):
+            raise RuntimeError(f"K31_HQ_FORM={FORM}: 2 or 3")
+        if CARVEOUT and l.hq_carveout(100):
+            raise RuntimeError("K31_CARVEOUT: libhq.so's kernels did not take it")
+        out = (ctypes.c_int * 4)()
+        l.hq_layout(out)
+        _LIB["l"], _LIB["layout"] = l, tuple(out)
+    return _LIB["l"]
+
+
+def scratch(dev):
+    """The router's sums (int64, 0 between calls: the routing front clears what it read) and the kernel's counter: one
+    of each, as a forward's calls run one after another."""
+    if "s" not in _LIB:
+        lib()
+        n = _LIB["layout"][0]
+        _LIB["s"] = (torch.zeros((n // NR, NR), dtype=torch.int64, device=dev),
+                     torch.zeros(1, dtype=torch.int32, device=dev))
+    return _LIB["s"]
+
+
+def pack_router(w: torch.Tensor) -> torch.Tensor:
+    """The router's bf16 weight [896, 7168] as f16 in the kernel's order (routerv2.pack's)."""
+    from . import routerv2
+    q = routerv2.pack(w)
+    return q.float().to(torch.float16)
+
+
+def bind(model, log=_LOG) -> None:
+    """Pack every MoE router's weight (the runner's load_model)."""
+    n = nb = 0
+    for m in model.modules():
+        if hasattr(m, "gate") and hasattr(m, "experts") and getattr(m, "use_mega_moe", False):
+            w = getattr(m.gate, "weight", None)
+            if w is not None and w.dtype == torch.bfloat16 and tuple(w.shape) == (NR, H) and \
+                    getattr(m.gate, "out_dtype", torch.float32) == torch.float32 and getattr(m.gate, "bias", None) is None:
+                m.gate._k31_hq = pack_router(w.data).clone()
+                n += 1
+                nb += m.gate._k31_hq.numel() * 2
+    lib()
+    log(f"K31_HQ: {n} router weights packed ({nb / 1e9:.2f} GB more); lean decode calls of 1-8 rows on duo/hq.cu "
+        f"(ring {RING})")
+
+
+def layout() -> tuple:
+    """The router's sums: (fixed-point shift, count bits, the count when complete), for the routing front."""
+    lib()
+    return _LIB["layout"][1:]
+
+
+def launch(x, wr, latent, half, xq, xsf, *, cks=None, nrows=None, row0=0, words=None, stamps=None, stamp_mask=0,
+           times=None, pdl=None, ring=None, early=False):
+    """One launch on the current stream. x: h [T, 7168] bf16; wr: pack_router's; latent: the latent down's w8i.I8W;
+    half: a shhalf.HalfI8; xq, xsf: MegaMoE's input views of the call. words: (word_l, seq_ctr) addresses and the tag.
+    early: its programmatic dependents (MegaMoE) may be placed while it works.
+    Returns (the router's sums, y, act); whoever reads the sums clears them."""
+    dev, T = x.device, x.shape[0]
+    acc, cnt = scratch(dev)
+    y = torch.empty((T, NL), dtype=torch.bfloat16, device=dev)
+    act = torch.empty((T, NU), dtype=torch.bfloat16, device=dev)
+    ptr = lambda t: t.data_ptr() if t is not None else None   # noqa: E731
+    wl_, ctr, tag = words if words is not None else (None, None, 0)
+    a = HqArgs(x.data_ptr(), wr.data_ptr(), latent.q.data_ptr(), half.wg, half.wu, latent.s.data_ptr(), half.sg, half.su,
+               acc.data_ptr(), y.data_ptr(), xq.data_ptr(), xsf.data_ptr(), act.data_ptr(), cnt.data_ptr(), ptr(cks),
+               ptr(nrows), wl_, ctr, stamps, times, int(row0), xq.stride(0), xsf.stride(0) * 4, int(tag), half.beta,
+               half.lbeta, T, (RING if ring is None else ring) if FORM == 3 else min(RING if ring is None else ring, 3 if T > 6 else 4),
+               int(stamp_mask), int(early))
+    rc = lib().hq_launch(torch.cuda.current_stream().cuda_stream, ctypes.addressof(a), int(PDL if pdl is None else pdl))
+    if rc:
+        raise RuntimeError(f"K31_HQ: launch failed ({rc})")
+    return acc, y, act
+
+
+def mark(idx: int) -> None:
+    """K31_HQ_EARLY, in layer idx's attention (before its output projection's launch, on the forward's stream): the layer's
+    routing front may start here. It reads nothing but the sums it polls and runs its code once before they come."""
+    if EARLY:
+        _MARK["ev"], _MARK["idx"] = torch.cuda.Event(), idx
+        _MARK["ev"].record(torch.cuda.current_stream())
+
+
+def marked(idx: int):
+    """The mark of layer idx (an event), once; None if its attention made none."""
+    ev, _MARK["ev"] = _MARK["ev"], None
+    return ev if _MARK["idx"] == idx else None
+
+
+def down(half, act, send=None, done=None, pdl=None, ring=None, early=False):
+    """The down of a shhalf.HalfI8 (its __call__'s second launch) on the current stream: S_e [T, 7168] bf16 for its act
+    [T, 3072]. send: a shhalf.ShSend (the last block sends the rows); done (with send): the address of a word that gets the
+    message's sequence once the rows are there. early: its programmatic dependents launch once all its blocks run."""
+    dev, T = act.device, act.shape[0]
+    y = torch.empty((T, H), dtype=torch.bfloat16, device=dev)
+    d = half.w[1]
+    rc = lib().hq_down(torch.cuda.current_stream().cuda_stream, d.q.data_ptr(), half.sd, half.kd, half.e * NU // 32,
+                       act.data_ptr(), y.data_ptr(), T, 3 if ring is None else ring,
+                       ctypes.addressof(send) if send is not None else None, done, int(early),
+                       int(PDL if pdl is None else pdl))
+    if rc:
+        raise RuntimeError(f"K31_HQ: the down's launch failed ({rc})")
+    return y

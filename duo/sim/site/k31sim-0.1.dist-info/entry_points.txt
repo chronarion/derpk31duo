@@ -1,0 +1,2 @@
+[vllm.platform_plugins]
+k31sim = k31sim.plat:plugin

@@ -1,0 +1,1100 @@
+"""K31_LS, the sharded lockstep's MoE part: both stations run this engine on the same requests; every routed expert has
+exactly one owner (owner.py), each station computes the picks of the experts it owns, and every MoE layer's two routed
+latent partials cross both ways at once (duok.cu's k_x_send / k_x_recv), so both stations continue from the same
+bf16(Q(C_A) + Q(C_B)). No pick list crosses: both stations run the router and top-k themselves (C1 / X0: bit-equal
+across the two GB300s).
+
+  K31_LS=A|B              this station (A dials, B listens; the rest is the same code)
+  K31_LS_PEER=host:port   B's rendezvous (A dials it; B listens on its port); "loop" (tests): the station's queue pair
+                          connected to itself, so it receives its own partials (the mechanics on one GB300)
+  K31_LS_SPLIT=0.5        A's share of the hash space (owner.py)
+  K31_LS_WIRE=0|1         BF16 partials, or int8 with one scale per row and 32 columns
+  K31_LS_NCH=4            chunks per partial (one RDMA write each, posted as each chunk is written)
+  K31_LS_CORE=6           the doorbell proxy's core; K31_LS_CORE_ONLY=1 (default): every other thread of the engine
+                          process moves off it first, so the proxy has it to itself (give the container one more core
+                          than the engine's own, e.g. CPUS=0-47,52 with K31_LS_CORE=52)
+
+Every partial's trailer carries the sender's checksums of the layer's input h and of its owner table: a receiver
+counts mismatches (a desync of the replicated inputs, or of the tables) in `status`, which the log line prints.
+The step counter (on the device) tags every message, so a CUDA graph replays the right sequence. It advances at the
+first MoE layer's exchange of every forward, on the forward's own stream (so graphs replay the increment): both
+stations run the same forwards, while vLLM's engine steps are not the same on both (it calls execute_model for steps
+that schedule nothing, as many as its timing gives; counting those desynchronized L2 and L3).
+The status lives in mapped host memory: a monitor thread logs it every 5 s whenever it changed, even while a forward
+waits; a receive that gives up records the sequence it expected and the one in its landing slot.
+"""
+import ctypes
+import os
+import struct
+import sys
+import threading
+import time
+
+import torch
+
+from . import owner as _owner
+
+ROLE = os.environ.get("K31_LS", "")
+PEER = os.environ.get("K31_LS_PEER", "")
+SPLIT = float(os.environ.get("K31_LS_SPLIT", "0.5") or 0.5)
+WIRE = int(os.environ.get("K31_LS_WIRE", "0") or 0)
+# K31_LS_WIRE_BIG=1: prompt chunks (more than WIRE_BIG_ROWS rows) cross as int8 with one scale per row and 32 columns, about
+# half the bytes of BF16 (both stations sum the same two rounded partials). Decode calls keep K31_LS_WIRE
+WIRE_BIG = int(os.environ.get("K31_LS_WIRE_BIG", "0") or 0)
+WIRE_BIG_ROWS = 64
+NCH = int(os.environ.get("K31_LS_NCH", "4") or 4)
+CORE = int(os.environ.get("K31_LS_CORE", "6") or 6)
+CORE_ONLY = os.environ.get("K31_LS_CORE_ONLY", "1") == "1"
+# the RDMA device of the direct link and its RoCE v2 address's index (duo.sh finds both from the link's address); unset,
+# the port that carries K31_LS_PEER's address, found in sysfs (duo/rdmaaddr.py)
+DEV = os.environ.get("K31_LS_DEV", "") or os.environ.get("K31_DUO_DEV", "")
+GID = int(os.environ.get("K31_DUO_GID", "") or -1)
+# K31_LS_DEV2=DEVICE (and its K31_LS_GID2; both stations alike): a second cable, on the card's other port. The second half of a
+# prompt chunk's pieces (its columns) cross it, on a queue pair of their own; everything else keeps to the first
+DEV2 = os.environ.get("K31_LS_DEV2", "")
+GID2 = int(os.environ.get("K31_LS_GID2", "") or -1)          # (unset: DEV2's own RoCE v2 IPv4 entry)
+# a receiver's liveness bound: a first request's JIT compiles may hold one engine for tens of seconds while the other
+# already waits at an exchange
+TIMEOUT_NS = int(float(os.environ.get("K31_LS_TIMEOUT_MS", "180000")) * 1e6)
+# K31_LS_EAGER_TIMEOUT_MS: the bound of calls outside CUDA graphs (prompt chunks: the stations' per-layer work
+# differs, and a new prompt shape may compile or load kernels), where K31_LS_TIMEOUT_MS is for the captured graphs
+# (baked in at capture: K31_DUO_MODES runs them with 100 ms). Unset: the same bound
+EAGER_TIMEOUT_NS = int(float(os.environ.get("K31_LS_EAGER_TIMEOUT_MS", "0") or 0) * 1e6) or TIMEOUT_NS
+# K31_LS_UPST=1: decode blocks of up to 6 rows end in the staged up-projection (duo/upst.cu, k_up_rows): it holds the
+# up-projection's int8 weights in shared memory before the peer's partial lands, then sums the partials, applies the
+# routed norm and adds the shared output, in one kernel (the partial crosses as one BF16 chunk)
+UPST = os.environ.get("K31_LS_UPST", "0") == "1"
+# K31_LS_LEAN=1 (with K31_LS_UPST=1; docs/lean-x2.md, design review 10's move 1): a decode call of up to MAXT3 rows that
+# ends in the band's fused finish sends its partial from that finish (rtxband_fused.cu band_finish_ls: the rows go into
+# the send slot as they are finished, the doorbell is rung at its end, on a doorbell of its own), and the staged
+# up-projection is its only receiver (exchange_lean: no send, no receive kernel). Every other call keeps the chunked
+# exchange. With K31_LS_STAMPS=1 the phase stamps of docs/lean-x2.md go to DUMP_DIR/ls-phase-ROLE.bin
+LEAN = os.environ.get("K31_LS_LEAN", "0") == "1"
+# K31_LS_SHARED_HALF=1 (with K31_LS_LEAN=1; docs/shared-halves.md, round 10 move 2): on a lean call each station computes
+# one of the two shared experts (shhalf.Half, views of the layer's weights) and sends its rows [T, 7168] as a second
+# message (its own slot region and doorbell) right after them; k_up_rows adds the two halves. The forward's counter
+# then advances at the start of its first MoE call (begin), before the shared side stream forks
+SHARED_HALF = os.environ.get("K31_LS_SHARED_HALF", "0") == "1"
+# K31_LS_JOINT_LEAN=1 (with K31_LS_JOINT=1 and the band's joint kernels): a decode batch of several requests sends its
+# partial from the joint band finish (rtxband_fused.cu band_finish_joint_rows: the rows straight into the send slot, one
+# message), so exchange() only receives.
+JOINT_LEAN = os.environ.get("K31_LS_JOINT_LEAN", "0") == "1"
+# K31_LS_KDA_HEADS=1 (docs/kda-heads.md, kdaheads.py): the KDA layers' decode by heads: A computes heads 0-47, B 48-95;
+# the rows their o_proj takes cross as six messages per layer, one for each 8 heads (a slot region and doorbells of
+# their own; the core, kdacore.cu, rings them, o_proj, i8rows.cu, waits for the peer's). Calls of more rows than KDA_ROWS
+# take two alternating big slots
+KDA_HEADS = os.environ.get("K31_LS_KDA_HEADS", "0") == "1"
+KH = 48 * 128                          # a station's columns of those rows
+KDA_COLS = 8 * 128                     # ... and a message's: a slot holds six of [T, 1024] BF16, each with 64 bytes behind
+KDA_MSGS = KH // KDA_COLS              # it for its trailer
+KDA_ROWS = int(os.environ.get("K31_LS_KDA_ROWS", "24") or 24)   # most rows of these messages
+KDA_SLOTS = 4                          # a layer's slot is its index % 4: free again two KDA layers later (a station
+#                                        sends layer k + 2 only after the peer's k + 1, sent after the peer read our k)
+KDA_BIG = int(os.environ.get("K31_LS_KDA_BIG", "256") or 256)   # most rows of a big slot
+HS = 7168                              # the shared rows' width
+PCOLS = 24                             # phase stamps per (layer, call): [0] h ready, [1] finish start, [2] the RTX's
+                                       # answer known, [3] ring, [4..10] k_up_rows' stamps, [15] the sequence; with K31_HQ
+                                       # the merged kernel's [16] last router share, [17] latent rows out, [18] end, the
+                                       # routing front's [19] sums seen, [20] picks, [21] word, [22] hint out
+MAXT3 = 6
+# K31_LS_LEAN_ROWS=8 (default 6): lean calls of up to 8 rows (two conversations of four rows, four of two). Beyond 6 rows
+# the receiver is k_up_rows itself, also where it is launched ahead, but for K31_LS_UP_WARM=3 and 4 (duo/upst.cu: they
+# hold 8, k_up_ahead has no room)
+LEAN_ROWS = int(os.environ.get("K31_LS_LEAN_ROWS", "0") or 0) or MAXT3
+if not 1 <= LEAN_ROWS <= 8:
+    raise RuntimeError(f"K31_LS_LEAN_ROWS={LEAN_ROWS}: 1 to 8")
+T_MAX = 8                              # decode-size calls: per-layer slots
+TBIG = int(os.environ.get("K31_LS_TBIG", "4096") or 4096)    # prompt chunks (MAX_BATCHED: 2048): two alternating slots
+# the first input-checksum mismatches (up to K31_LS_DUMPS, default 3): the call's first K31_LS_DUMP_ROWS (64) rows of h
+# and its header go to K31_LS_DUMP_DIR (default /kl) as ls-dump-ROLE-sSTEP-tTAG.bin (duo/lsdump.py compares two)
+DUMPS = int(os.environ.get("K31_LS_DUMPS", "3") or 0)
+DUMP_ROWS = int(os.environ.get("K31_LS_DUMP_ROWS", "64") or 64)
+DUMP_DIR = os.environ.get("K31_LS_DUMP_DIR", "/kl")
+DUMP_MAGIC = 0x4C53444D50
+# K31_LS_STAMPS=1 (diagnostics): every (layer, call) slot's ring times (stamps_s [slot, chunk]) and first sights of the
+# peer's trailers (stamps_r [slot, chunk]; [slot, nch] the receive's end), GPU global timer ns
+STAMPS = os.environ.get("K31_LS_STAMPS", "0") == "1"
+# with K31_LS_STAMPS=1, every K31_LS_STAMP_DUMP_S seconds (default 5; 0: never) the monitor appends one snapshot of both
+# stamp arrays to DUMP_DIR/ls-stamps-ROLE.bin: a header (<dqqqq: time, engine steps, exchanges, slots, columns), then
+# stamps_s and stamps_r as int64 [slots, columns] (slot = layer index x K31_LS_CALLS + call; columns = the chunks, then
+# the receive's end). Per side, first sight - own ring (one GPU clock) is how long that receive waited for its peer;
+# a snapshot taken mid-forward pairs a new ring with an older sight (negative: dropped). duo/lsstamps.py reads them.
+# (v3 files, ls-stamps3-ROLE.bin, carry round 9 stage 0's per-call counts after the stamps when hook.py set them.)
+STAMP_DUMP_S = float(os.environ.get("K31_LS_STAMP_DUMP_S", "5") or 0)
+# the stamps are latched: written only on forwards whose step & K31_LS_STAMP_MASK is 0 (default 127: one forward in
+# 128, the same forwards on both stations), each slot with its message's sequence (step x 256 + layer tag) in column
+# nch + 1 of both arrays (stamps_r's column nch is the receive's end), so the two stations' records pair by sequence
+STAMP_MASK = int(os.environ.get("K31_LS_STAMP_MASK", "127") or 0)
+# each chunk's doorbell is a ring-mode channel: K31_LS_RING descriptors after the bell's line (the proxy posts every
+# ring since its last; a send reads the host's ack only when that many rings are outstanding: no host-memory round
+# trip on the common ring, L7's 7 us send)
+RING_K = int(os.environ.get("K31_LS_RING", "16") or 16)
+# K31_FIN_PARTS=1 (docs/tail.md): the finish of a call launched ahead sets a flag per half row (H bytes of the message)
+# behind the lean bell's descriptors, and the proxy posts the message once they are all there (band_finish_parts)
+FIN_PARTS = os.environ.get("K31_FIN_PARTS", "0") == "1"
+H = 3584                               # the routed latent width
+MAGIC = 0x4C534B33                     # "LSK3" (a slot per call of a layer; the stations tell each other how CUDA
+                                       # loads their kernels)
+# a decode split runs a batch of 9-40 rows as up to 8 calls per MoE layer: each call has its own send and landing
+# slots (with one slot per layer, a station ahead of its peer sent call k + 1 into the slot before the peer had read
+# call k there, and the peer took it for call k: L4 / L5's input checksum mismatches)
+CALLS = int(os.environ.get("K31_LS_CALLS", "8") or 8)
+_LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
+LOADING = {1: "eagerly", 2: "lazily"}
+
+
+def _bound() -> int:
+    """How long a receive waits before it gives up, ns: graph calls (while capturing) and eager calls apart."""
+    return TIMEOUT_NS if torch.cuda.is_current_stream_capturing() else EAGER_TIMEOUT_NS
+
+
+def _loading() -> int:
+    """How CUDA loads this process's kernels: 1 all at start (CUDA_MODULE_LOADING=EAGER, k31.sh's default for K31_LS
+    engines), 2 each at its first launch (CUDA's default), 0 unknown. A first launch mid-forward loads the kernel then,
+    and the load can wait for all work queued on the GPU, the exchange's receives included, which wait for the peer:
+    with one thread launching both stations (12-10's tests) that deadlocked; two engines only stall, mid-forward."""
+    try:
+        m = ctypes.c_int(0)
+        return m.value if ctypes.CDLL("libcuda.so.1").cuModuleGetLoadingMode(ctypes.byref(m)) == 0 else 0
+    except (OSError, AttributeError):
+        return 0
+
+
+def on() -> bool:
+    return ROLE in ("A", "B")
+
+
+def _keep_off(core: int) -> int:
+    """Every thread of this process off `core` (threads started later inherit their creator's set), so the doorbell
+    proxy pinned there next has the core to itself: a preempted proxy holds every send behind it. Returns the threads
+    moved."""
+    moved = 0
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            cur = os.sched_getaffinity(int(tid))
+            if core in cur and len(cur) > 1:
+                os.sched_setaffinity(int(tid), cur - {core})
+                moved += 1
+        except OSError:                                                 # (a thread that ended meanwhile)
+            pass
+    return moved
+
+
+def _signed64(v: int) -> int:
+    """A uint64 as the int64 with the same bits (torch has no uint64 tensors)."""
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
+class _LsSend(ctypes.Structure):
+    """sidecar/band/rtxband_fused.cu LsSend (96 bytes): the band finish's send of a lean call."""
+    _fields_ = [("slot", ctypes.c_void_p), ("bell", ctypes.c_void_p), ("ringst", ctypes.c_void_p),
+                ("cks", ctypes.c_void_p), ("plan", ctypes.c_void_p), ("seq_ctr", ctypes.c_void_p),
+                ("stamps", ctypes.c_void_p), ("status", ctypes.c_void_p), ("dst_base", ctypes.c_ulonglong),
+                ("timeout_ns", ctypes.c_ulonglong), ("src_off", ctypes.c_uint32), ("ring_k", ctypes.c_uint32),
+                ("tag", ctypes.c_uint32), ("stamp_mask", ctypes.c_uint32)]
+
+
+assert ctypes.sizeof(_LsSend) == 96, "rtxband_fused.cu LsSend is 96 bytes"
+
+
+class LockStep:
+    """The exchange of the MoE layers `layers` (sorted indices) on device `dev`."""
+
+    def __init__(self, layers, dev, role=None, peer=None, split=None, wire=None, nch=None, core=None):
+        role, peer = role or ROLE, peer or PEER                  # (overrides: tests run both stations in one process)
+        self.split = SPLIT if split is None else split
+        self.wire = WIRE if wire is None else wire
+        self.nch = NCH if nch is None else nch
+        core = CORE if core is None else core
+        if role not in ("A", "B"):
+            raise RuntimeError("K31_LS: A or B")
+        if LEAN and not UPST:
+            raise RuntimeError("K31_LS_LEAN=1 needs K31_LS_UPST=1 (the staged up-projection is the lean path's receiver)")
+        if SHARED_HALF and not LEAN:
+            raise RuntimeError("K31_LS_SHARED_HALF=1 needs K31_LS_LEAN=1 (the halves meet in the lean path's receiver)")
+        if not peer:
+            raise RuntimeError("K31_LS needs K31_LS_PEER=host:port")
+        self.role, self.peer = role, peer
+        sys.path.insert(0, "/duo-src")
+        import duolink
+        self.duolink = duolink
+        self.lnk = lnk = duolink.Link("/duo")
+        self.dk = lnk.dk
+        self.me = 0 if role == "A" else 1
+        self.layers = sorted(int(L) for L in layers)
+        self.j = {L: i for i, L in enumerate(self.layers)}
+        self.own = _owner.Owners(self.layers, self.split)
+        self.owner_cks = self.own.checksum()
+        tab = torch.from_numpy(self.own.table).to(dev)
+        self.mine = (tab == self.me).to(torch.int8).contiguous()          # [layers, 896]: 1 where this station owns
+        n = len(self.layers)
+        self.slot = int(self.dk.duok_x_slot(T_MAX, H, self.nch, self.wire))
+        self.per_layer = self.nch * self.slot                              # one call's slots (all its chunks)
+        self.region = (n * CALLS * self.per_layer + (1 << 16) - 1) >> 16 << 16
+        self.arena = lnk.device_alloc(2 * self.region)                     # [send | landing]
+        self.bell_stride = duolink.BELL_BYTES + duolink.DESC_BYTES * RING_K + duolink.FLAG_BYTES
+        self.bells_h, self.bells_d = lnk.host_alloc((self.nch + 3 + KDA_MSGS) * self.bell_stride)   # (+ the lean bell,
+        #                                                                              the Xs bell, the seven KDA bells)
+        self.devname, self.gid = duolink.port_for("" if peer == "loop" else peer.rsplit(":", 1)[0], DEV, GID)
+        self.d1 = lnk.dev(self.devname, self.gid)
+        self.mr = lnk.reg_gpu(self.d1, self.arena, 2 * self.region)
+        self.loop = peer == "loop"                                  # (tests: the queue pair connected to itself)
+        host, port = ("", "0") if self.loop else peer.rsplit(":", 1)
+        t0 = time.time()
+        if self.loop:
+            self.sock = None
+        elif self.me == 0:
+            self.sock = lnk.check(lnk.lk.duo_tcp_connect(host.encode(), int(port), 1800), f"connect to B at {peer}")
+        else:
+            self.sock = lnk.check(lnk.lk.duo_tcp_accept(None, int(port), 1800), f"accept A on port {port}")
+        self.loading = _loading()
+        self.flags = (1 if LEAN else 0) | (2 if UPST else 0) | (4 if SHARED_HALF else 0) | (8 if KDA_HEADS else 0) | \
+            (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0)
+        mine = struct.pack("<IIIIIIIIQI", MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me, self.loading,
+                           self.owner_cks, self.flags)
+        th = struct.unpack("<IIIIIIIIQI", self._swap(mine))
+        self.peer_loading = th[7]
+        th = th[:7] + th[8:]
+        want = (MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me if self.loop else 1 - self.me, self.owner_cks,
+                self.flags)
+        if th != want:
+            raise RuntimeError(f"K31_LS: the peer's configuration {th} is not this station's {want} (version, layers, "
+                               f"chunks, wire, slot, calls per layer, role, owner table checksum, lean / staged "
+                               f"up-projection / shared halves / KDA heads switches)")
+        if self.loop:
+            self.q, self.rem = lnk.qp_loopback(self.d1), duolink.Remote()
+            self.rem.addr, self.rem.rkey = self.mr.addr, self.mr.rkey
+        else:
+            self.q, self.rem = lnk.qp(self.d1, self.sock, self.mr)
+        P = duolink.ctypes.pointer(self.mr)
+        land = self.rem.addr + self.region                                 # the peer's landing region
+        chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_K)
+                 for c in range(self.nch)]
+        if LEAN:                                                           # the lean bell: one message per call
+            chans.append(duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + self.nch * self.bell_stride,
+                                      RING_K, H if FIN_PARTS else 0))
+        # prompt chunks (T > T_MAX): two alternating send / landing slots of TBIG rows (a layer's slot is free again two
+        # layers later: the peer sent layer L + 1 only after our L had landed, and RC writes land in order)
+        self.big_slot = int(self.dk.duok_x_slot(TBIG, H, self.nch, self.wire)) * self.nch
+        self.big_region = (2 * self.big_slot + (1 << 16) - 1) >> 16 << 16
+        self.big = lnk.device_alloc(2 * self.big_region)                  # [send x 2 | landing x 2]
+        self.big_mr = lnk.reg_gpu(self.d1, self.big, 2 * self.big_region)
+        self.big_rem = self.duolink.Remote()
+        theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.big, self.big_mr.rkey)))
+        self.big_rem.addr, self.big_rem.rkey = theirs
+        PB = duolink.ctypes.pointer(self.big_mr)
+        self.bells_big_h, self.bells_big_d = lnk.host_alloc(self.nch * self.bell_stride)
+        big = [(self.q, PB, self.big_rem)] * self.nch
+        if DEV2 and not self.loop:                 # K31_LS_DEV2: the second half of the pieces over the second cable
+            self.d2 = lnk.dev(DEV2, GID2)
+            self.big_mr2 = lnk.reg_gpu(self.d2, self.big, 2 * self.big_region)
+            self.q2, rem2 = lnk.qp(self.d2, self.sock, self.big_mr2)
+            big[(self.nch + 1) // 2:] = [(self.q2, duolink.ctypes.pointer(self.big_mr2), rem2)] * (self.nch // 2)
+            _LOG(f"K31_LS_DEV2: the second half of a prompt chunk's {self.nch} pieces over {DEV2}")
+        chans += [duolink.Chan(q, pb, rem.addr + self.big_region, rem.rkey, self.bells_big_h + c * self.bell_stride, RING_K)
+                  for c, (q, pb, rem) in enumerate(big)]
+        if SHARED_HALF:                        # the shared halves' rows: a slot per (layer, call), [send | landing]
+            self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
+            # K31_LS_MANY_HALF: two alternating slots more, for decode batches (as the big slots below)
+            from . import i8tc
+            self.xs_many = n * CALLS * self.xs_slot
+            self.xs_many_slot = int(self.dk.duok_x_slot(i8tc.HI, HS, 1, 0)) if i8tc.HALF else 0
+            self.xs_region = (self.xs_many + 2 * self.xs_many_slot + (1 << 16) - 1) >> 16 << 16
+            self.xs = lnk.device_alloc(2 * self.xs_region)
+            self.xs_mr = lnk.reg_gpu(self.d1, self.xs, 2 * self.xs_region)
+            self.xs_rem = self.duolink.Remote()
+            theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.xs, self.xs_mr.rkey)))
+            self.xs_rem.addr, self.xs_rem.rkey = theirs
+            PX = duolink.ctypes.pointer(self.xs_mr)
+            chans.append(duolink.Chan(self.q, PX, self.xs_rem.addr + self.xs_region, self.xs_rem.rkey,
+                                      self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
+            self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
+            self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
+        if KDA_HEADS:                          # the KDA rows: KDA_SLOTS slots, then two big ones; [send | landing]
+            self.kda_slot = (KDA_MSGS * (KDA_ROWS * KDA_COLS * 2 + 64) + 255) // 256 * 256
+            self.kda_big = KDA_SLOTS * self.kda_slot                        # the big slots' offset
+            self.kda_big_slot = int(self.dk.duok_x_slot(KDA_BIG, KH, 1, 0))
+            self.kda_region = (self.kda_big + 2 * self.kda_big_slot + (1 << 16) - 1) >> 16 << 16
+            self.kda = lnk.device_alloc(2 * self.kda_region)
+            self.kda_mr = lnk.reg_gpu(self.d1, self.kda, 2 * self.kda_region)
+            self.kda_rem = self.duolink.Remote()
+            theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.kda, self.kda_mr.rkey)))
+            self.kda_rem.addr, self.kda_rem.rkey = theirs
+            PK = duolink.ctypes.pointer(self.kda_mr)
+            chans += [duolink.Chan(self.q, PK, self.kda_rem.addr + self.kda_region, self.kda_rem.rkey,
+                                   self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
+                      for k in range(KDA_MSGS + 1)]
+            self.ringst_kda = torch.zeros((KDA_MSGS + 1, 2), dtype=torch.int64, device=dev)   # the six bells', the big one's
+            self.cnt_kda = torch.zeros(KDA_MSGS + 2, dtype=torch.int32, device=dev)
+            self.kda_sent = self.kda_bigs = 0
+            # K31_LS_STAMPS=1: per layer, on the latched forwards: o_proj's start, own half done, the peer's first message
+            # seen (block 0), own half done and end (the last block), the sequence, the core's last ring, the peer's last
+            # message seen (block 0) (duo/lskda.py reads them)
+            self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
+        # each bell's rings so far and the proxy's ack as last read (device memory: the send kernel's own state)
+        self.ringst = torch.zeros(2 * self.nch, dtype=torch.int64, device=dev)
+        self.ringst_big = torch.zeros(2 * self.nch, dtype=torch.int64, device=dev)
+        self.ringst_lean = torch.zeros(2, dtype=torch.int64, device=dev)   # K31_LS_LEAN's bell (the finish rings it)
+        self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
+        self.proxy = lnk.proxy(chans, core)
+        if struct.unpack("<i", self._swap(struct.pack("<i", 1)))[0] != 1:
+            raise RuntimeError(f"K31_LS: the peer at {peer} is not ready")
+        self.seq = torch.zeros(1, dtype=torch.int64, device=dev)            # forwards so far (both stations alike)
+        self.cks = torch.zeros((n, 2), dtype=torch.int64, device=dev)
+        # [0] receive timeouts, [1] input / [2] owner-table checksum mismatches, [3] sends that gave up waiting for the
+        # proxy to read the previous ring on their doorbell (a lost message), [4] sends that waited for it at all
+        # [5] / [6]: the last receive that gave up: the sequence it expected / found (low 32 bits: step x 256 + tag)
+        # [9] the last void forward (a receive gave up in it: the message counter's low 31 bits; duomode.py), [10] a
+        # grace for the receive bound (ms), [12]-[15] the peer's control byte of the last 4 forwards (peer_byte):
+        # (forward's low 24 bits) << 8 | the byte (docs/release-routed-specs.md S1)
+        self.status_h, self.status_d = lnk.host_alloc(64)                   # mapped host memory (zeroed)
+        self.status = torch.frombuffer((ctypes.c_int32 * 16).from_address(self.status_h), dtype=torch.int32)
+        self.steps = 0                                                      # non-empty engine steps (for the log)
+        # the step's real row count, written before its forward: the h checksum covers only real rows (a CUDA graph
+        # runs a padded batch; its padding rows hold whatever the buffers held, which differs between the stations)
+        self.ntok = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.dump_bytes = 128 + DUMP_ROWS * 7168 * 2
+        self.dump_h, self.dump_d = lnk.host_alloc(self.dump_bytes) if DUMPS > 0 else (0, 0)
+        self.dumped = 0
+        self.stamps_s = torch.zeros((n * CALLS, self.nch + 2), dtype=torch.int64, device=dev) if STAMPS else None
+        self.stamps_r = torch.zeros((n * CALLS, self.nch + 2), dtype=torch.int64, device=dev) if STAMPS else None
+        self.stamp_args = (STAMP_MASK, self.nch + 1) if STAMPS else (0, -1)
+        # K31_LS_LEAN's phase stamps (docs/lean-x2.md): per (layer, call), latched as the others (PCOLS)
+        self.stamps_p = torch.zeros((n * CALLS, PCOLS), dtype=torch.int64, device=dev) if STAMPS and LEAN else None
+        # K31_LS_UP_WARM=4: a call launched ahead is sent in chunks along K (band_finish_parts) and received by k_up_flow
+        self.up_flow = os.environ.get("K31_LS_UP_WARM", "0") == "4"
+        if self.up_flow and not FIN_PARTS:
+            raise RuntimeError("K31_LS_UP_WARM=4 needs K31_FIN_PARTS=1")
+        self.lean_sent = None                                               # (layer index, call) sent by its finish
+        self.leans = 0
+        self.begun = False                       # K31_LS_SHARED_HALF: the forward's counter advanced by begin()
+        self.halves = {}                         # K31_LS_SHARED_HALF: shhalf.Half per shared MLP
+        self.xs_sent = 0
+        # the plan word every message carries and every receiver compares with its own (status [2] counts mismatches):
+        # the owner table's checksum XOR the residency plan's hash (set_plan) in its low 56 bits, read by the kernels at
+        # run time; its top byte is the control byte (set_ctl): bit 7 asks the peer to leave the lockstep two forwards
+        # later (set_last, duomode.py), bits 0-6 are the commands this station has received (lsadmit.py)
+        self.plan_hash, self.ctl = 0, 0
+        self.plan_word = torch.tensor([self._plan_value()], dtype=torch.int64, device=dev)
+        # K31_LS_COUNT=step: the counter advances per engine step, as it did before 12-10 (tests show the failure)
+        self.count_steps = os.environ.get("K31_LS_COUNT", "forward") == "step"
+        self.cnt = torch.zeros(2 * self.nch, dtype=torch.int32, device=dev)  # the senders' chunk counters (back to 0)
+        self.calls = 0
+        self.ups = 0
+        self.first_mm = None                                                # the first input mismatch's seq (host)
+        self.cks_stream = None                                              # cksum_early's side stream
+        self.hq_word = self.hq_done_w = None                                # K31_HQ: per layer, its latent rows / its half
+        self.cks_pending = None                                             # (layer, h's address, row0, event)
+        self.joint_sent = None                                              # K31_LS_JOINT_LEAN: the layer just sent
+        self.serving = False
+        self.up = None
+        if UPST:
+            up = ctypes.CDLL("/duo/libupst.so")
+            V, I32, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_ulonglong
+            up.duo_up_staged.restype = I32
+            up.duo_up_staged.argtypes = [V, V, V, V, V, V, V, V, ctypes.c_float, I32, I32, I32, U64, V, V, V, V,
+                                         ctypes.c_longlong, V, I32, V, V, V, U64]
+            up.duo_up_staged2.restype = I32
+            up.duo_up_staged2.argtypes = [V, V, V, V, V, V, V, V, ctypes.c_float, I32, I32, I32, U64, V, V, V, V,
+                                          ctypes.c_longlong, V, I32, V, V, V, V]
+            if LEAN:                                                       # (+ the stamps' latch and sequence column)
+                up.duo_up_staged3.restype = I32
+                up.duo_up_staged3.argtypes = up.duo_up_staged2.argtypes + [ctypes.c_uint32, I32]
+                up.duo_up_staged4.restype = I32                            # K31_LS_UP_AHEAD
+                if os.environ.get("K31_CARVEOUT", "0") == "1":             # (band.py: so that blocks share SMs)
+                    up.duo_up_carveout.restype, up.duo_up_carveout.argtypes = I32, [I32]
+                    rc = up.duo_up_carveout(100)
+                    if rc:
+                        raise RuntimeError(f"K31_CARVEOUT: /duo/libupst.so answered {rc}")
+                if os.environ.get("K31_LS_UP_WARM", "0") in ("1", "2", "3", "4"):   # (k_up_ahead; 2: the norm's
+                    up.duo_up_warm.restype = None         # scale in its epilogue; 3: k_up_land; 4: k_up_flow)
+                    up.duo_up_warm.argtypes = [I32]
+                    up.duo_up_warm(int(os.environ["K31_LS_UP_WARM"]))
+                    up.duo_up_evict.restype = None                         # (K31_LS_UP_EVICT=1, with 3: its weights'
+                    up.duo_up_evict.argtypes = [I32]                       # lines leave the L2 first)
+                    up.duo_up_evict(int(os.environ.get("K31_LS_UP_EVICT", "0")))
+                    up.duo_up_trig.restype = None                          # (K31_LS_UP_TRIG=1: its dependents may
+                    up.duo_up_trig.argtypes = [I32]                        # start when x is ready)
+                    up.duo_up_trig(int(os.environ.get("K31_LS_UP_TRIG", "0")))
+                up.duo_up_staged4.argtypes = [V, V, V, V, V, V, V, V, ctypes.c_float, I32, I32, I32, U64, V, V,
+                                              ctypes.c_longlong, V, V, V, V, ctypes.c_uint32, I32, V, V]
+            self.up = up
+        _LOG(f"K31_LS={role}: the sharded lockstep's MoE exchange with {peer} ({n} layers, {self.nch} chunk(s) of "
+             f"{'int8' if self.wire else 'BF16'} partials, slots of {self.slot} B); this station owns "
+             f"{int(self.mine.sum())} of {self.mine.numel()} experts (split {self.split:g}, table "
+             f"{self.owner_cks:016x}); connected in {time.time() - t0:.1f} s; proxy on core {core}"
+             + (f" ({self.moved} other threads moved off it)" if CORE_ONLY else "")
+             + f"; kernels load {LOADING.get(self.loading, 'unknown')} here, "
+               f"{LOADING.get(self.peer_loading, 'unknown')} on the peer")
+        _LOG(f"K31_LS={role}: RDMA device {self.devname}, RoCE v2 GID index {self.gid}; {lnk.dd(self.d1)}")   # (K31_LS_DD:
+        #                                                                              Data Direct or plain dma-buf)
+
+    def _swap(self, mine: bytes) -> bytes:
+        return bytes(mine) if self.loop else self.lnk.swap(self.sock, mine)
+
+    def _cksum_mode(self) -> None:
+        """K31_LS_CKSUM_V (a runtime flag; on by default): calls of more than 65,536 words (more than 9 rows: prompt
+        chunks, decode calls of 10 rows and more) take k_cksum_v, 16-byte loads on a full grid, in place of k_cksum on 64
+        blocks; the same two sums bit for bit. Set in the library when the flag changes; a graph keeps its capture's."""
+        from . import flags
+        want = 1 if flags.on("K31_LS_CKSUM_V", "1") else 0
+        if want != getattr(self, "_ckv", -1) and hasattr(self.dk, "duok_cksum_mode"):
+            self.dk.duok_cksum_mode(want)
+            self._ckv = want
+
+    def cksum_early(self, idx: int, h: torch.Tensor, row0: int = 0, call: int = 0) -> None:
+        """The checksum of this call's h on a side stream from the MoE layer's start (h is ready there), so it runs
+        beside the router and MegaMoE instead of on the exchange's path (L7: 3 us per layer, 0.28 ms per forward); the
+        call's exchange waits for it. The fork and its join stay in the MoE layer (one graph segment)."""
+        if not self.serving and not torch.cuda.is_current_stream_capturing():
+            return
+        self._cksum_mode()
+        j = self.j[idx]
+        main = torch.cuda.current_stream()
+        if self.cks_stream is None:
+            self.cks_stream = torch.cuda.Stream(device=main.device,     # (hook.py SIDE_PRIO)
+                                                priority=-1 if os.environ.get("K31_SIDE_PRIO", "0") == "1" else 0)
+        side = self.cks_stream
+        side.wait_stream(main)
+        hh = h.contiguous()
+        with torch.cuda.stream(side):
+            if self.stamps_p is not None:                                 # K31_LS_LEAN: [0] h ready, latched
+                k = j * CALLS + int(call)
+                rc = self.dk.duok_cksum_rows2(side.cuda_stream, hh.data_ptr(), hh.numel(), self.cks[j].data_ptr(),
+                                              self.ntok.data_ptr(), hh.shape[-1], int(row0),
+                                              self.stamps_p[k].data_ptr(), self.seq.data_ptr(), j + 1, STAMP_MASK)
+            else:
+                rc = self.dk.duok_cksum_rows(side.cuda_stream, hh.data_ptr(), hh.numel(), self.cks[j].data_ptr(),
+                                             self.ntok.data_ptr(), hh.shape[-1], int(row0))
+            ev = torch.cuda.Event()
+            ev.record(side)
+        if rc:
+            raise RuntimeError(f"K31_LS: early checksum launch failed ({rc})")
+        hh.record_stream(side)
+        self.cks_pending = (j, hh.data_ptr(), int(row0), ev)
+
+    def _cks_join(self, j: int, hh: torch.Tensor, row0: int, st) -> int:
+        """This call's checksum: the early one's join when it is this call's (same layer, rows and first row), else
+        computed here on the exchange's stream."""
+        p = self.cks_pending
+        self.cks_pending = None
+        if p is not None and p[0] == j and p[1] == hh.data_ptr() and p[2] == int(row0):
+            torch.cuda.current_stream().wait_event(p[3])
+            return 0
+        self._cksum_mode()
+        return self.dk.duok_cksum_rows(st, hh.data_ptr(), hh.numel(), self.cks[j].data_ptr(), self.ntok.data_ptr(),
+                                       hh.shape[-1], int(row0))
+
+    def set_plan(self, plan_hash: int) -> None:
+        """The residency plan's hash (0: none) into the plan word every message carries: owner-table checksum XOR it.
+        Call it on the forward's stream between forwards (before the first forward after a decision tick); both
+        stations change it at the same forward, or their receivers count owner-table mismatches (status [2])."""
+        self.plan_hash = int(plan_hash)
+        self.plan_word.fill_(self._plan_value())
+
+    def set_last(self, on: bool) -> None:
+        """This station's switch bit in every message from here on (called on the forward's stream between forwards)."""
+        self.set_ctl(0x80 if on else 0, 0x80)
+
+    def set_ctl(self, bits: int, mask: int = 0xFF) -> None:
+        """The control byte's bits under `mask`, in every message from here on (stream-ordered, as set_plan)."""
+        ctl = ((self.ctl & ~mask) | (bits & mask)) & 0xFF
+        if ctl != self.ctl:                                      # (asked before every forward, rarely new)
+            self.ctl = ctl
+            self.plan_word.fill_(self._plan_value())
+
+    def _plan_value(self) -> int:
+        return _signed64(((self.owner_cks ^ self.plan_hash) & 0x00FFFFFFFFFFFFFF) | (self.ctl << 56))
+
+    def peer_byte(self, f: int):
+        """The peer's control byte in forward f's messages, once that forward has finished; None if not recorded."""
+        e = int(self.status[12 + (int(f) & 3)]) & 0xFFFFFFFF
+        return e & 0xFF if (e >> 8) == (int(f) & 0xFFFFFF) else None
+
+    def start_serving(self) -> None:
+        """vLLM's start-up is over: from here on eager calls exchange too (start-up's eager warm-up steps ran
+        locally: the two stations' start-ups need not meet; graphs captured the exchange). Both counters restart."""
+        self.seq.zero_()
+        self.serving = True
+        _LOG(f"K31_LS: serving; {self.line()}")
+        threading.Thread(target=self._monitor, name="k31-ls-monitor", daemon=True).start()
+
+    def _monitor(self) -> None:
+        """Every 5 s: the status (host memory, no CUDA call), logged when it changed; a finished dump written out; with
+        K31_LS_STAMPS=1 a snapshot of the stamps every K31_LS_STAMP_DUMP_S."""
+        last = self.status.tolist()
+        nxt = time.time() + STAMP_DUMP_S if STAMPS and STAMP_DUMP_S > 0 else None
+        while True:
+            time.sleep(5)
+            if nxt is not None and time.time() >= nxt:
+                nxt = time.time() + STAMP_DUMP_S if self._dump_stamps() else None
+            s7 = int(self.status[7])                 # the first mismatch, kept here: a dump re-arms [7] (L6 logged 0)
+            if s7 and self.first_mm is None:
+                self.first_mm = s7
+            elif int(self.status[1]) == 0:
+                self.first_mm = None                 # (the counts were reset)
+            if self.dump_h and ctypes.c_uint64.from_address(self.dump_h).value == DUMP_MAGIC:
+                self._write_dump()
+            s = self.status.tolist()
+            if s[:10] != last[:10]:                                  # ([12]-[15] change with every forward)
+                _LOG(f"K31_LS: {self.line(s)}")
+                last = s
+
+    def _dump_stamps(self) -> bool:
+        """One snapshot of stamps_s / stamps_r appended to DUMP_DIR/ls-stamps-ROLE.bin (False after a failure: logged
+        once, no more tried)."""
+        try:
+            sa = self.stamps_s.cpu().numpy()
+            sr = self.stamps_r.cpu().numpy()
+            cnt = getattr(self, "counts", None)                 # round 9 stage 0's per-call counts (hook.py), if on
+            cn = cnt.cpu().numpy() if cnt is not None else None
+            ccols = int(cn.shape[1]) if cn is not None and cn.shape[0] == sa.shape[0] else 0
+            role = "A" if self.me == 0 else "B"
+            path = os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp", f"ls-stamps3-{role}.bin")
+            with open(path, "ab") as f:            # (v3: the header adds nch and the counts' columns; counts last)
+                f.write(struct.pack("<dqqqqqq", time.time(), self.steps, self.calls, sa.shape[0], sa.shape[1],
+                                    self.nch, ccols))
+                f.write(sa.tobytes())
+                f.write(sr.tobytes())
+                if ccols:
+                    f.write(cn.astype("int64").tobytes())
+            if self.stamps_p is not None:
+                self._dump_phase()
+            if KDA_HEADS and self.stamps_k is not None:
+                self._dump_rows(self.stamps_k, "ls-kda")
+            return True
+        except Exception as ex:  # noqa: BLE001
+            _LOG(f"K31_LS: the stamps snapshot failed ({type(ex).__name__}: {ex}); no more are taken")
+            return False
+
+    def _write_dump(self) -> None:
+        hd = (ctypes.c_uint64 * 16).from_address(self.dump_h)
+        seq, rows, hcols = hd[1], hd[5], hd[10]
+        if self.first_mm is None:
+            self.first_mm = int(seq)
+        n = 128 + rows * hcols * 2
+        role = "A" if self.me == 0 else "B"
+        path = os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp",
+                            f"ls-dump-{role}-s{seq >> 8}-t{seq & 255}.bin")
+        try:
+            with open(path, "wb") as f:
+                f.write(ctypes.string_at(self.dump_h, n))
+            _LOG(f"K31_LS: the input of the mismatching call at step {seq >> 8} layer tag {seq & 255} ({hd[2]} rows, "
+                 f"the step's real rows {hd[3]}, this call's first row {hd[4]}, {rows} dumped) written to {path}")
+        except OSError as ex:
+            _LOG(f"K31_LS: the mismatch dump could not be written to {path}: {ex}")
+        self.dumped += 1
+        hd[0] = 0
+        if self.dumped < DUMPS:                                             # re-armed: the next mismatch dumps too
+            self.status[7] = 0
+
+    def step(self, ntok: int = 1) -> None:
+        """Once per engine step (execute_model), for the log only: the counter that tags the messages advances in the
+        forward itself (exchange)."""
+        if self.serving and ntok > 0:
+            self.steps += 1
+            self.ntok.fill_(int(ntok))
+        if self.serving and self.count_steps:
+            self.seq.add_(1)
+
+    def mask(self, idx: int, ids: torch.Tensor) -> torch.Tensor:
+        """The picks of experts this station does not own dropped (id -1) in place; the weights stay (global ranks)."""
+        from . import vstub
+        j = self.j[idx]
+        if not ids.is_contiguous():
+            keep = (self.mine[j][ids.clamp_min(0).long()] != 0) & (ids >= 0)
+            return torch.where(keep, ids, torch.full_like(ids, -1))
+        n = ids.numel()
+        vstub._own_mask_k[(1,)](ids, self.mine[j], n, BLOCK=max(16, 1 << (n - 1).bit_length()), num_warps=4)
+        return ids
+
+    def _dump_args(self, hh: torch.Tensor, row0: int):
+        """duok_x_recv2's dump arguments: h, its columns, the step's real rows, this call's first row, the buffer."""
+        cols = hh.shape[-1]
+        rows = min(DUMP_ROWS, (self.dump_bytes - 128) // (cols * 2)) if self.dump_d else 0
+        return (hh.data_ptr() if rows else None, cols, self.ntok.data_ptr(), int(row0), self.dump_d or None, rows)
+
+    def exchange(self, idx: int, c_own: torch.Tensor, h: torch.Tensor, row0: int = 0, call: int = 0,
+                 split: bool = False) -> torch.Tensor:
+        """bf16(Q(C_A) + Q(C_B)) [T, 3584] for this layer: this station's partial sent, the peer's received (with the
+        checksums of h and of the owner table checked against the peer's). split (K31_PROMPT_GRAPHS, calls of more than
+        T_MAX rows): the send now; returns (the rows, a function that launches the receive into them, or None)."""
+        if not self.serving and not torch.cuda.is_current_stream_capturing():
+            return (c_own, None) if split else c_own                       # start-up's eager steps: local only
+        j = self.j[idx]
+        if call >= CALLS:
+            raise RuntimeError(f"K31_LS: call {call} of a layer (at most {CALLS}: K31_LS_CALLS)")
+        sent, self.joint_sent = self.joint_sent == idx, None               # (K31_LS_JOINT_LEAN: joint_send's finish)
+        if j == 0 and call == 0 and not sent:
+            self._advance()                                                # a forward begins (captured in graphs)
+        T = c_own.shape[0]
+        if T > TBIG or c_own.shape[1] != H:
+            raise RuntimeError(f"K31_LS: a partial of {tuple(c_own.shape)} (up to {TBIG} x {H}: K31_LS_TBIG)")
+        st = torch.cuda.current_stream().cuda_stream
+        c = c_own.contiguous()
+        hh = h.contiguous()
+        cks = self.cks[j]
+        rc = self._cks_join(j, hh, row0, st)                               # (row0: this call's first row)
+        out = torch.empty_like(c)
+        if T <= T_MAX:                                                     # this layer's own slots
+            off = (j * CALLS + call) * self.per_layer                   # this call's own slots
+            k = j * CALLS + call
+            ss = self.stamps_s[k].data_ptr() if STAMPS else None
+            sr = self.stamps_r[k].data_ptr() if STAMPS else None
+            rc |= self.dk.duok_x_send3(st, c.data_ptr(), T, H, self.nch, self.wire, self.arena + off, off,
+                                       self.bells_d, self.bell_stride, RING_K, self.ringst.data_ptr(), j + 1,
+                                       cks.data_ptr(), self.plan_word.data_ptr(), ss,
+                                       self.seq.data_ptr(), off, self.cnt.data_ptr(), _bound(), self.status_d,
+                                       *self.stamp_args)
+            rc |= self.dk.duok_x_recv3(st, self.arena + self.region + off, T, H, self.nch, self.wire, c.data_ptr(),
+                                       j + 1, cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(), sr,
+                                       _bound(), self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0),
+                                       *self.stamp_args)
+        elif sent:                                                         # one message, in the same slot: receive it
+            off = (j % 2) * self.big_slot
+            rc |= self.dk.duok_x_recv3(st, self.big + self.big_region + off, T, H, 1, 0, c.data_ptr(), 128 + j + 1,
+                                       cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(), None, _bound(),
+                                       self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0), 0, -1)
+        else:                                                              # a prompt chunk: slot j % 2 of the big ones
+            off = (j % 2) * self.big_slot
+            if j == 0 and hasattr(self.dk, "duok_x_blocks"):               # (K31_LS_X_BLOCKS, a runtime flag)
+                from . import flags
+                self.dk.duok_x_blocks(int(flags.num("K31_LS_X_BLOCKS", 0)))
+            wire = 1 if WIRE_BIG and T > WIRE_BIG_ROWS else self.wire
+            rc |= self.dk.duok_x_send3(st, c.data_ptr(), T, H, self.nch, wire, self.big + off, off,
+                                       self.bells_big_d, self.bell_stride, RING_K, self.ringst_big.data_ptr(),
+                                       128 + j + 1, cks.data_ptr(), self.plan_word.data_ptr(), None,
+                                       self.seq.data_ptr(), off, self.cnt[self.nch:].data_ptr(), _bound(),
+                                       self.status_d, 0, -1)
+            def receive():
+                return self.dk.duok_x_recv3(st, self.big + self.big_region + off, T, H, self.nch, wire, c.data_ptr(),
+                                            128 + j + 1, cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(),
+                                            None, _bound(), self.status_d, self.seq.data_ptr(),
+                                            *self._dump_args(hh, row0), 0, -1)
+            if split:
+                if rc:
+                    raise RuntimeError(f"K31_LS: exchange launch failed ({rc})")
+                self.calls += 1
+                return out, receive
+            rc |= receive()
+        if rc:
+            raise RuntimeError(f"K31_LS: exchange launch failed ({rc})")
+        self.calls += 1
+        return (out, None) if split else out
+
+    def exchange_up_many(self, idx: int, c_own: torch.Tensor, h: torch.Tensor, sh: torch.Tensor, norm_w: torch.Tensor,
+                         iw, eps: float, half: bool = False):
+        """K31_LS_MANY_UP: sh += up(rms_norm(bf16(C_A + C_B))) [T, 7168] for a decode batch whose partial its joint finish
+        has sent (K31_LS_JOINT_LEAN), the peer's taken straight from its landing slot; sh complete. half: sh holds this
+        station's shared expert, the peer's is taken from its slot too (shared_half_many). None: the batch takes exchange()
+        and the transform (both stations decide alike)."""
+        from . import upmany
+        T = c_own.shape[0]
+        if self.joint_sent != idx or not upmany.takes(iw, T) or c_own.dim() != 2 or not c_own.is_contiguous() or \
+                sh.dim() != 2 or not sh.is_contiguous() or sh.dtype != torch.bfloat16 or tuple(sh.shape) != (T, iw.N) or \
+                norm_w.dtype != torch.bfloat16:
+            return None
+        self.joint_sent = None
+        j = self.j[idx]
+        rc = self._cks_join(j, h.contiguous(), 0, torch.cuda.current_stream().cuda_stream)
+        if rc:
+            raise RuntimeError(f"K31_LS_MANY_UP: the checksum's launch failed ({rc})")
+        off = (j % 2) * self.big_slot
+        xs = self.xs + self.xs_region + self.xs_many + (j % 2) * self.xs_many_slot if half else None   # (its landing slot)
+        upmany.run(c_own, self.big + self.big_region + off, norm_w, sh, iw, eps, self.cks[j], self.plan_word, self.seq,
+                   128 + j + 1, self.status_d, _bound(), s_peer=xs)
+        self.calls += 1
+        return sh
+
+    def exchange_up(self, idx: int, c_own: torch.Tensor, h: torch.Tensor, shared: torch.Tensor, norm_w: torch.Tensor,
+                    iw, eps: float, row0: int = 0, call: int = 0) -> torch.Tensor:
+        """K31_LS_UPST: shared + up(rms_norm(bf16(C_A + C_B))) [T, 7168] for a decode block of up to 6 rows, the peer's
+        partial consumed by the staged up-projection straight from its landing slot (one BF16 chunk)."""
+        if not self.serving and not torch.cuda.is_current_stream_capturing():
+            return None                                                    # start-up: the caller's local path
+        j = self.j[idx]
+        if call >= CALLS:
+            raise RuntimeError(f"K31_LS: call {call} of a layer (at most {CALLS}: K31_LS_CALLS)")
+        if j == 0 and call == 0:
+            self._advance()                                                # a forward begins (captured in graphs)
+        T = c_own.shape[0]
+        st = torch.cuda.current_stream().cuda_stream
+        c = c_own.contiguous()
+        hh = h.contiguous()
+        cks = self.cks[j]
+        rc = self._cks_join(j, hh, row0, st)                               # (row0: this call's first row)
+        off = (j * CALLS + call) * self.per_layer                       # this call's own slots
+        rc |= self.dk.duok_x_send3(st, c.data_ptr(), T, H, 1, 0, self.arena + off, off, self.bells_d,
+                                   self.bell_stride, RING_K, self.ringst.data_ptr(), j + 1,
+                                   cks.data_ptr(), self.plan_word.data_ptr(), None, self.seq.data_ptr(), off,
+                                   self.cnt.data_ptr(), _bound(), self.status_d, 0, -1)
+        y = torch.empty_like(shared)
+        sh = shared.contiguous()
+        rc |= self.up.duo_up_staged2(st, iw.q.data_ptr(), iw.s.data_ptr(), c.data_ptr(),
+                                     self.arena + self.region + off, sh.data_ptr(), None, norm_w.data_ptr(), float(eps),
+                                     T, sh.shape[1], H, j + 1, y.data_ptr(), None, None, None, _bound(),
+                                     self.status_d, 0, None, self.seq.data_ptr(), cks.data_ptr(),
+                                     self.plan_word.data_ptr())
+        if rc:
+            raise RuntimeError(f"K31_LS_UPST: launch failed ({rc})")
+        self.ups += 1
+        return y
+
+    # ------------------------------------------------------------------------------------------- K31_LS_LEAN
+    def lean_send(self, idx: int, call: int, row0: int, T: int):
+        """K31_LS_LEAN, where a call's band finish is about to be enqueued (on the forward's stream, before the finish's
+        stream forks): None if the call keeps the chunked exchange (no early checksum of this call's h pending, more
+        than LEAN_ROWS rows, start-up's eager steps); else (the finish's LsSend arguments, the early checksum's event, which
+        the finish's stream must wait for). The forward's first call advances the counter here (exchange() does it on
+        the chunked path), and the call is marked sent: its exchange site must take exchange_lean (lean_take).
+        Both stations decide alike: the same switches, rows and serving state."""
+        if not self.lean_call(T, call):
+            return None
+        j = self.j[idx]
+        p = self.cks_pending
+        if p is None or p[0] != j or p[2] != int(row0):
+            return None                                                    # (the trailer needs the call's checksums of
+        ev = p[3]                                                          # h, started early: hook.py always does)
+        if j == 0 and call == 0:
+            self._advance()                                                # a forward begins (captured in graphs)
+        off = (j * CALLS + call) * self.per_layer
+        k = j * CALLS + call
+        a = _LsSend(self.arena + off, self.bells_d + self.nch * self.bell_stride, self.ringst_lean.data_ptr(),
+                    self.cks[j].data_ptr(), self.plan_word.data_ptr(), self.seq.data_ptr(),
+                    self.stamps_p[k].data_ptr() if self.stamps_p is not None else None, self.status_d,
+                    off, _bound(), off, RING_K, j + 1, STAMP_MASK if self.stamps_p is not None else 0)
+        self.lean_sent = (idx, call)
+        return a, ev
+
+    def joint_send(self, idx: int, T: int):
+        """K31_LS_JOINT_LEAN, where a decode batch's joint finish of T rows is about to be enqueued (on the forward's
+        stream, before the finish's stream forks): (the finish's LsSend arguments, the early checksum's event, which
+        the finish's stream must wait for), or None: the batch keeps exchange()'s send. The message takes the layer's
+        big slot, as exchange()'s would; the layer's exchange() then only receives. Both stations decide alike."""
+        if not JOINT_LEAN or not T_MAX < T <= TBIG or not self.live():
+            return None
+        j = self.j[idx]
+        p = self.cks_pending
+        if p is None or p[0] != j or p[2] != 0:
+            return None
+        if j == 0:
+            self._advance()                                                # a forward begins (captured in graphs)
+        off = (j % 2) * self.big_slot
+        a = _LsSend(self.big + off, self.bells_big_d, self.ringst_big.data_ptr(), self.cks[j].data_ptr(),
+                    self.plan_word.data_ptr(), self.seq.data_ptr(), None, self.status_d, off, _bound(), off, RING_K,
+                    128 + j + 1, 0)
+        self.joint_sent = idx
+        return a, p[3]
+
+    def lean_call(self, T: int, call: int = 0) -> bool:
+        """K31_LS_LEAN: whether a call of T rows takes the lean path when its finish allows (both stations alike)."""
+        return LEAN and 1 <= T <= LEAN_ROWS and call < CALLS and (self.serving or torch.cuda.is_current_stream_capturing())
+
+    def _advance(self) -> None:
+        """The forward's first call: the counter advances once (begin() may have done it already)."""
+        if self.count_steps:
+            return
+        if self.begun:
+            self.begun = False
+        else:
+            self.seq.add_(1)
+
+    def begin(self, idx: int, call: int, T: int) -> None:
+        """K31_LS_SHARED_HALF, at the start of a MoE call before the shared side stream forks: the forward's first call
+        advances the counter here, so the shared rows' send on the side stream tags the right forward."""
+        if SHARED_HALF and self.j[idx] == 0 and call == 0 and not self.count_steps and self.lean_call(T, call):
+            self.seq.add_(1)
+            self.begun = True
+
+    def shared_half(self, mlp, idx: int, call: int, h: torch.Tensor) -> torch.Tensor:
+        """K31_LS_SHARED_HALF, on the shared side stream: this station's shared expert of the layer (S_own [T, 7168]),
+        then its rows sent to the peer's Xs slot of this call (a second message, its own doorbell)."""
+        from . import shhalf
+        hf = self.halves.get(id(mlp))
+        if hf is None:
+            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me)
+        self.half = hf
+        j = self.j[idx]
+        off = (j * CALLS + call) * self.xs_slot
+        if getattr(hf, "sends", False):                    # K31_SHARED_I8_RING: the int8 down's last block sends
+            self.xs_sent += 1
+            return hf(h, send=self._xs_send(j, off))
+        s = hf(h).contiguous()
+        T = s.shape[0]
+        st = torch.cuda.current_stream().cuda_stream
+        rc = self.dk.duok_x_send3(st, s.data_ptr(), T, HS, 1, 0, self.xs + off, off,
+                                  self.bells_d + (self.nch + 1) * self.bell_stride, self.bell_stride, RING_K,
+                                  self.ringst_xs.data_ptr(), j + 1, None, self.plan_word.data_ptr(), None,
+                                  self.seq.data_ptr(), off, self.cnt_xs.data_ptr(), _bound(), self.status_d, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LS_SHARED_HALF: the shared rows' send failed ({rc})")
+        self.xs_sent += 1
+        return s
+
+    def many_half(self, T: int) -> bool:
+        """K31_LS_MANY_HALF: whether a decode batch of T rows computes the shared experts by halves (both stations alike):
+        int8 rows (K31_SHARED_I8), the joint finish's lean send, 9 - 24 rows."""
+        from . import i8tc, shhalf
+        return i8tc.HALF and shhalf.I8 and SHARED_HALF and JOINT_LEAN and T_MAX < T <= shhalf.HalfMany.MAXT and self.live()
+
+    def begin_many(self, idx: int, T: int) -> None:
+        """begin() for a decode batch: its first layer's shared rows leave before the finish advances the counter."""
+        if self.j[idx] == 0 and not self.count_steps and self.many_half(T):
+            self.seq.add_(1)
+            self.begun = True
+
+    def shared_half_many(self, mlp, idx: int, h: torch.Tensor) -> torch.Tensor:
+        """K31_LS_MANY_HALF, on the shared side stream: shared_half for a decode batch (T rows in the layer's big Xs slot)."""
+        from . import shhalf
+        hf = self.halves.get(("many", id(mlp)))
+        if hf is None:
+            hf = self.halves[("many", id(mlp))] = shhalf.HalfMany(mlp, self.me)
+        j = self.j[idx]
+        off = self.xs_many + (j % 2) * self.xs_many_slot
+        if shhalf.RING:                                    # K31_SHARED_I8_RING: the down's last block sends the rows
+            self.xs_sent += 1
+            return hf(h, send=self._xs_send(j, off, 128 + j + 1))
+        s = hf(h)
+        rc = self.dk.duok_x_send3(torch.cuda.current_stream().cuda_stream, s.data_ptr(), s.shape[0], HS, 1, 0,
+                                  self.xs + off, off, self.bells_d + (self.nch + 1) * self.bell_stride, self.bell_stride,
+                                  RING_K, self.ringst_xs.data_ptr(), 128 + j + 1, None, self.plan_word.data_ptr(), None,
+                                  self.seq.data_ptr(), off, self.cnt_xs.data_ptr(), _bound(), self.status_d, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LS_MANY_HALF: the shared rows' send failed ({rc})")
+        self.xs_sent += 1
+        return s
+
+    def recv_shared_many(self, idx: int, s_own: torch.Tensor) -> torch.Tensor:
+        """K31_LS_MANY_HALF where the receive in one kernel does not take the batch: bf16(S_own + S_peer)."""
+        j = self.j[idx]
+        off = self.xs_many + (j % 2) * self.xs_many_slot
+        so, out = s_own.contiguous(), torch.empty_like(s_own)
+        rc = self.dk.duok_x_recv3(torch.cuda.current_stream().cuda_stream, self.xs + self.xs_region + off, so.shape[0], HS,
+                                  1, 0, so.data_ptr(), 128 + j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LS_MANY_HALF: the shared rows' receive failed ({rc})")
+        return out
+
+    def _xs_send(self, j: int, off: int, tag: int = None):
+        """The message of the half's rows, for the down's last block (K31_SHARED_I8_RING)."""
+        from . import shhalf
+        return shhalf.ShSend(
+            slot=self.xs + off, bell=self.bells_d + (self.nch + 1) * self.bell_stride, ringst=self.ringst_xs.data_ptr(),
+            plan=self.plan_word.data_ptr(), seq_ctr=self.seq.data_ptr(), cnt=self.cnt_xs.data_ptr(), status=self.status_d,
+            dst_base=off, timeout_ns=_bound(), src_off=off, ring_k=RING_K, tag=j + 1 if tag is None else tag)
+
+    # ------------------------------------------------------------------------------------------- K31_HQ
+    def hq_half(self, mlp):
+        """The layer's shared half if its down sends for itself (int8 rows, K31_SHARED_I8_RING), else None."""
+        from . import shhalf
+        hf = self.halves.get(id(mlp))
+        if hf is None:
+            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me)
+        return hf if getattr(hf, "sends", False) else None
+
+    def hq_args(self, idx: int) -> dict:
+        """What the merged kernel of layer idx's first call does for the lockstep: h's checksum (cksum_early's), the stamp of
+        h's readiness, the word that says its latent rows are out."""
+        j = self.j[idx]
+        if self.hq_word is None:
+            self.hq_word = torch.zeros(1024, dtype=torch.int64, device=self.seq.device)
+        return dict(cks=self.cks[j], nrows=self.ntok, words=(self.hq_word.data_ptr() + 8 * 16 * (j % 64),
+                                                             self.seq.data_ptr(), j + 1),
+                    stamps=self.stamps_p[j * CALLS].data_ptr() if self.stamps_p is not None else None,
+                    stamp_mask=STAMP_MASK if self.stamps_p is not None else 0)
+
+    def stamp_row(self, idx: int):
+        """(the address of layer idx's first call's row of the phase stamps, their mask), or None without them."""
+        return None if self.stamps_p is None else (self.stamps_p[self.j[idx] * CALLS].data_ptr(), STAMP_MASK)
+
+    def hq_done(self, idx: int, h: torch.Tensor, ev) -> None:
+        """The checksum of h is there once ev is (cksum_early's, by the merged kernel)."""
+        self.cks_pending = (self.j[idx], h.data_ptr(), 0, ev)
+
+    def half_down(self, hf, idx: int, act: torch.Tensor, late=False):
+        """shared_half's second part for layer idx's first call, on the shared side stream: the down from the merged
+        kernel's act, which sends its rows. -> (the rows, the address of the word that gets the call's sequence once they
+        are there). late (K31_HQ_LATE): the up-projection polls that word, and is launched once this kernel's blocks run. 2
+        (K31_HQ_DOWN): on the forward's stream, the merged kernel's programmatic dependent."""
+        from . import hq
+        j = self.j[idx]
+        if self.hq_done_w is None:
+            self.hq_done_w = torch.zeros(1024, dtype=torch.int64, device=self.seq.device)
+        self.xs_sent += 1
+        done = self.hq_done_w.data_ptr() + 8 * 16 * (j % 64)
+        return hq.down(hf, act, send=self._xs_send(j, j * CALLS * self.xs_slot), done=done, early=late), done
+
+    def recv_shared(self, idx: int, call: int, s_own: torch.Tensor) -> torch.Tensor:
+        """K31_LS_SHARED_HALF where the staged up-projection does not receive the call: bf16(S_own + S_peer) [T, 7168]
+        from the peer's rows in this call's Xs slot (a one-chunk receive; the sum's one float add as k_up_rows')."""
+        j = self.j[idx]
+        T = s_own.shape[0]
+        off = (j * CALLS + call) * self.xs_slot
+        out = torch.empty_like(s_own)
+        so = s_own.contiguous()
+        rc = self.dk.duok_x_recv3(torch.cuda.current_stream().cuda_stream, self.xs + self.xs_region + off, T, HS, 1, 0,
+                                  so.data_ptr(), j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LS_SHARED_HALF: the shared rows' receive failed ({rc})")
+        return out
+
+    # ------------------------------------------------------------------------------------------- K31_LS_KDA_HEADS
+    def live(self) -> bool:
+        """Whether a forward launched now exchanges with the peer (start-up's eager steps do not)."""
+        return self.serving or torch.cuda.is_current_stream_capturing()
+
+    def kda_send(self, idx: int, T: int, whole: bool = False):
+        """The KDA layer idx's messages of T rows (up to KDA_ROWS) from its send slot (kda_rows): the fields of kdacore.cu's
+        arguments that make the core send them. whole: the rows, BF16, lie end to end and leave as one message (the DSA
+        chain's value kernel)."""
+        off = (idx % KDA_SLOTS) * self.kda_slot
+        self.kda_sent += 1
+        f = dict(
+            bell=self.bells_d + (self.nch + 2) * self.bell_stride, ringst=self.ringst_kda.data_ptr(),
+            cnt=self.cnt_kda.data_ptr(), plan=self.plan_word.data_ptr(), seq_ctr=self.seq.data_ptr(), tag=idx + 1,
+            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_K, payload=T * KH * 2,
+            stamp_mask=STAMP_MASK, rstamp=self.stamps_k[idx, 6:].data_ptr() if self.stamps_k is not None else None)
+        if not whole:
+            f.update(payload=T * KDA_COLS * 2, bell_stride=self.bell_stride, out_g=T * KDA_COLS + 32, f16=1)
+        return f
+
+    def kda_rows(self, idx: int) -> int:
+        """The address of this station's own rows of the KDA layer idx (its send slot), by message (kda_send's out_g)."""
+        return self.kda + (idx % KDA_SLOTS) * self.kda_slot
+
+    def kda_recv(self, idx: int, T: int, whole: bool = False):
+        """The peer's messages of the KDA layer idx: (its landing slot's address, the fields of i8rows.cu's arguments
+        that make o_proj wait for them). whole: as kda_send's."""
+        land = self.kda + self.kda_region + (idx % KDA_SLOTS) * self.kda_slot
+        g = T * KDA_COLS + 32
+        rows = dict(trailer=land + T * KH * 2) if whole else dict(trailer=land + T * KDA_COLS * 2, xg=g, tg=2 * g, f16=1)
+        return land, dict(rows, seq_ctr=self.seq.data_ptr(), plan=self.plan_word.data_ptr(),
+                          tag=idx + 1, timeout_ns=_bound(), status=self.status_d, stamp_mask=STAMP_MASK,
+                          stamps=self.stamps_k[idx].data_ptr() if self.stamps_k is not None else None)
+
+    def kda_exchange(self, idx: int, own: torch.Tensor) -> torch.Tensor:
+        """The peer's rows [T, KH] for this station's rows `own` [T, KH] BF16 of the KDA layer idx (calls the messages
+        do not take: more rows than KDA_ROWS, steps that mix prompt rows in), through two alternating slots."""
+        T = own.shape[0]
+        if T > KDA_BIG:
+            raise RuntimeError(f"K31_LS_KDA_HEADS: {T} decode rows in one forward (K31_LS_KDA_BIG={KDA_BIG})")
+        off = self.kda_big + (idx % 2) * self.kda_big_slot
+        st = torch.cuda.current_stream().cuda_stream
+        c = own.contiguous()
+        out = torch.empty_like(c)
+        zero = torch.zeros_like(c)
+        rc = self.dk.duok_x_send3(st, c.data_ptr(), T, KH, 1, 0, self.kda + off, off,
+                                  self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_K,
+                                  self.ringst_kda[KDA_MSGS].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
+                                  None, self.seq.data_ptr(), off, self.cnt_kda[KDA_MSGS:].data_ptr(), _bound(),
+                                  self.status_d, 0, -1)
+        rc |= self.dk.duok_x_recv3(st, self.kda + self.kda_region + off, T, KH, 1, 0, zero.data_ptr(), 128 + idx + 1,
+                                   None, self.plan_word.data_ptr(), out.data_ptr(), None, _bound(), self.status_d,
+                                   self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LS_KDA_HEADS: the rows' exchange failed to launch ({rc})")
+        self.kda_bigs += 1
+        return out
+
+    def lean_take(self, idx: int, call: int) -> bool:
+        """K31_LS_LEAN, at the call's exchange site: whether its finish sent it (then exchange_lean must receive it)."""
+        if self.lean_sent is not None and self.lean_sent == (idx, call):
+            self.lean_sent = None
+            return True
+        return False
+
+    def exchange_lean(self, idx: int, c_own: torch.Tensor, h: torch.Tensor, shared: torch.Tensor = None,
+                      norm_w: torch.Tensor = None, iw=None, eps: float = 0.0, row0: int = 0, call: int = 0,
+                      xs: bool = False, own_done: int = 0, s_done: int = 0):
+        """K31_LS_LEAN: the receiving half of a call whose band finish sent this station's partial (one message, the
+        staged up-projection's slot format). With the up-projection's operands: shared + up(rms_norm(bf16(C_A + C_B)))
+        [T, 7168] from k_up_rows, which polls the landing slot itself (the main stream holds the shared rows and the
+        finish). Without them: bf16(C_A + C_B) [T, 3584] from a one-chunk receive, for the caller's own transform.
+        own_done (K31_LS_UP_AHEAD, the address of the band state's word that the finish sets to the call's sequence
+        once its rows are complete): the finish is the last thing on this stream, every other wait behind it, and
+        k_up_rows is launched as its programmatic dependent: nothing may be launched or waited for in between.
+        s_done (with own_done, K31_LS_UP_WARM=3): the address of a word that will hold the call's sequence (the value
+        own_done's word gets) once `shared` is complete: the kernel waits for it, not the stream."""
+        j = self.j[idx]
+        T = c_own.shape[0]
+        st = torch.cuda.current_stream().cuda_stream
+        c = c_own.contiguous()
+        hh = h.contiguous()
+        cks = self.cks[j]
+        if own_done:
+            if c is not c_own and c.data_ptr() != c_own.data_ptr():
+                raise RuntimeError("K31_LS_UP_AHEAD: the routed partial is not contiguous (a copy would run before the "
+                                   "finish has completed it)")
+            self.cks_pending = None                                        # (the finish's stream waited for it)
+            rc = 0
+        else:
+            rc = self._cks_join(j, hh, row0, st)                           # (the receiver's own checksum of h)
+        off = (j * CALLS + call) * self.per_layer
+        k = j * CALLS + call
+        if own_done:
+            y = torch.empty_like(shared)
+            ps = self.stamps_p[k].data_ptr() + 4 * 8 if self.stamps_p is not None else None
+            xsl = self.xs + self.xs_region + (j * CALLS + call) * self.xs_slot if xs else None   # the peer's half
+            rc = self.up.duo_up_staged4(st, iw.q.data_ptr(), iw.s.data_ptr(),
+                                        self.arena + off if self.up_flow else c.data_ptr(),   # (its own slot, as sent)
+                                        self.arena + self.region + off, shared.data_ptr(), xsl, norm_w.data_ptr(),
+                                        float(eps), T, shared.shape[1], H, j + 1, y.data_ptr(), ps, _bound(),
+                                        self.status_d, self.seq.data_ptr(), cks.data_ptr(), self.plan_word.data_ptr(),
+                                        STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1, own_done,
+                                        s_done or None)
+            self.ups += 1
+        elif shared is not None and iw is not None and norm_w is not None:
+            y = torch.empty_like(shared)
+            sh = shared.contiguous()
+            ps = self.stamps_p[k].data_ptr() + 4 * 8 if self.stamps_p is not None else None
+            xsl = self.xs + self.xs_region + (j * CALLS + call) * self.xs_slot if xs else None   # the peer's half
+            rc |= self.up.duo_up_staged3(st, iw.q.data_ptr(), iw.s.data_ptr(), c.data_ptr(),
+                                         self.arena + self.region + off, sh.data_ptr(), xsl, norm_w.data_ptr(),
+                                         float(eps), T, sh.shape[1], H, j + 1, y.data_ptr(), None, None, ps,
+                                         _bound(), self.status_d, 0, None, self.seq.data_ptr(), cks.data_ptr(),
+                                         self.plan_word.data_ptr(), STAMP_MASK if ps is not None else 0,
+                                         11 if ps is not None else -1)
+            self.ups += 1
+        else:
+            y = torch.empty_like(c)
+            rc |= self.dk.duok_x_recv3(st, self.arena + self.region + off, T, H, 1, 0, c.data_ptr(), j + 1,
+                                       cks.data_ptr(), self.plan_word.data_ptr(), y.data_ptr(), None, _bound(),
+                                       self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0), 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LS_LEAN: receive launch failed ({rc})")
+        self.calls += 1
+        self.leans += 1
+        return y
+
+    def _dump_phase(self) -> None:
+        """K31_LS_LEAN's phase stamps (duo/lsphase.py pairs the stations' latched rows by the sequence)."""
+        self._dump_rows(self.stamps_p, "ls-phase")
+
+    def _dump_rows(self, stamps: torch.Tensor, name: str) -> None:
+        """One snapshot of an int64 array appended to DUMP_DIR/NAME-ROLE.bin (header <dqq: time, rows, columns)."""
+        sp = stamps.cpu().numpy()
+        role = "A" if self.me == 0 else "B"
+        path = os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp", f"{name}-{role}.bin")
+        with open(path, "ab") as f:
+            f.write(struct.pack("<dqq", time.time(), sp.shape[0], sp.shape[1]))
+            f.write(sp.astype("int64").tobytes())
+
+    def line(self, s=None) -> str:
+        s = self.status.tolist() if s is None else s
+        last = ""
+        if s[0]:
+            e, f = s[5] & 0xFFFFFFFF, s[6] & 0xFFFFFFFF
+            last = (f" (the last expected step {e >> 8} layer tag {e & 255}, its landing slot held step {f >> 8} "
+                    f"layer tag {f & 255})")
+        first = ""
+        if s[1]:
+            m = (self.first_mm if self.first_mm is not None else s[7]) & 0xFFFFFFFF
+            first = f" (the first at step {m >> 8} layer tag {m & 255})"
+        kda = f"; KDA by heads: {self.kda_sent} messages, {self.kda_bigs} long ones" if KDA_HEADS else ""
+        return (f"lockstep: {self.calls} exchanges ({self.ups} into the staged up-projection, {self.leans} sent by "
+                f"the band finish){kda}, {s[0]} timeouts{last}, "
+                f"{s[1]} input checksum mismatches{first}, {s[2]} owner table mismatches, sends that waited for the proxy "
+                f"{s[4]} (gave up {s[3]}), proxy failures {self.lnk.lk.duo_proxy_failed(self.proxy)}; "
+                f"{self.steps} engine steps")

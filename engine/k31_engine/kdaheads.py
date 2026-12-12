@@ -1,0 +1,162 @@
+"""K31_LS_KDA_HEADS=1 (docs/kda-heads.md; needs K31_KDA_CORE=1, K31_LS and K31_MXFP4_PAD=1): the KDA layers' decode
+by heads in the sharded lockstep. Station e computes heads 48e .. 48e + 47 of every KDA layer's decode rows: the input
+projection's rows for those heads (mxfp4dg.linear heads=), and the core (kdacore.cu), which leaves the rows o_proj takes
+[T, 6,144] in a lockstep send slot and sends them to the peer, 8 heads a message as they get done.
+o_proj (i8rows.cu, its whole weight) sums the station's own half and then the peer's, from its landing slot: the two
+halves' sums are added once, so both stations hold the same bits.
+
+  a decode forward (every row a verify row), up to K31_LS_KDA_ROWS (24) rows: the path above, also from CUDA graphs
+  a decode forward of more rows: the whole input projection, the core on the station's heads, the rows exchanged
+    (LockStep.kda_exchange), o_proj as usual
+  a step that mixes decode rows with prompt rows: vLLM's kernels on every head, then the decode rows' other half
+    replaced by the peer's
+  prompts, and start-up's eager steps (no exchange yet): every head on both stations, as without the switch
+
+What decode leaves behind: a station advances only its own heads' states (vLLM's commit runs on every head; the other
+heads' entries are stale and never read: every decode row's other half comes from the peer, and a prompt step starts
+from a state that prompt steps wrote). The one reader of a state that decode wrote would be a later request resuming
+from a block saved while decode crossed a block boundary, so such blocks are not registered in the prefix cache
+(patch_manager): the next turn resumes from the last block its prompts filled."""
+import re
+import sys
+
+import torch
+
+from . import hq, i8rows, kdacore, lockstep, mxfp4dg, mxproj
+
+ON = lockstep.KDA_HEADS
+NH = lockstep.KH // kdacore.K              # a station's heads
+_LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
+_S: dict = {"ls": None, "said": False}
+
+
+def bind(ls) -> None:
+    """The engine's LockStep (hook.py, when it connects)."""
+    if not kdacore.ON:
+        raise RuntimeError("K31_LS_KDA_HEADS=1 needs K31_KDA_CORE=1")
+    if not mxfp4dg.PAD:
+        raise RuntimeError("K31_LS_KDA_HEADS=1 needs K31_MXFP4_PAD=1")
+    if lockstep.KDA_ROWS > i8rows.MAXT:
+        raise RuntimeError(f"K31_LS_KDA_ROWS={lockstep.KDA_ROWS}: at most {i8rows.MAXT}")
+    if mxproj.ON:                                        # (its scratch, before any graph is captured)
+        mxproj.scratch(torch.device("cuda", torch.cuda.current_device()))
+    _S["ls"] = ls
+
+
+def lockstep_live():
+    """The LockStep if a forward launched now exchanges by heads, else None (also in HOME: K31_DUO_MODES, duomode.py)."""
+    from . import duomode
+    ls = _S["ls"]
+    return ls if ls is not None and ls.live() and duomode.lock_now() else None
+
+
+def commit_range(heads: int):
+    """(h0, nh): the heads whose states a decode step's commit needs to update here: this station's while it serves by
+    heads (the others' are stale and never read), else all `heads`."""
+    ls = _S["ls"]
+    return (NH * ls.me, NH) if ls is not None and ls.serving else (0, heads)
+
+
+def index(layer) -> int:
+    i = getattr(layer, "_k31_idx", None)
+    if i is None:
+        m = re.search(r"layers\.(\d+)\.", layer.prefix)
+        if m is None or int(m.group(1)) >= 127:              # (the messages' tags are one byte: index + 1, + 128)
+            raise RuntimeError(f"K31_LS_KDA_HEADS: no layer index in {layer.prefix}")
+        i = layer._k31_idx = int(m.group(1))
+    return i
+
+
+def send(ls, layer, x: torch.Tensor, m, core) -> None:
+    """The station's heads of a decode call of up to KDA_ROWS rows: the input projection's rows, then the core, which
+    leaves o_proj's rows in the layer's send slot and sends them.
+    (The core may launch while the projection still runs: it waits for its end before it reads the rows.)"""
+    e, T, n = ls.me, x.shape[0], m.num_spec_decodes
+    if x.dtype != torch.bfloat16:
+        x = x.to(torch.bfloat16)
+    q, sft, N = layer.in_proj_qkvgfab._k31_dg4
+    p = mxproj.linear(x, q, sft, N, e) if mxproj.ON else mxfp4dg.linear(x, q, sft, N, heads=e)
+    core.a.trig = 2                                          # (o_proj's blocks take the SMs in_proj leaves, at once)
+    idx = index(layer)
+    core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], ls.kda_rows(idx), e * NH, NH,
+                message=ls.kda_send(idx, T))
+
+
+def message(ls, idx: int, T: int) -> dict:
+    """For a kernel that leaves the layer's rows BF16 and end to end in their slot (the DSA chain's value kernel): the fields
+    of its arguments that make its last block to finish send them, as one message; receive(whole=True) takes the peer's."""
+    return ls.kda_send(idx, T, whole=True)
+
+
+def receive(ls, layer, T: int, device, whole: bool = False) -> torch.Tensor:
+    """o_proj of the rows that send() made and the peer's: [T, 7168] BF16. whole: of a kernel's that took message()."""
+    e, idx = ls.me, index(layer)
+    w = i8rows.of(layer.o_proj)
+    if not _S["said"]:
+        _S["said"] = True
+        _LOG(f"K31_LS_KDA_HEADS: KDA decode by heads ({NH * e}-{NH * e + NH - 1} here), the rows of o_proj's inputs "
+             f"crossing in {lockstep.KDA_MSGS} messages per layer")
+    y = torch.empty((T, w.N), dtype=torch.bfloat16, device=device)
+    own, (land, peer) = ls.kda_rows(idx), ls.kda_recv(idx, T, whole=True) if whole else ls.kda_recv(idx, T)
+    half = (own, land) if e == 0 else (land, own)
+    rc = w.raw_at(*half, lockstep.KH if whole else lockstep.KDA_COLS, T, y.data_ptr(), e,
+                  torch.cuda.current_stream().cuda_stream, None, peer)
+    if rc:
+        raise RuntimeError(f"K31_LS_KDA_HEADS: o_proj's launch failed ({rc})")
+    return y
+
+
+def forward(ls, layer, x: torch.Tensor, m, core) -> torch.Tensor:
+    """A decode forward of the layer (every row of x a verify row, metadata m)."""
+    T = x.shape[0]
+    if T <= lockstep.KDA_ROWS:
+        send(ls, layer, x, m, core)
+        hq.mark(index(layer))                                # (K31_HQ_EARLY: the layer's routing front may start)
+        return receive(ls, layer, T, x.device)
+    e, n = ls.me, m.num_spec_decodes
+    own = torch.empty((T, lockstep.KH), dtype=torch.bfloat16, device=x.device)
+    p = layer.in_proj_qkvgfab(x)[0]
+    core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], own,
+                e * NH, NH)
+    peer = ls.kda_exchange(index(layer), own)
+    return layer.o_proj(torch.cat((own, peer) if e == 0 else (peer, own), dim=1))[0]
+
+
+def patch(module) -> None:
+    """vllm.models.kimi_k3.nvidia.kda: the verify rows of a forward the core does not take (steps that mix in prompt
+    rows): vLLM's kernels compute every head, and the rows' other half (from stale states here) is the peer's."""
+    cls = module.KimiK3DeltaAttention
+    orig = cls._recoverssm_verify
+    if getattr(orig, "_k31_heads", False):
+        return
+
+    def _recoverssm_verify(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)                                 # [1, rows, heads, 128]
+        ls = lockstep_live()
+        if ls is not None:
+            o, e = out[0], ls.me
+            R = o.shape[0]
+            own = o[:, e * NH:(e + 1) * NH].reshape(R, lockstep.KH)
+            peer = ls.kda_exchange(index(self), own)
+            o[:, (1 - e) * NH:(2 - e) * NH].copy_(peer.view(R, NH, kdacore.K))
+        return out
+
+    _recoverssm_verify._k31_heads = True
+    cls._recoverssm_verify = _recoverssm_verify
+
+
+def patch_manager(module) -> None:
+    """vllm.v1.core.single_type_kv_cache_manager: the KDA state blocks that fill during decode stay out of the prefix
+    cache (each station holds only its own heads' states of them). So does a block that ends with the prompt: the
+    prompt's last tokens may run as a verify row (vLLM's prefill_runs_as_decode), by heads."""
+    cls = module.MambaManager
+    orig = cls.cache_blocks
+    if getattr(orig, "_k31_heads", False):
+        return
+
+    def cache_blocks(self, request, num_tokens, *args, **kwargs):
+        return orig(self, request, min(num_tokens, max(0, request.num_prompt_tokens - 1)), *args, **kwargs)
+
+    cache_blocks._k31_heads = True
+    cls.cache_blocks = cache_blocks
+    _LOG("K31_LS_KDA_HEADS: KDA state blocks filled during decode are not registered in the prefix cache")

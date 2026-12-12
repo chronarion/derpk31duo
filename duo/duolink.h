@@ -1,0 +1,128 @@
+// libduolink: two-station transport for the duo. GPU kernels on one station write messages into HBM slots on the
+// other through the stations' ConnectX NICs (RoCE v2, RC queue pairs), the GPU memory registered as plain dma-buf
+// regions. A kernel never talks to the NIC: it writes the message into its send slot (payload then a 16-byte trailer
+// {seq, len, tag}), then rings a doorbell word in pinned host memory; one spinning proxy thread per station sees the
+// doorbell and posts the RDMA write; the receiving kernel spins on the trailer's seq in its own HBM.
+//
+//   duo_dev    one NIC port (ibv context and protection domain)
+//   duo_mr     a registered region: GPU memory through dma-buf (duo_reg_gpu) or host memory (duo_reg_host)
+//   duo_qp     one RC queue pair with its own completion queue, connected to the peer's through a TCP socket
+//              (duo_qp_connect) or to itself (duo_qp_loopback: the NIC's loopback on one station)
+//   duo_chan   one message route: source region on this station, destination address + rkey on the peer, the queue
+//              pair that carries it, and the doorbell the kernel rings
+//   duo_proxy  the thread that watches the doorbells and posts the writes (pinned to one core)
+//
+// No CUDA toolkit is needed to build or load the library: duo_reg_gpu finds cuMemGetHandleForAddressRange in the
+// process's libcuda.so.1 at run time.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct duo_dev duo_dev;
+typedef struct duo_qp duo_qp;
+typedef struct duo_proxy duo_proxy;
+
+typedef struct duo_mr {
+  void *addr;        // local address (device pointer for GPU memory)
+  size_t len;
+  uint32_t lkey, rkey;
+  void *ibv_mr;      // struct ibv_mr *
+} duo_mr;
+
+// what one side tells the other at connect time
+typedef struct duo_remote {
+  uint64_t addr;     // the peer's region (base of what it registered for us)
+  uint64_t len;
+  uint32_t rkey;
+  uint32_t qpn, psn;
+  uint8_t gid[16];
+} duo_remote;
+
+// A doorbell (in pinned host memory, written by a GPU kernel): the kernel writes len, src_off and dst_off, then seq
+// after a system-scope fence; the proxy posts one RDMA write of len bytes when seq changes. A doorbell carries one
+// message at a time: the kernel rings it again only after the proxy consumed the earlier ring. A ping-pong protocol
+// guarantees that by itself (the message's answer came back); others wait for ack, which the proxy sets to the ring's
+// seq once it has read the descriptor (the lockstep's k_x_send: a station ahead of its peer would otherwise ring the
+// next layer over an unread one, and that layer's message would never leave).
+typedef struct duo_bell {
+  volatile uint64_t seq;
+  volatile uint32_t len;
+  volatile uint32_t src_off;  // offset of the message in the channel's source region
+  volatile uint64_t dst_off;  // offset in the peer's region
+  volatile uint64_t ack;      // the last seq whose descriptor the proxy has read (the proxy writes it)
+  uint64_t pad[4];            // one 64-byte line per doorbell
+} duo_bell;
+
+typedef struct duo_chan {
+  duo_qp *qp;
+  const duo_mr *src;          // source region on this station
+  uint64_t dst_addr;          // the peer's region base
+  uint32_t rkey;
+  duo_bell *bell;             // host pointer of the doorbell
+  uint32_t ring;              // 0: one descriptor in the bell, acknowledged per ring; K: a ring of K duo_desc after the
+                              // bell's line, the r-th ring's at (r - 1) % K: the proxy posts every ring from its last
+                              // to the bell's value, then writes ack (the sender reads ack only when K rings ahead)
+  uint32_t part;              // ring mode: 0, or the payload bytes behind each of the up to 16 part flags (uint64) after the
+                              // descriptors: a ring whose flags all hold its number is posted before the bell says so
+} duo_chan;
+
+typedef struct duo_desc {     // a descriptor of a ring-mode channel (16 B)
+  volatile uint32_t len;
+  volatile uint32_t src_off;
+  volatile uint64_t dst_off;
+} duo_desc;
+
+// dev: the RDMA device (e.g. "mlx5_1"); port 1; gid_index: its RoCE v2 IPv4 entry (duo/rdmaaddr.py finds both)
+duo_dev *duo_dev_open(const char *name, int port, int gid_index);
+void duo_dev_close(duo_dev *d);
+const uint8_t *duo_dev_gid(duo_dev *d);                               // 16 bytes
+int duo_reg_gpu(duo_dev *d, void *dptr, size_t len, duo_mr *out);    // GPU memory via dma-buf (64 KiB aligned)
+int duo_reg_host(duo_dev *d, void *hptr, size_t len, duo_mr *out);   // host memory (pinned by the registration)
+// K31_LS_DD (duolink.cc): 1 = GPU memory through the NIC's Data Direct function, falling back to plain dma-buf;
+// 2 = Data Direct or fail. duo_dd_query: 1 the device has one (sysfs path in buf), 0 this libmlx5 cannot
+// say, -1 none; duo_dd_counts: this process's GPU registrations through Data Direct and plain, the last errno
+int duo_dd_query(duo_dev *d, char *buf, int len);
+void duo_dd_counts(long long *dd, long long *plain, int *last_errno);
+void duo_dereg(duo_mr *m);
+
+duo_qp *duo_qp_create(duo_dev *d, int max_wr);
+// exchange queue pair and region info over a connected TCP socket and move the queue pair to RTS. `local` is the
+// region the peer may write into and read from (NULL: none); the peer's comes back in *remote.
+int duo_qp_connect(duo_qp *q, int sock, const duo_mr *local, duo_remote *remote);
+// connect a queue pair to itself (the NIC's loopback on one station)
+int duo_qp_loopback(duo_qp *q);
+void duo_qp_destroy(duo_qp *q);
+
+// one RDMA write: len bytes from src + src_off to the peer's dst_addr. signaled: ask for a completion (every 32nd
+// post is signaled anyway, and at most 4 signaled posts are left outstanding, so the send queue never fills)
+int duo_write(duo_qp *q, const duo_mr *src, uint64_t src_off, uint64_t dst_addr, uint32_t rkey, uint32_t len,
+              int signaled);
+// one RDMA read (always signaled): len bytes from the peer's src_addr into dst + dst_off
+int duo_read(duo_qp *q, const duo_mr *dst, uint64_t dst_off, uint64_t src_addr, uint32_t rkey, uint32_t len);
+// reap completions without waiting; returns how many (-1 on an error completion: duo_err says which)
+int duo_poll(duo_qp *q);
+// signaled posts not yet reaped
+int duo_inflight(duo_qp *q);
+
+// the proxy: watches chans[i].bell and posts the writes; spins on `core` (-1: no pinning)
+duo_proxy *duo_proxy_start(const duo_chan *chans, int nchans, int core);
+uint64_t duo_proxy_posts(duo_proxy *p);   // writes posted so far
+int duo_proxy_failed(duo_proxy *p);       // 1 after a failed post (the proxy then stops)
+void duo_proxy_stop(duo_proxy *p);
+
+// TCP helpers: listen on addr:port (addr NULL: any) and accept one peer within timeout_s, or connect to host:port
+// (retrying for up to timeout_s)
+int duo_tcp_accept(const char *addr, int port, int timeout_s);
+int duo_tcp_connect(const char *host, int port, int timeout_s);
+// exchange n bytes both ways
+int duo_tcp_swap(int sock, const void *mine, void *theirs, size_t n);
+
+const char *duo_err(void);   // the last error (per thread)
+
+#ifdef __cplusplus
+}
+#endif
