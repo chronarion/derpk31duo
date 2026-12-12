@@ -143,6 +143,30 @@ Each was kept because it made a step of one conversation faster without moving t
 
 </details>
 
+## Images: `VISION` (on by default)
+
+Kimi K3.1 Pro reads images, with a vision tower whose weights (0.83 GiB) come with the stripped checkpoint. The engines
+load it unless `VISION=0`, which also gives its memory back to the keys and values (about 47,700 tokens). It runs in
+BF16, as the checkpoint has it: the 8-bit forms the other layers get leave it out. Set it in `pair.env` (or in the environment of `./duo.sh up`): `duo.sh` gives both
+engines the same settings, which they must run with. `./duo.sh check` says so when the stations' `config.env` disagree.
+
+| variable | default | meaning |
+|---|---|---|
+| `VISION` | `1` | images in requests (OpenAI's `image_url` parts: an `https` link or a `data:` URL); `0`: text only |
+| `VISION_GB` | `2` | GPU memory for the vision tower, its encoder at its largest image and the encoded images waiting for their step, taken from the keys and values (`KV_BYTES`). Measured: 1.32 GiB a station (the 0.83 GiB tower, and what the encoder keeps from its largest image); 2 GiB are about 47,700 of the 524,288 tokens that eight conversations share. One request of `MAXLEN` tokens must still fit; `MAXLEN` shrinks if it would not. Reading long prompts takes working memory of its own for a few seconds, with or without images ([GPU memory](operations.md#gpu-memory)) |
+| `VISION_IMAGES` | `8` | images a request at most |
+| `VISION_PATCHES` | the model's own, 65,536 | at most this many 14-pixel squares an image (four make one token: up to 16,384 tokens an image); larger images are scaled down to fit |
+| `DUO_IMAGE_MAX_MB`, `DUO_IMAGE_FETCH_S` | `20`, `20` | the service's limits for an image it fetches from a link: its size, and how long it may take |
+
+What changes with images on, for every request: each step hands the model its inputs as vectors (vLLM's way for models
+that read images), worked out just before the step, so the preparation that otherwise runs beside the step
+(`K31_PREP_SIDE`) runs before it. That costs nothing measurable: the same three 800-token answers took 19.22 s with
+images on and 19.23 s without. A start takes about 2.5 minutes longer the first time (the encoder's kernels are
+compiled). The service
+fetches every linked image once and gives both stations the same bytes; both stations encode it themselves, and the
+fingerprints of their messages show at once if their results ever differ (as with any input: the answers under way go
+on at one station).
+
 ## Switches that are off: experiments and diagnostics
 
 The code reads more switches than `duo.env` sets. Everything above is what the release runs and was measured with.

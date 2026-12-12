@@ -658,7 +658,8 @@ class Pool:
     @staticmethod
     def mapped(st, resv, nb: bool = False):
         """(the residency or None, its row of layer st, the bank slots that hold a record a plan of this layer may stage),
-        or None: not known. nb (K31_PROMPT_NOBAND, prompt_path.noband): the band's experts too."""
+        or None: not known. nb (K31_PROMPT_NOBAND, prompt_path.noband): the band's experts too (but for the slots
+        K31_PROMPT_BAND_KEEP keeps on the RTX)."""
         G = int(getattr(st, "bank_n", 0) or len(st.bank))
         if G <= 0:
             return None
@@ -671,9 +672,14 @@ class Pool:
         np_, own = _np(), r.bank_owner[j, :G]
         held = own >= 0
         if getattr(r, "bank_own", False):            # (K31_BANK_OWN: experts in rows or the band are never staged;
-            out = r.resident[j, np_.maximum(own, 0)]  # K31_PROMPT_NOBAND: the band's are, by a static chunk)
+            ex = np_.maximum(own, 0)                  # K31_PROMPT_NOBAND: the band's are, by a static chunk, but for
+            out = r.resident[j, ex]                   # the slots K31_PROMPT_BAND_KEEP keeps on the RTX)
             if not nb:
-                out = out | r.banded[j, np_.maximum(own, 0)]
+                out = out | r.banded[j, ex]
+            else:
+                keep = band_keep()
+                if keep > 0.0:
+                    out = out | (r.banded[j, ex] & kept_slots(r.band_slot[j, ex], keep))
             held &= ~out
         if getattr(r, "skip", None) is not None:     # (K31_LS: the other station's experts are never staged here)
             held &= ~r.skip[j, np_.maximum(own, 0)]
@@ -756,6 +762,33 @@ class Pool:
 def _np():
     import numpy
     return numpy
+
+
+# K31_PROMPT_BAND_KEEP=f (runtime flag, 0 by default; with K31_PROMPT_NOBAND): a NOBAND chunk keeps the band slots whose
+# hash falls below f on the RTX and stages the others' records with the rest (f = 0: plain NOBAND, f = 1: the whole band).
+# The RTX's answer is then smaller (its kernels scale with the picks; rows in and the result out do not), the GB300's
+# rounds take only the moved records. The kept set is a function of the band slot alone, so the host's order (mapped,
+# from the residency's band_slot) and the plan's band map on the device (kept_map, from st.band_map) agree without a sync.
+_HASH = 2654435761
+
+
+def band_keep() -> float:
+    """K31_PROMPT_BAND_KEEP, clamped to [0, 1]."""
+    return min(1.0, max(0.0, flags.num("K31_PROMPT_BAND_KEEP", 0.0)))
+
+
+def kept_slots(bs, keep: float):
+    """numpy band slots (-1: none) -> bool: in the band and kept on the RTX."""
+    np_ = _np()
+    h = (np_.asarray(bs).astype(np_.int64) * _HASH) & 0xFFFFFFFF
+    return (np_.asarray(bs) >= 0) & (h < int(keep * 4294967296.0))
+
+
+def kept_map(band_map: torch.Tensor, keep: float) -> torch.Tensor:
+    """The band map (int32 [896], -1: none) with the slots K31_PROMPT_BAND_KEEP moves off the RTX set to -1."""
+    h = (band_map.long() * _HASH) & 0xFFFFFFFF
+    keep_it = (band_map >= 0) & (h < int(keep * 4294967296.0))
+    return torch.where(keep_it, band_map, torch.full_like(band_map, -1)).contiguous()
 
 
 _J: dict = {}

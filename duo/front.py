@@ -20,10 +20,20 @@ requests, each in its own time; their receives wait longer until then: K31_DUO_W
   GET /duo/health: the state, the engines' states, the counters
 
 Served: POST /v1/chat/completions and /v1/completions (one prompt, one answer each), POST /tokenize and /detokenize,
-every GET (from one engine)."""
+every GET (from one engine).
+
+Images (engines started with VISION=1): an image a request links to (http or https) is fetched once, here, and goes to
+both engines inside the request as a data URL, so both stations read the same bytes (each fetching it could see
+different ones, or fail alone). At most DUO_IMAGE_MAX_MB (20) an image, DUO_IMAGE_FETCH_S (20) seconds to fetch it; a
+link that cannot be fetched is refused with HTTP 400. DUO_TEST_SKEW=1 (tests only): a request with the header
+X-Duo-Test-Skew gives engine B a copy of its first image with one pixel changed, so that the two stations' inputs
+differ on purpose."""
 import argparse
 import asyncio
+import base64
+import io
 import json
+import os
 import time
 import uuid
 
@@ -35,6 +45,9 @@ TEXT = ("reasoning_content", "reasoning", "content")          # a delta's text f
 GEN = ("/v1/chat/completions", "/v1/completions")
 PASS_POST = ("/tokenize", "/detokenize", "/v1/tokenize", "/v1/detokenize")
 HOLD_S = 60.0                # after a mismatch: how long new requests wait for the running ones before they start apart
+IMAGE_MAX = int(float(os.environ.get("DUO_IMAGE_MAX_MB", "20")) * (1 << 20))
+IMAGE_FETCH_S = float(os.environ.get("DUO_IMAGE_FETCH_S", "20"))
+TEST_SKEW = os.environ.get("DUO_TEST_SKEW", "0") == "1"
 
 
 class Refused(RuntimeError):
@@ -365,6 +378,11 @@ class Front:
         why = refusal(d)
         if why:
             return error(400, why)
+        why = await self.inline_images(d)
+        if why:
+            return error(400, why)
+        if TEST_SKEW and request.headers.get("X-Duo-Test-Skew"):
+            d["_k31_skew"] = True
         if self.state == "START" or not self.ready and self.state == "LOCK":
             return error(503, "starting: the two stations are not ready yet", {"Retry-After": "5"})
         self.n["requests"] += 1
@@ -376,6 +394,40 @@ class Front:
                 # shielded: the answer is read to its end even if the client goes away
                 return await asyncio.shield(asyncio.ensure_future(self.lockstep(request, d)))
             return await self.home(request, d)
+
+    async def inline_images(self, d: dict):
+        """Every image a chat request links to (http or https), fetched once and put into the request as a data URL:
+        both engines then read the same bytes. None, or why the request cannot be taken."""
+        got = {}
+        for part in image_parts(d):
+            iu = part.get("image_url")
+            url = iu.get("url") if isinstance(iu, dict) else iu
+            if not isinstance(url, str) or not url[:8].lower().startswith(("http://", "https://")):
+                continue
+            if url not in got:
+                try:
+                    got[url] = await self.fetch_image(url)
+                except Exception as ex:                      # noqa: BLE001
+                    return f"could not fetch the image {url[:200]}: {ex}"
+            if isinstance(iu, dict):
+                iu["url"] = got[url]
+            else:
+                part["image_url"] = got[url]
+        return None
+
+    async def fetch_image(self, url: str) -> str:
+        async with self.sess.get(url, timeout=aiohttp.ClientTimeout(total=IMAGE_FETCH_S)) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if not ctype.startswith("image/"):
+                raise RuntimeError(f"not an image ({ctype or 'no content type'})")
+            data = bytearray()
+            async for chunk in r.content.iter_chunked(1 << 16):     # (to its end: one read may return part of it)
+                data += chunk
+                if len(data) > IMAGE_MAX:
+                    raise RuntimeError(f"larger than {IMAGE_MAX / (1 << 20):g} MB (DUO_IMAGE_MAX_MB)")
+        return f"data:{ctype};base64,{base64.b64encode(bytes(data)).decode()}"
 
     async def gate(self) -> None:
         """Both stations up but apart (after a mismatch): wait a while for the running requests to end, so that the
@@ -389,6 +441,7 @@ class Front:
         if s is None:
             return error(503, "the station that can serve alone is down")
         rid = f"k31h-{uuid.uuid4().hex[:12]}"
+        d.pop("_k31_skew", None)                             # (the skew test is the lockstep's)
         self.homes[s] += 1
         self.live[rid] = {"to": s, "t0": time.time()}
         try:
@@ -447,9 +500,11 @@ class Front:
             b["request_id"] = rid
             if b.get("seed") is None:                  # (also an explicit null: vLLM would draw a seed of its own on
                 b["seed"] = 1000003 * n + 17           # each station, and the two would sample differently)
+            skew = b.pop("_k31_skew", False)
             body = json.dumps(b).encode()
+            bodies = {"A": body, "B": skewed(b) if skew else body}
             self.n["commands"] += 1
-            posts = {s: asyncio.ensure_future(self.post(s, path, body, bool(b.get("stream")))) for s in "AB"
+            posts = {s: asyncio.ensure_future(self.post(s, path, bodies[s], bool(b.get("stream")))) for s in "AB"
                      if s not in self.down}
             self.live[rid] = {"to": "".join(posts), "t0": time.time(), "n": n, "epoch": self.epoch, "reps": {}}
         return rid, posts
@@ -535,6 +590,39 @@ def refusal(d: dict):
     if isinstance(p, list) and not all(isinstance(x, int) for x in p) and len(p) != 1:
         return "one prompt per request"
     return None
+
+
+def image_parts(d: dict) -> list:
+    """The image parts of a chat request's messages ({"type": "image_url", "image_url": {"url": ...}})."""
+    out = []
+    for m in d.get("messages") or []:
+        parts = m.get("content") if isinstance(m, dict) else None
+        if isinstance(parts, list):
+            out += [p for p in parts if isinstance(p, dict) and p.get("type") == "image_url"]
+    return out
+
+
+def skewed(b: dict) -> bytes:
+    """DUO_TEST_SKEW: the request with its first data-URL image's first pixel changed (engine B's copy)."""
+    from PIL import Image
+    c = json.loads(json.dumps(b))
+    for part in image_parts(c):
+        iu = part["image_url"]
+        url = iu["url"] if isinstance(iu, dict) else iu
+        if not isinstance(url, str) or not url.startswith("data:") or "," not in url:
+            continue
+        im = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))).convert("RGB")
+        r, g, bl = im.getpixel((0, 0))
+        im.putpixel((0, 0), ((r + 128) % 256, g, bl))
+        out = io.BytesIO()
+        im.save(out, format="PNG")
+        new = "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+        if isinstance(iu, dict):
+            iu["url"] = new
+        else:
+            part["image_url"] = new
+        break
+    return json.dumps(c).encode()
 
 
 class Relay:

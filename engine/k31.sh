@@ -13,7 +13,7 @@ REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile for the variables in this list (snapshot
 # before sourcing, re-applied after); any other variable that config.env or the profile sets beats the environment
 # (`k31.sh port` prints where a server would listen)
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 [ -f "$REPO/config.local.env" ] && . "$REPO/config.local.env"     # (one station's own settings, after the shared ones)
 PROFILE=${2:-default}
@@ -110,6 +110,43 @@ NAME=${NAME:-derpk31pro}
 # where this script itself reaches the server: HOST, unless it listens everywhere
 case "${HOST:-}" in ""|0.0.0.0|127.0.0.1) HERE=127.0.0.1;; *) HERE=$HOST;; esac
 MAXLEN=${MAXLEN:-65536}
+# VISION=1 (off by default here; profiles/duo.env turns it on; docs/configuration.md "Images"): images in prompts. The vision tower and its projector (168
+# tensors, 0.83 GiB, already in the stripped checkpoint) are loaded and vLLM's own image path runs: the API server
+# reads and resizes each image, the encoder runs on the GB300 before the step that reads the image's tokens, and every
+# step passes the model embeddings instead of token ids (so K31_PREP_SIDE stays serial). The tower, the encoder's peak
+# and its cache take VISION_GB GiB (default 2; measured 1.32 GiB) of GPU memory from the keys and values (KV_BYTES; MAXLEN shrinks with
+# it if one request no longer fits); VISION_IMAGES (default 8) images per request at most; VISION_PATCHES: at most this
+# many 14-pixel patches an image (the model's own limit, 65,536: up to 16,384 tokens; larger images are scaled down).
+# Unset or 0: --language-model-only, as before.
+VISION=${VISION:-0}
+VISION_ARGS=()
+case "$VISION" in
+  0|"") VISION_ARGS=(--language-model-only) ;;
+  1)
+    VISION_GB=${VISION_GB:-2} VISION_IMAGES=${VISION_IMAGES:-8}
+    [[ "$VISION_GB" =~ ^[0-9]+$ ]] && [[ "$VISION_IMAGES" =~ ^[1-9][0-9]*$ ]] \
+      || { echo "VISION_GB=$VISION_GB (whole GiB) and VISION_IMAGES=$VISION_IMAGES (1 or more): whole numbers"; exit 1; }
+    if [ -n "${KV_BYTES:-}" ]; then
+      KV_BYTES=$(( KV_BYTES - (VISION_GB << 30) ))
+      [ "$KV_BYTES" -ge $((4 << 30)) ] || { echo "VISION_GB=$VISION_GB leaves $((KV_BYTES >> 20)) MiB of KV_BYTES: too little"; exit 1; }
+      # one request of MAXLEN tokens must still fit (16 GiB hold 262,144 tokens with the profiles' drafter): MAXLEN
+      # shrinks to what the rest holds, in whole 16,384-token blocks
+      _fit=$(( (KV_BYTES >> 20) * 16 / 16384 * 16384 ))
+      [ "$MAXLEN" -gt "$_fit" ] && MAXLEN=$_fit
+    fi
+    VISION_ARGS=(--limit-mm-per-prompt "{\"image\":$VISION_IMAGES}")
+    # the vision tower and its projector stay in BF16, as the checkpoint has them: the online FP8 of the other linear
+    # layers (QUANT) leaves them out (the projector casts its input to its weights' type, and FP8 kernels take BF16 input)
+    QUANT_CONFIG=$(python3 -I -c 'import json, sys
+c = json.loads(sys.argv[1] or "{}")
+c["ignore"] = list(dict.fromkeys(list(c.get("ignore") or []) + ["vision_tower.*", "mm_projector.*"]))
+print(json.dumps(c, separators=(",", ":")))' "${QUANT_CONFIG:-}") || { echo "QUANT_CONFIG=${QUANT_CONFIG:-}: not JSON"; exit 1; }
+    if [ -n "${VISION_PATCHES:-}" ]; then
+      [[ "$VISION_PATCHES" =~ ^[1-9][0-9]*$ ]] || { echo "VISION_PATCHES=$VISION_PATCHES: a whole number of patches"; exit 1; }
+      VISION_PREP=$STATE/vision/preprocessor_config.json   # (the checkpoint's own, with the limit changed; mounted over it)
+    fi ;;
+  *) echo "VISION=$VISION: 1 (images in prompts) or 0 (text only, the default)"; exit 1 ;;
+esac
 log() { echo "[k31 $(date +%T)] $*"; }
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
@@ -362,11 +399,22 @@ up() {
   # the loader's page faults back (a stock md RAID's 128 KiB)
   # K31_PROMPT_GRAPHS=8192,4096 (pgraphs.py): prompt chunks of these sizes from CUDA graphs, captured with the others
   [ -n "${K31_PROMPT_GRAPHS:-}" ] && CAPTURE_SIZES=${CAPTURE_SIZES:-1,2,4,5,8,10,15,16,20,24,32,40},$K31_PROMPT_GRAPHS
+  if [ "$VISION" = 1 ]; then
+    if [ -n "${VISION_PREP:-}" ]; then                 # the checkpoint's image settings with the patch limit changed
+      mkdir -p "$(dirname "$VISION_PREP")"
+      python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))
+c["media_proc_cfg"]["in_patch_limit"] = int(sys.argv[2])
+json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json" "$VISION_PATCHES" "$VISION_PREP" \
+        || { log "VISION_PATCHES: cannot read $MODEL/preprocessor_config.json"; return 1; }
+    fi
+    log "images on (VISION=1): up to $VISION_IMAGES a request${VISION_PATCHES:+, $VISION_PATCHES patches an image at most}; ${VISION_GB} GiB of GPU memory for the vision tower and its encoder, taken from the keys and values (KV_BYTES ${KV_BYTES:-unset}${KV_BYTES:+, MAXLEN $MAXLEN})"
+  fi
   log "starting: profile $PROFILE, model $MODEL, mode ${K31_MODE:-hbm}, port $PORT${K31_LOAD_STRATEGY:+, load strategy $K31_LOAD_STRATEGY}"
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
     --security-opt label=disable ${ENGINE_MEM:+--memory $ENGINE_MEM} ${CPUS:+--cpuset-cpus $CPUS} \
-    -v $MODEL:/model:ro ${NATIVE:+-v $NATIVE:/native:ro} -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
+    -v $MODEL:/model:ro ${VISION_PREP:+-v $VISION_PREP:/model/preprocessor_config.json:ro} ${NATIVE:+-v $NATIVE:/native:ro} -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/flashinfer:/root/.cache/flashinfer -v $STATE/triton:/root/.triton \
     -v $STATE/dg:/root/.deep_gemm -v $STATE/nv:/root/.nv -v $STATE/torch_ext:/torch_ext -e TORCH_EXTENSIONS_DIR=/torch_ext \
     -v $KLD_DIR:/kl ${MEANS_DIR:+-v $MEANS_DIR:/means:ro} -v $HI2_DIR:/hi2:ro -e K31_HI2=/hi2 -e K31_BANK=${K31_BANK:-300} -e K31_STRONG=${K31_STRONG:-3} \
@@ -381,7 +429,7 @@ up() {
     ${K31_KV_HOST:+-e VLLM_USE_SIMPLE_KV_OFFLOAD=1} \
     $(env | grep -o "^K31_[A-Z0-9_]*" | grep -vxE "K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)" | sed "s/^/-e /" | tr "\n" " ") \
     --entrypoint /usr/bin/numactl $IMG --membind=0 \
-    vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code --language-model-only \
+    vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code "${VISION_ARGS[@]}" \
     --tensor-parallel-size 1 --moe-backend deep_gemm_mega_moe --enable-expert-parallel \
     --quantization ${QUANT:-fp8_per_block} ${QUANT_CONFIG:+--quantization-config "$QUANT_CONFIG"} --kv-cache-dtype ${KV_DTYPE:-fp8} \
     --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \

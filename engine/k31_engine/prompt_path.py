@@ -151,7 +151,8 @@ def noband(T: int, resv) -> bool:
     K31_BANK_OWN every own expert has a bank record) and asks the RTX for nothing: no ~88 MB of PCIe a layer at 8,192 rows
     and no wait for its answer (6.5-6.9 ms after the post in LC2X, longer than the rounds), ~120 more records a layer for
     the GB300. Smaller chunks keep the RTX: their copies, not the RTX, set their pace. MegaMoE's arithmetic for those
-    picks instead of the RTX's (the same 2-bit records): not the same bits."""
+    picks instead of the RTX's (the same 2-bit records): not the same bits. K31_PROMPT_BAND_KEEP=f (celane.band_keep)
+    keeps a share f of the band's slots on the RTX: its answer shrinks while the GB300 takes only the rest."""
     return flags.on("K31_PROMPT_NOBAND") and T >= flags.num("K31_PROMPT_NOBAND_ROWS", 4096) and bool(resv) and \
         getattr(resv[0], "bank_own", False)
 
@@ -297,14 +298,18 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
     use_band = st.band_map is not None and getattr(st, "band_ok", True)
     nb = use_band and noband(T, resv)                                # (K31_PROMPT_NOBAND)
     static = _static(st, T, resv, dev, nb)                           # (K31_PROMPT_STATIC)
+    bmap = st.band_map if use_band else None
     if static is not None and nb:
-        use_band = False                                             # (the band's picks are staged with the others)
+        from . import celane
+        keep = celane.band_keep()                                    # (the band's picks are staged with the others,
+        use_band = keep > 0.0                                        # but for the slots K31_PROMPT_BAND_KEEP keeps)
+        bmap = celane.kept_map(st.band_map, keep) if use_band else None
     nb = nb and static is not None
     kept = place = nat = by_round = slot = None
     if static is not None:
         lane, kept_h, places = static
         n_kept = len(kept_h)
-        by_round, cut_rows, slot = plan_static(topk_ids, st.row_map, st.band_map if use_band else None, places,
+        by_round, cut_rows, slot = plan_static(topk_ids, st.row_map, bmap, places,
                                                max(1, -(-n_kept // STAGE_ROWS)))
     else:
         kept, n_keep, place, nat, is_band, cut = plan_rounds(topk_ids, topk_weights, st.row_map, st.bank_map,
@@ -395,7 +400,7 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
     if st.cut_mean is not None and cut_mean is not None:
         if static is None:
             cut_rows = torch.where(cut, -1, 0).to(torch.int32)
-        cut_mean(y, cut_rows, topk_ids, topk_weights, st.cut_mean, band=st.band_map if use_band else None)
+        cut_mean(y, cut_rows, topk_ids, topk_weights, st.cut_mean, band=bmap if use_band else None)
     if prof:
         pprof.mark(st.idx, 4)
     if late:                                             # after every kernel of this layer's expert step is queued:

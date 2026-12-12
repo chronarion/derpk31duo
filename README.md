@@ -13,16 +13,19 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 |---|---|---|---|
 | answering, one conversation (tokens per second) | 76 | 103 | 142 |
 | answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 227 / 296 / 358 / 509 |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 5,569 / 5,836 |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 5,744 / 6,116 |
 | distance from the official model (KLD on fixed text, 32 samples; lower is closer) | 0.0452 (1.8); 0.041 (12-09) | 0.0896 (1.8); 0.071-0.073 (12-09) | 0.0340 |
 | GPQA Diamond, of 198 questions | 186.3 | 188 | 189 |
 
 The one-station numbers are derpk31pro 1.8's as released (its README; the KLD of 2026-11-21), and for the KLD also one
 station on the same harness with the tree of 2026-12-09, a newer tree of the same engine. Both one-station KLD readings
-come before the fix, in this release, of a fault in how the experts' maps were written. The two-station numbers are the
-release panel's of 2026-12-11: lil-bench through the service (30-second cells at temperature 1, the mean of two runs;
-prompts timed to their first token), GPQA Diamond at the model card's settings with 8 questions at a time, and the KLD
-with derpk31pro's harness. Failover capacity, from the same panel: after one station's engine was stopped, the other one
+come before 1.0's fix of a fault in how the experts' maps were written. The two-station numbers come from the release
+panels: answering, GPQA Diamond and the KLD from 1.0's of 2026-12-11, the prompts from 1.1's of 2026-12-12, with images
+on. lil-bench ran through the service (30-second cells at temperature 1, the mean of two runs; prompts timed to their
+first token, read right after the start), GPQA Diamond at the model card's settings with 8 questions at a time, and the
+KLD with derpk31pro's harness. With images on, 1.1's panel measured the others again: answering within 2% of 1.0 at
+every count, GPQA Diamond 189, KLD 0.0345. A 32K prompt read right after other long prompts went at 6,251 tokens per
+second. Failover capacity, from 1.0's panel: after one station's engine was stopped, the other one
 alone answered at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped
 station's half of the experts from its drive as they were needed; this is not a one-station comparison, and the KLD was
 not measured while alone.
@@ -90,6 +93,16 @@ cp config.example.env config.env     # edit it: where the model files are
 The service is then an OpenAI-compatible API on `http://127.0.0.1:8113`, model name `kimi-k3.1-pro`. `./duo.sh status`
 shows how it is doing, `./duo.sh down` stops both stations. [docs/operations.md](docs/operations.md) covers the rest.
 
+## Images
+
+Requests can carry images, the OpenAI way (`image_url` parts: an `https` link or a `data:` URL); the service fetches a
+linked image once and gives both stations the same bytes. In 1.1's release panel (2026-12-12), ten test images of
+different kinds were all read right, and so were eight large ones (4,000 by 3,000 pixels) sent at once. Answers to text
+come as fast with images on as without (on 2026-12-11 the same three answers took 19.22 s and 19.23 s). That day the
+vision tower and the images waiting for their step used 1.32 GiB a station, out of 2 GiB set aside from the room for
+keys and values (about 47,700 of its 524,288 tokens). `VISION=0` in `pair.env` turns images off and gives that room back
+([the settings](docs/configuration.md#images-vision-on-by-default)).
+
 ## How it works
 
 **Sharded dynamic expert caching across machines, with coordination-free cache decisions.** Each station owns half of
@@ -146,7 +159,6 @@ without messages.
 - It does not keep old conversations in CPU memory, as derpk31pro does: one that GPU memory no longer holds is read
   again from its first token.
 - A station that failed joins again only with `./duo.sh restart`, which takes 10 to 15 minutes.
-- It reads text only; images come in a later release.
 
 <details>
 <summary>Settings</summary>
@@ -166,6 +178,7 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_LS_TIMEOUT_MS` | 1000 | how long a step waits for the other station before going on alone, in milliseconds |
 | `K31_LS_DECODE_BETWEEN` | 16 | steps of answers between two pieces of a prompt |
 | `MAX_SEQS` | 8 | conversations at once |
+| `VISION` | 1 | images in requests; `0`: text only, with about 47,700 more tokens of room for keys and values |
 
 </details>
 
@@ -213,7 +226,8 @@ Built on top of:
   engine builds on.
 - [vLLM](https://github.com/vllm-project/vllm), which serves the model in its `kimi-k31` image, with
   [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)'s MegaMoE kernel for the experts.
-- Moonshot AI's Kimi K3.1 Pro and Inferact's DSpark draft model.
+- Moonshot AI's Kimi K3.1 Pro, with its vision tower, and Inferact's DSpark draft model; vLLM's [image
+  path](https://docs.vllm.ai/en/latest/features/multimodal_inputs.html) for Kimi, which reads and encodes the images.
 
 Papers and articles behind what is here:
 

@@ -43,8 +43,11 @@ def engine(s: str) -> None:
     by = [int(k) for k in os.environ.get("K31_DRAFTS_BY", "").split(",") if k.strip()]       # (k31.sh's, for the engines)
     if by:
         spec["num_speculative_tokens_per_batch_size"] = [[n + 1, n + 1, k] for n, k in enumerate(by)]
+    # SIM_VISION=1: images on, as VISION=1 starts the engines (vLLM's image path in the API server and the scheduler;
+    # the stand-in computes nothing of them)
+    vis = ["--limit-mm-per-prompt", '{"image":8}'] if os.environ.get("SIM_VISION", "0") == "1" else ["--language-model-only"]
     cmd = ["vllm", "serve", "/model", "--served-model-name", "kimi-k3.1-pro", "--trust-remote-code",
-           "--language-model-only", "--max-model-len", os.environ.get("SIM_MAXLEN", "65536"), "--max-num-seqs", "8", "--max-num-batched-tokens", "8192",
+           *vis, "--max-model-len", os.environ.get("SIM_MAXLEN", "65536"), "--max-num-seqs", "8", "--max-num-batched-tokens", "8192",
            "--reasoning-parser", "kimi_k3", "--tool-call-parser", "kimi_k3", "--enable-auto-tool-choice",
            "--distributed-executor-backend", "k31sim.exec.SimExecutor", "--host", "127.0.0.1", "--port", str(PORT[s]),
            "--enable-log-requests"]

@@ -119,6 +119,39 @@ official checkpoint (1.56 TB) can be deleted from that station.
 Both stations must hold the same files. The engines compare what they compute in every step, so a difference shows up
 at once, as `inputs unlike the other station's` in `./duo.sh status`.
 
+## Images
+
+On by default; `VISION=0` in `pair.env` before `./duo.sh up` turns it off ([the settings](configuration.md#images-vision-on-by-default)).
+Requests may carry images the OpenAI way:
+
+```bash
+curl -s http://127.0.0.1:8113/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "kimi-k3.1-pro",
+  "messages": [{"role": "user", "content": [{"type": "text", "text": "What does this chart show?"},
+    {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}}]}]}'
+```
+
+The service fetches a linked image itself (once, for both stations); a link it cannot fetch is answered with HTTP 400.
+An image can also come inline, as a `data:image/png;base64,...` URL.
+
+## GPU memory
+
+At rest each station's GB300 has about 11.5 GiB free: the model, the keys and values (a fixed amount, set at the start)
+and the vision tower take the rest. Reading a long prompt takes working memory for a few seconds and gives it back
+afterwards. Measured on 2026-12-12 with images on, the least free memory on either station while prompts were read
+was:
+
+| at once | least free |
+|---|---|
+| 8 text prompts of about 15,500 tokens | 5.1 GiB |
+| 8 text prompts of about 32,000 tokens | 5.1 GiB |
+| one 4000x3000 image (about 15,500 tokens) | 5.0 GiB |
+| 8 such images | 4.8 GiB |
+| 8 small images (about 460 tokens each) | 6.9 GiB |
+
+The peak comes from reading prompts in chunks of 8,192 tokens, with or without images: 8 large images peaked within
+0.3 GiB of 8 text prompts of the same length. With `VISION=0` the keys and values get their 2 GiB back and the vision
+tower's 0.83 GiB is not loaded, so about 1.2 GiB less stays free (from the start's memory; not measured at the peak).
+
 ## Starting and stopping
 
 | command | what it does |

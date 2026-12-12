@@ -108,8 +108,11 @@ def patch_manager(module) -> None:
 
 
 def key(kw: dict, mode):
-    """The breakable graphs' extra key (K31_DUO_MODES): the mode, but one set for a prompt size."""
+    """The breakable graphs' extra key (K31_DUO_MODES): the mode, but one set for a prompt size. With images on
+    (VISION=1) vLLM passes every step's embeddings instead of its token ids: their rows count the same."""
     ids = kw.get("input_ids")
+    if ids is None:
+        ids = kw.get("inputs_embeds")
     return "prompt" if ids is not None and ids.shape[0] in SIZES else mode
 
 

@@ -49,7 +49,7 @@ def station(top, name, tuned=True, half=False, driver="615.71.09", here=True):
         T.w(code, "/" + f, f + "\n")
     for d in ("third_party", "docs"):
         os.makedirs(os.path.join(code, d), exist_ok=True)
-    T.w(code, "/engine/k31.sh", '#!/bin/bash\nenv | grep -E "^(K31_|NAME=|BAND_SEG=|HOST=|PORT=)" | sort > "$(dirname "$0")/../k31-env.txt"\n'
+    T.w(code, "/engine/k31.sh", '#!/bin/bash\nenv | grep -E "^(K31_|NAME=|BAND_SEG=|HOST=|PORT=|VISION)" | sort > "$(dirname "$0")/../k31-env.txt"\n'
         'echo "k31.sh $*"\nexit 0\n', 0o755)
     root = os.path.join(home, "host")
     T.host(root, tuned=tuned)
@@ -146,6 +146,20 @@ def main():
         rc, out = duo(ca, ra, ba, "check")
         check(rc == 0 and "  warn no Data Direct here" in out and "warn the stations run different NVIDIA drivers" in out
               and "note only one station has Data Direct" in out, "check: a stock other station -> warnings, passes", out)
+        # images: the stations' VISION must agree unless pair.env gives both the same (on by default since 1.1)
+        T.w(ca, "/config.env", open(os.path.join(ca, "config.env")).read() + "VISION=0\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc != 0 and "PROBLEM VISION differs between the stations' config.env (0 here, 1 there)" in out,
+              "check: VISION off in one station's config.env only -> PROBLEM", out)
+        with open(os.path.join(ca, "pair.env"), "a") as fp:
+            fp.write("VISION=1\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and "VISION differs" not in out, "check: VISION=1 in pair.env (both engines get it) -> no PROBLEM", out)
+        rc, out = duo(ca, ra, ba, "_engine", "up", "A", T.A1, T.B1, "")
+        env = open(os.path.join(ca, "k31-env.txt")).read() if os.path.exists(os.path.join(ca, "k31-env.txt")) else ""
+        check(rc == 0 and "VISION=1\n" in env, "_engine up: VISION from pair.env reaches k31.sh", env)
+        T.w(ca, "/config.env", open(os.path.join(ca, "config.env")).read().replace("VISION=0\n", ""))
+        pair_env(ca, alone="both")
         # an engine's start: the ports found from the addresses
         rc, out = duo(ca, ra, ba, "_engine", "up", "A", T.A1, T.B1, T.A2)
         env = open(os.path.join(ca, "k31-env.txt")).read() if os.path.exists(os.path.join(ca, "k31-env.txt")) else ""
