@@ -21,7 +21,7 @@ simpler to operate. What LOCK costs instead, plainly:
 
 1. **Prompts interrupt everyone.** A prompt is read on both stations, in steps that every other conversation waits
    through; with homes a prompt kept off the other station.
-2. **The keys and values of all conversations share one station's memory** (524,288 tokens), where homes have
+2. **The keys and values of all conversations share one station's memory** (691,106 tokens since 1.4), where homes have
    twice that.
 3. **One failure stops all conversations at once** (they go on at one station's speed), where homes lose half.
 4. **More must repeat bit for bit on both stations**: every batch shape with several requests.

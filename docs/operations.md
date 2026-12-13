@@ -89,7 +89,7 @@ repeats the quick ones (files only, well under a second) at the top of its log (
 | Docker, with CDI names for the GPUs | `PROBLEM` without them | the NVIDIA Container Toolkit; `sudo nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml` |
 | the same vLLM image on both | `PROBLEM` | `docker pull vllm/vllm-openai:kimi-k31` on both |
 | the clock synchronized, and the two clocks within a second | `warn`: the logs do not line up | `sudo timedatectl set-ntp true` |
-| 440 GiB of memory | `PROBLEM` under it | |
+| 450 GiB of memory (465 with `CONTEXT=1M`) | `PROBLEM` under it | |
 | the model files of `config.env`; the record store's 92 layers; the files of `MANIFEST.sha256` | `PROBLEM` if missing | download again: it fetches only what is missing |
 | a record store that holds only part of the experts (its other records are holes) | `note`: that station serves together, not alone; `PROBLEM` if `ALONE` lets it go on alone | `ALONE` in `pair.env`: the check says which value fits |
 | the model drive's read speed (2 seconds of reads, skipped while an engine runs) | `warn` under 3 GB/s, `note` under 6: experts arrive late, slower and less close | a local Gen5 NVMe drive, nothing else using it |
@@ -135,15 +135,18 @@ An image can also come inline, as a `data:image/png;base64,...` URL.
 
 ## GPU memory
 
-At rest each station's GB300 has about 10.8 GiB free: the model, the keys and values (a fixed amount, set at the start),
-the vision tower and the places where experts being read in land take the rest. Reading a long prompt takes working
-memory for a few seconds and gives it back afterwards. Measured on 2026-12-12 with images on, the least free memory on
-either station while prompts were read was:
+At rest each station's GB300 has about 15.2 GiB free (1.3: 10.8): the model, the keys and values (a fixed amount, set
+at the start), the vision tower and the places where experts being read in land take the rest. Since 1.4 the keys and
+values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a station, set aside in
+under a second at the start). Reading a long prompt takes working memory for a few seconds and gives it back afterwards.
+Measured on 2026-12-12 with images on, the least free memory on either station while prompts were read was:
 
-| at once | least free |
-|---|---|
-| 8 text prompts of about 15,500 tokens | 4.8 GiB |
-| 8 text prompts of about 32,000 tokens | 4.6 GiB |
+| at once | least free | 1.3 |
+|---|---|---|
+| 8 text prompts of about 15,500 tokens | 9.4 GiB | 4.8 GiB |
+| 8 text prompts of about 32,000 tokens | 9.2 GiB | 4.6 GiB |
+
+(1.4's column was measured side by side with 1.3's layout, which read 4.8 and 4.9 GiB in the same steps.)
 
 The peak comes from reading prompts in pieces of 8,192 tokens, with or without images: in 1.1, which kept 0.7 GiB more
 free, 8 large images (4000x3000, about 15,500 tokens each) at once peaked within 0.3 GiB of 8 text prompts of the same
@@ -152,11 +155,11 @@ tower's 0.83 GiB is not loaded, so about 1.2 GiB less stays free (from the start
 
 ## Long conversations
 
-With `CONTEXT=1M` each engine keeps the keys and values of the small model that guesses words ahead in pinned CPU
-memory: 24 GiB a station (26 GiB with `KV_FORMAT=fp8i4`), set aside in about a second at the start, and the engine's
-memory limit grows by 25 GiB (27). On 2026-12-12 each station still had 72 to 74 GiB of CPU memory available after the
-start, and a start took 12 minutes (11 without). GPU memory: 9.4 GiB free at rest, at least 3.6 GiB while a prompt of a
-million tokens is read.
+With `CONTEXT=1M` each engine keeps the keys and values of the small model that guesses words ahead in pinned CPU memory
+in 16 bits, as 1.3 did: 24 GiB a station (26 GiB with `KV_FORMAT=fp8i4`; 12 GiB with `KV_DRAFT=fp8`), set aside in about
+a second at the start, and the engine's memory limit is 445 GiB (447), against the default's 430. On 2026-12-12 each
+station still had 72 to 74 GiB of CPU memory available after the start, and a start took 12 minutes (11 without). GPU
+memory: 9.4 GiB free at rest, at least 3.6 GiB while a prompt of a million tokens is read.
 
 A station that goes on alone reads the conversations under way again. For a long one that takes minutes:
 `K31_DUO_FAILOVER_KEEP=N` (N > 0) has it start from its own cache, less each conversation's last N blocks of 16,384

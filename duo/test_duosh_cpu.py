@@ -82,7 +82,8 @@ def station(top, name, tuned=True, half=False, driver="615.71.09", here=True):
 def ssh_stub(bindir, other_home, other_root, other_bin):
     T.w(bindir, "/ssh", "#!/bin/bash\n# ssh [options] HOST COMMAND: the command in the other station's home, on its host\n"
         'while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -*) shift;; *) break;; esac; done\nshift\n'
-        f'cd {other_home} && exec env HOME={other_home} DUO_SYSROOT={other_root} DUO_PAGESIZE=65536 '
+        f'cd {other_home} && exec env -u CONTEXT -u KV_FORMAT -u KV_DRAFT HOME={other_home} DUO_SYSROOT={other_root} '
+        f'DUO_PAGESIZE=65536 '   # (as ssh: this station's settings reach the other only on the command line)
         f'PATH={other_bin}:/usr/bin:/bin bash -c "$*"\n', 0o755)
 
 
@@ -159,6 +160,24 @@ def main():
         env = open(os.path.join(ca, "k31-env.txt")).read() if os.path.exists(os.path.join(ca, "k31-env.txt")) else ""
         check(rc == 0 and "VISION=1\n" in env, "_engine up: VISION from pair.env reaches k31.sh", env)
         T.w(ca, "/config.env", open(os.path.join(ca, "config.env")).read().replace("VISION=0\n", ""))
+        pair_env(ca, alone="both")
+        # the drafter's keys and values (since 1.4 FP8 by default, BF16 with CONTEXT=1M): the stations' KV_DRAFT must
+        # agree; pair.env's CONTEXT reaches the other station's checks
+        cfg_a = open(os.path.join(ca, "config.env")).read()
+        T.w(ca, "/config.env", cfg_a + "KV_DRAFT=fp8\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and "KV_DRAFT differs" not in out,
+              "check: KV_DRAFT=fp8 in one station's config.env (the default since 1.4) -> no PROBLEM", out)
+        T.w(ca, "/config.env", cfg_a + "KV_DRAFT=bf16\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc != 0 and "PROBLEM KV_DRAFT differs between the stations' config.env (bf16 here, fp8 there)" in out,
+              "check: KV_DRAFT=bf16 in one station's config.env only -> PROBLEM", out)
+        with open(os.path.join(ca, "pair.env"), "a") as fp:
+            fp.write("CONTEXT=1M\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and "KV_DRAFT differs" not in out, "check: CONTEXT=1M in pair.env reaches both stations' checks, "
+              "whose default is then bf16 -> KV_DRAFT=bf16 in one config.env agrees", out)
+        T.w(ca, "/config.env", cfg_a)
         pair_env(ca, alone="both")
         # an engine's start: the ports found from the addresses
         rc, out = duo(ca, ra, ba, "_engine", "up", "A", T.A1, T.B1, T.A2)

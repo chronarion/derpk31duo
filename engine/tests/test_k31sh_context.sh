@@ -63,12 +63,13 @@ else
 fi
 run duo1m repo duo CONTEXT=1M
 { [ "$RC" = 0 ] && has "--max-model-len 1048576" && host_on && has "--kv-cache-memory-bytes 21474836480" \
-  && has "--memory 445g" && said "the drafter's keys and values in host memory (K31_DRAFT_KV_HOST=1): 25 GiB pinned; the engine's memory limit 445g before the KV store"; } \
-  && pass "profile duo, CONTEXT=1M: MAXLEN 1,048,576, K31_DRAFT_KV_HOST=1, 20 GiB of KV (images on), memory limit 420g + 25 GiB, one line" \
+  && has "--memory 445g" && ! has '"kv_cache_dtype":"fp8"' \
+  && said "the drafter's keys and values in host memory (K31_DRAFT_KV_HOST=1): 25 GiB pinned; the engine's memory limit 445g before the KV store"; } \
+  && pass "profile duo, CONTEXT=1M (as in 1.3): MAXLEN 1,048,576, 22 GiB (20 of KV beside the images), the BF16 drafter in host memory (77 blocks: 25 GiB, the limit 445g), one line" \
   || fail "duo1m (rc $RC): $(echo "$OUT" | grep -iE 'drafter|CONTEXT' | head -2 | tr '\n' ' ')"
 run duo1m0 repo duo CONTEXT=1M VISION=0
 { [ "$RC" = 0 ] && has "--max-model-len 1048576" && has "--kv-cache-memory-bytes 23622320128" && has "--memory 447g"; } \
-  && pass "profile duo, CONTEXT=1M VISION=0: 22 GiB of KV, 84 blocks: the limit + 27 GiB" || fail "duo1m0 (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
+  && pass "profile duo, CONTEXT=1M VISION=0: 22 GiB of KV, 84 blocks: the limit + 27 GiB (BF16 drafter, as in 1.3)" || fail "duo1m0 (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 run mx repo duo CONTEXT=1M MAXLEN=500000
 { [ "$RC" = 0 ] && has "--max-model-len 500000" && host_on; } \
   && pass "CONTEXT=1M with MAXLEN=500000 in the environment: MAXLEN 500,000, the drafter still in host memory" || fail "mx (rc $RC)"
@@ -91,22 +92,29 @@ run f1mv repo fast CONTEXT=1M VISION=1
 run f1mvk repo fast CONTEXT=1M VISION=1 KV_BYTES=20401094656
 { [ "$RC" != 0 ] && [ -z "$RUN" ] && said "beside the images' 2 GiB: set KV_BYTES=22548578304 (21 GiB)"; } \
   && pass "profile fast, CONTEXT=1M VISION=1 with 19 GiB given: refused, names 21 GiB (the images' 2 counted)" || fail "f1mvk (rc $RC): $(echo "$OUT" | tail -1)"
-run h256 repo duo K31_DRAFT_KV_HOST=1
-{ [ "$RC" = 0 ] && has "--max-model-len 262144" && host_on && has "--memory 445g"; } \
-  && pass "profile duo, K31_DRAFT_KV_HOST=1 at 256K: the switch and the limit, MAXLEN kept" || fail "h256 (rc $RC)"
+run h256 repo duo
+{ [ "$RC" = 0 ] && has "--max-model-len 262144" && host_on && has "--kv-cache-memory-bytes 16213082112" && has "--memory 430g" \
+  && has '"kv_cache_dtype":"fp8"' && said "10 GiB pinned"; } \
+  && pass "profile duo (1.4): the FP8 drafter in host memory at 256K, 17,510 MiB (15,462 of KV beside the images: 58 blocks, 10 GiB pinned, the limit 430g)" \
+  || fail "h256 (rc $RC): $(echo "$OUT" | grep -i drafter | tail -1)"
+run d12 repo duo K31_DRAFT_KV_HOST=0 KV_DRAFT=bf16 KV_BYTES=23622320128
+{ [ "$RC" = 0 ] && has "--max-model-len 262144" && ! host_on && has "--kv-cache-memory-bytes 21474836480" \
+  && ! has '"kv_cache_dtype":"fp8"' && has "--memory 420g" && grep -q -- "--hbm-map /engine/profiles/hbm-map-duo.json " "$STUB_LOG"; } \
+  && pass "profile duo with 1.3's settings given (K31_DRAFT_KV_HOST=0 KV_DRAFT=bf16 KV_BYTES=22 GiB; the profile's map is 1.2's): no host region, 20 GiB of KV" \
+  || fail "d12 (rc $RC)"
 run i4 repo duo CONTEXT=1M KV_FORMAT=fp8i4
 { [ "$RC" = 0 ] && has '--attention-config {"indexer_kv_dtype":"mxfp4"}' && has "--max-model-len 1048576" && has "--memory 447g"; } \
-  && pass "profile duo, CONTEXT=1M KV_FORMAT=fp8i4: vLLM's MXFP4 index keys, MAXLEN 1M, 84 blocks of 253,231,104 B: the limit + 27 GiB" \
+  && pass "profile duo, CONTEXT=1M KV_FORMAT=fp8i4: vLLM's MXFP4 index keys, MAXLEN 1M, 84 blocks of 253,231,104 B: the limit + 27 GiB (BF16 drafter)" \
   || fail "i4 (rc $RC): $(echo "$OUT" | grep -iE 'drafter|format' | tail -2 | tr '\n' ' ')"
 run dr repo duo KV_DRAFT=fp8
-{ [ "$RC" = 0 ] && has '"kv_cache_dtype":"fp8"' && has "--max-model-len 262144" && has "--kv-cache-memory-bytes 21474836480" \
-  && ! host_on; } \
-  && pass "profile duo, KV_DRAFT=fp8: the speculative config's kv_cache_dtype fp8 (the drafter's keys and values in FP8), MAXLEN and KV as before" \
+{ [ "$RC" = 0 ] && has '"kv_cache_dtype":"fp8"' && has "--max-model-len 262144" && has "--kv-cache-memory-bytes 16213082112" \
+  && host_on; } \
+  && pass "profile duo, KV_DRAFT=fp8 given (the 1.4 default): the speculative config's kv_cache_dtype fp8, MAXLEN and KV as the profile has them" \
   || fail "dr (rc $RC)"
 run dr1m repo duo CONTEXT=1M KV_DRAFT=fp8
 { [ "$RC" = 0 ] && has '"kv_cache_dtype":"fp8"' && host_on && has "--memory 433g" \
   && said "the drafter's keys and values in host memory (K31_DRAFT_KV_HOST=1): 13 GiB pinned"; } \
-  && pass "profile duo, CONTEXT=1M KV_DRAFT=fp8: the drafter's host region halves (77 x 167,772,160 B: 13 GiB, the limit 433g)" \
+  && pass "profile duo, CONTEXT=1M KV_DRAFT=fp8 given: the drafter's host region halves (77 x 167,772,160 B: 13 GiB, the limit 433g)" \
   || fail "dr1m (rc $RC): $(echo "$OUT" | grep -i drafter | tail -1)"
 for bad in "CONTEXT=2M" "CONTEXT=512K" "KV_FORMAT=fp4" "KV_FORMAT=bf16" "KV_FORMAT=int3" "KV_DRAFT=fp4" "KV_DRAFT=int8"; do
   run bad repo duo $bad

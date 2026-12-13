@@ -119,7 +119,7 @@ Each was kept because it made a step of one conversation faster without moving t
 | `K31_DECODE_SPLIT_MAX`, `CAPTURE_SIZES` | 32; 4 to 32 | steps of up to 32 rows run as answer steps, from CUDA graphs; a step of 33 to 40 rows, and a prompt of 33 to 40 tokens, is read as longer prompts are (about 0.7 s to its first token) |
 | `K31_VERIFY1` | 3 | the guesses of up to eight conversations checked in one GPU program, each station over half of the vocabulary |
 | `K31_DRAFT_W8_ONLY`, `K31_EMBED_HOST` | 1 | the draft model's layers only in 8-bit, the table of word vectors in CPU memory: 6.2 GiB of GPU memory, for the conversations' keys and values |
-| `KV_BYTES` | 22 GiB | GPU memory for the conversations' keys and values: 524,288 tokens (as vLLM reports it), shared by all conversations; 469,099 with images on, which take `VISION_GB` of it |
+| `KV_BYTES` | 17,510 MiB | GPU memory for the conversations' keys and values, since 1.4: 58 blocks of 16,384 tokens beside the images' 2 GiB (`VISION_GB`), enough for eight conversations' states and 163,840 tokens beside them, or 2.6 conversations of 262,144 tokens at once (691,106 tokens as vLLM reports it). 1.3: 22 GiB (524,288 tokens as vLLM reports it; 469,099 with images on), which `CONTEXT=1M` still takes |
 | `K31_LS_LEAN_ROWS`, `K31_JOINT_FRONT`, `K31_DECODE_JOINT_DENSE`, `K31_STAGE_MANY`, `K31_DECODE_SPLIT_FULL`, `K31_LS_JOINT_LEAN` | | several conversations go through a layer in one GPU program instead of one each |
 | `K31_BAND_PIPE`, `K31_BAND_AHEAD`, `K31_BAND_QSEND_J`, `K31_BAND_HINT_J` | | the RTX PRO 6000 works on the next request while it finishes one, and reads likely experts ahead |
 | `K31_BAND_BULK2`, `K31_PROMPT_STATIC`, `K31_LS_WIRE_BIG`, `K31_LS_X_BLOCKS` | | prompts: the RTX PRO 6000's part of a piece in one call, the piece planned without waiting for the GPU, the stations' halves crossing in 8-bit |
@@ -129,7 +129,7 @@ Each was kept because it made a step of one conversation faster without moving t
 | `K31_RES_PROMPT_SAME`, `K31_RES_PROMPT_LAG` | 1, 2 | a move started inside a piece may take effect later in the same piece, so its place in GPU memory serves several moves a piece; the CPU may run two of those points ahead of the GPU |
 | `K31_RES_PROMPT_ROWS`, `K31_RES_PROMPT_FLIGHT`, `K31_RES_PROMPT_ROUNDS`, `K31_RES_PROMPT_LEAD` | 512, 768, 10, 1 | a piece counts from 512 tokens; at most 768 moves under way, 10 rounds of choices a layer; a move chosen after one piece is read during the next |
 | `K31_PROMOTE_FLIGHT`, `K31_PROMOTE_WORKERS`, `K31_MERGE_CPU` | 96, 24, 0 | experts being read into GPU memory at once (their landing places take 1.6 GiB of GPU memory), the threads that read them, and where an expert is put together: on the GPU |
-| `K31_HBM_MAP` | `hbm-map-duo.json` | how many experts of each layer stay in GPU memory |
+| `K31_HBM_MAP` | `hbm-map-duo.json` | how many experts of each layer stay in GPU memory: 9,354 rows (`hbm-map-duo-9656.json` holds 302 more in what the drafter's move frees: measured, no gain; `tools/duo/hbmmap.py` makes a map for another row budget within the engine's start-up rule) |
 
 </details>
 
@@ -156,24 +156,24 @@ says what it costs, as measured.
 
 | variable | default | meaning |
 |---|---|---|
-| `CONTEXT` | unset: 262,144 tokens | `1M`: up to 1,048,576 tokens. Sets `MAXLEN` and `K31_DRAFT_KV_HOST=1`; the engine's limit on each station's host memory grows by 25 GiB (27 GiB with `KV_FORMAT=fp8i4`) |
-| `K31_DRAFT_KV_HOST` | 0 (1 with `CONTEXT=1M`) | the keys and values of the small model that guesses words ahead in host memory, read in place: the GPU's KV memory then holds 2.2 times the tokens |
+| `CONTEXT` | unset: 262,144 tokens | `1M`: up to 1,048,576 tokens, as in 1.3: `MAXLEN`, `KV_BYTES` 22 GiB and the keys and values of the small model that guesses words ahead in host memory in BF16; the engine's limit on each station's host memory is 445 GiB (447 GiB with `KV_FORMAT=fp8i4`, 433 GiB with `KV_DRAFT=fp8`), against the default's 430 GiB |
+| `K31_DRAFT_KV_HOST` | 1 | the keys and values of the small model that guesses words ahead in host memory, read in place (since 1.4; 9.06 GiB pinned with `KV_DRAFT=fp8`, in 0.4 s): the GPU's KV memory then holds 2.2 times the tokens. Measured with the same room for eight conversations (2026-12-12): one to eight conversations 0.3-1.8% slower, 4.4 GiB more GPU memory free (9.2 GiB at the least while eight long prompts are read, against 4.8). `0`: on the GPU, as in 1.3, with `KV_BYTES` 22 GiB |
 | `KV_FORMAT` | `fp8` | how the sparse attention's keys are kept: `fp8` (the latent and the index key in 8-bit, as before) or `fp8i4` (the index keys in 4-bit MXFP4: 9% more tokens a GiB) |
-| `KV_DRAFT` | `bf16` | `fp8`: the keys and values of the small model that guesses words ahead in 8-bit (half their memory); the answers' distribution cannot change, how many guesses are taken can. Measured at the same speed (2026-12-12: 57.3 steps a second with one conversation against 57.5, 238.4 with eight against 238.9) |
+| `KV_DRAFT` | `fp8` (`bf16` with `CONTEXT=1M`) | the keys and values of the small model that guesses words ahead in 8-bit (half the memory of `bf16`, 1.3's); the answers' distribution cannot change, how many guesses are taken can. Measured at the same speed (2026-12-12: 57.3 steps a second with one conversation against 57.5, 238.4 with eight against 238.9) |
 | `K31_DUO_FAILOVER_KEEP` | 0 | N > 0: a station that goes on alone after losing the other reads the conversations under way again from its cache, less each one's last N blocks of 16,384 tokens, instead of from their first token |
 
 ## Images: `VISION` (on by default)
 
 Kimi K3.1 Pro reads images, with a vision tower whose weights (0.83 GiB) come with the stripped checkpoint. The engines
-load it unless `VISION=0`, which also gives its memory back to the keys and values (524,288 tokens of room instead of
-469,099). It runs in
+load it unless `VISION=0`, which also gives its memory back to the keys and values (65 blocks of 16,384 tokens instead of
+58; 1.3, with 22 GiB: 524,288 tokens of room instead of 469,099, as vLLM reports it). It runs in
 BF16, as the checkpoint has it: the 8-bit forms the other layers get leave it out. Set it in `pair.env` (or in the environment of `./duo.sh up`): `duo.sh` gives both
 engines the same settings, which they must run with. `./duo.sh check` says so when the stations' `config.env` disagree.
 
 | variable | default | meaning |
 |---|---|---|
 | `VISION` | `1` | images in requests (OpenAI's `image_url` parts: an `https` link or a `data:` URL); `0`: text only |
-| `VISION_GB` | `2` | GPU memory for the vision tower, its encoder at its largest image and the encoded images waiting for their step, taken from the keys and values (`KV_BYTES`). Measured: 1.32 GiB a station (the 0.83 GiB tower, and what the encoder keeps from its largest image); with them the room that eight conversations share is 469,099 tokens instead of 524,288. One request of `MAXLEN` tokens must still fit; `MAXLEN` shrinks if it would not. Reading long prompts takes working memory of its own for a few seconds, with or without images ([GPU memory](operations.md#gpu-memory)) |
+| `VISION_GB` | `2` | GPU memory for the vision tower, its encoder at its largest image and the encoded images waiting for their step, taken from the keys and values (`KV_BYTES`). Measured: 1.32 GiB a station (the 0.83 GiB tower, and what the encoder keeps from its largest image); with them the room that eight conversations share is 58 blocks of 16,384 tokens instead of 65 (1.3, with 22 GiB: 469,099 tokens instead of 524,288, as vLLM reports it). One request of `MAXLEN` tokens must still fit; `MAXLEN` shrinks if it would not. Reading long prompts takes working memory of its own for a few seconds, with or without images ([GPU memory](operations.md#gpu-memory)) |
 | `VISION_IMAGES` | `8` | images a request at most |
 | `VISION_PATCHES` | the model's own, 65,536 | at most this many 14-pixel squares an image (four make one token: up to 16,384 tokens an image); larger images are scaled down to fit |
 | `DUO_IMAGE_MAX_MB`, `DUO_IMAGE_FETCH_S` | `20`, `20` | the service's limits for an image it fetches from a link: its size, and how long it may take |

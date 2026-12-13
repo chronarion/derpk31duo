@@ -94,7 +94,7 @@ station() {     # station LINK-ADDRESS PEER-ADDRESS [SECOND-CABLE'S TWO]: checks
   echo "fact vision $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${VISION:-1}"' 2> /dev/null)"
   echo "fact context $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${CONTEXT:-256K}"' 2> /dev/null)"
   echo "fact kv_format $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${KV_FORMAT:-fp8}"' 2> /dev/null)"
-  echo "fact kv_draft $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${KV_DRAFT:-bf16}"' 2> /dev/null)"
+  echo "fact kv_draft $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; case "${CONTEXT:-}" in 1M|1m) d=bf16;; *) d=fp8;; esac; echo "${KV_DRAFT:-$d}"' 2> /dev/null)"   # (duo.env's default since 1.4: fp8, bf16 with CONTEXT=1M)
   echo "code $(code_hash)"
   echo "image $(docker image inspect -f '{{.Id}}' "$IMG" 2> /dev/null | cut -c8-19)"
 }
@@ -143,7 +143,7 @@ check() {       # every check, on both stations at once, then the two compared; 
   there "test -f duo.sh" 2> /dev/null || { [ "${CODE:-1}" = 0 ] && return 0; die "the code is not on the other station yet (./duo.sh sync)"; }
   mkdir -p "$STATE"
   station "$LINK_HERE" "$LINK_OTHER" "$LINK2_HERE" "$LINK2_OTHER" > "$STATE/.check-here" 2>&1 & local p=$!
-  b=$(there "ROLE=$(other_role) ./duo.sh _station $LINK_OTHER $LINK_HERE $LINK2_OTHER $LINK2_HERE" 2>&1)
+  b=$(there "ROLE=$(other_role)${CONTEXT:+ CONTEXT=$(printf %q "$CONTEXT")} ./duo.sh _station $LINK_OTHER $LINK_HERE $LINK2_OTHER $LINK2_HERE" 2>&1)   # (pair.env's CONTEXT: the other's checks too)
   wait $p; a=$(cat "$STATE/.check-here"); rm -f "$STATE/.check-here"
   for l in "this station:$a" "the other station:$b"; do
     echo "${l%%:*}"

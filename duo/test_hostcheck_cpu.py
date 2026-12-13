@@ -152,8 +152,10 @@ def config(root, data):
              f"Kimi-K3.1-Pro-DSpark\nMEANS_DIR={data}/means\n")
 
 
-def hc(root, bindir, *args, page=65536):
+def hc(root, bindir, *args, page=65536, extra=None):
     env = dict(os.environ, DUO_SYSROOT=root, PATH=bindir + ":/usr/bin:/bin", DUO_PAGESIZE=str(page))
+    env.pop("CONTEXT", None)
+    env.update(extra or {})
     r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "hostcheck.py")] + list(args), env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
     out = r.stdout.decode()
@@ -217,6 +219,23 @@ def main():
               f"tuned host: the facts duo.sh compares ({ {k: facts.get(k) for k in ('dd', 'cable_dev', 'store_whole')} })")
         rc, lines, facts, out = hc(t, bt, "quick", "--link", A1, "--peer", B1, "--config", cfg)
         check(rc == 0 and all(l.startswith("ok ") for l in lines), "tuned host, quick: every line ok")
+        # ---- the memory a station needs (since 1.4): 450 GiB, 465 with CONTEXT=1M (the environment or config.env)
+        nocfg = os.path.join(t, "cfg/none.env")                       # (no config.env: the default context)
+
+        def mem(gib, *cfgs, extra=None):                              # the host check on `gib` GiB of memory
+            w(t, "/proc/meminfo", "MemTotal:       %d kB\n" % (gib << 20))
+            return hc(t, bt, "quick", "--skip", "cable,gpus,direct,data", *(cfgs or ("--config", nocfg)),
+                      extra=extra)[1]
+
+        check(not has(mem(455), "PROBLEM", "GiB of memory"), "455 GiB: enough by default")
+        check(has(mem(449), "PROBLEM", "449 GiB of memory", "430 GB", "450 GiB"), "449 GiB: a PROBLEM by default")
+        check(has(mem(455, extra={"CONTEXT": "1M"}), "PROBLEM", "455 GiB of memory", "445 GB", "CONTEXT=1M", "465 GiB"),
+              "455 GiB with CONTEXT=1M in the environment: a PROBLEM")
+        check(not has(mem(466, extra={"CONTEXT": "1M"}), "PROBLEM", "GiB of memory"), "466 GiB with CONTEXT=1M: enough")
+        w(t, "/cfg/ctx.env", "CONTEXT=1M\n")
+        check(has(mem(455, "--config", cfg, "--config", os.path.join(t, "cfg/ctx.env")), "PROBLEM", "465 GiB"),
+              "455 GiB with CONTEXT=1M in config.local.env: a PROBLEM")
+        w(t, "/proc/meminfo", "MemTotal:       518000000 kB\nMemFree:        400000000 kB\n")     # (as host() wrote it)
 
         # ---- the stock host: a warning for each difference, no PROBLEM
         s = os.path.join(top, "stock")

@@ -86,12 +86,12 @@ run qc repo fast VISION=1 'QUANT_CONFIG={"ignore":["lm_head"]}'
   && pass "VISION=1 with a QUANT_CONFIG of its own: the two vision patterns added to its ignore list" || fail "qc (rc $RC)"
 run duo repo duo
 { [ "$RC" = 0 ] && ! has "--language-model-only" && has '--limit-mm-per-prompt {"image":8}' && said "images on (VISION=1)" \
-  && has "--kv-cache-memory-bytes 21474836480" && has "--max-model-len 262144"; } \
-  && pass "profile duo: images on by default (duo.env's VISION=1), 22 -> 20 GiB of keys and values, MAXLEN kept" || fail "duo (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
+  && has "--kv-cache-memory-bytes 16213082112" && has "--max-model-len 262144"; } \
+  && pass "profile duo: images on by default (duo.env's VISION=1), 17,510 -> 15,462 MiB of keys and values (1.4), MAXLEN kept" || fail "duo (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 run duo0 repo duo VISION=0
 { [ "$RC" = 0 ] && has "--language-model-only" && ! has "--limit-mm-per-prompt" && ! said "images on" \
-  && has "--kv-cache-memory-bytes 23622320128"; } \
-  && pass "profile duo with VISION=0: text only, all 22 GiB for keys and values" || fail "duo0 (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
+  && has "--kv-cache-memory-bytes 18360565760"; } \
+  && pass "profile duo with VISION=0: text only, all 17,510 MiB for keys and values" || fail "duo0 (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 for bad in "VISION=2" "VISION=1 VISION_GB=x" "VISION=1 VISION_IMAGES=0" "VISION=1 VISION_PATCHES=lots" "VISION=1 VISION_GB=13"; do
   run bad repo fast $bad
   { [ "$RC" != 0 ] && [ -z "$RUN" ]; } && pass "$bad: refused before anything starts ($(echo "$OUT" | tail -1 | cut -c1-90))" \

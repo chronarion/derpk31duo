@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rdmaaddr  # noqa: E402
 
 ROOT = os.environ.get("DUO_SYSROOT", "/")
+CONTEXT = ""        # CONTEXT (1M: conversations of up to 1,048,576 tokens), from the environment or config.env (main)
 OUT: list = []                                  # (level, text)
 FACTS: dict = {}
 
@@ -312,7 +313,7 @@ def check_host() -> None:
                     "numa_balancing=disable on the kernel's command line (or `sudo sysctl kernel.numa_balancing=0`)")
     if "init_on_alloc=0" not in cmd:
         say("note", "the kernel zeroes every page of memory it hands out (no init_on_alloc=0 on its command line): "
-                    "the engines' 420 GB of host memory take a little longer to set up at each start. DGX OS sets "
+                    "the engines' 430 GB of host memory take a little longer to set up at each start. DGX OS sets "
                     "init_on_alloc=0")
     ps = pagesize()
     fact("pagesize", ps)
@@ -332,8 +333,13 @@ def check_host() -> None:
         if line.startswith("MemTotal:"):
             mt = int(line.split()[1]) // 1048576
     fact("mem_gib", mt)
-    if mt and mt < 440:
-        say("PROBLEM", f"{mt} GiB of memory: each engine needs about 420 GB of host memory")
+    # the engine's memory limit (fast.env's 420g, and since 1.4 the drafter's keys and values pinned in host memory:
+    # 10 GiB more, 25 GiB with CONTEXT=1M) and the 20 GiB k31.sh keeps free beside it
+    big = CONTEXT.lower() == "1m"
+    need, eng = (465, 445) if big else (450, 430)
+    if mt and mt < need:
+        say("PROBLEM", f"{mt} GiB of memory: each engine needs about {eng} GB of host memory"
+                       f"{' with CONTEXT=1M' if big else ''} and 20 GB beside it ({need} GiB)")
     user = user_name()
     linger = os.path.exists(P(f"/var/lib/systemd/linger/{user}"))
     if os.getuid() >= 1000 and logind_removeipc() and not linger:
@@ -389,7 +395,7 @@ def read_config(paths: list) -> dict:
     paths = [p for p in paths if p and os.path.exists(p)]
     if not paths:
         return {}
-    keys = ("MODEL", "HI2_DIR", "DRAFT", "MEANS_DIR", "STATE")
+    keys = ("MODEL", "HI2_DIR", "DRAFT", "MEANS_DIR", "STATE", "CONTEXT")
     script = "set -a; " + "".join(f". {shlex.quote(p)} > /dev/null 2>&1; " for p in paths) + \
         "; ".join(f'echo "{k}=${{{k}:-}}"' for k in keys)
     rc, o = run(["bash", "-c", script], timeout=5)
@@ -564,7 +570,7 @@ def check_data(configs: list, full: bool, engine_running: bool) -> None:
 
 # --------------------------------------------------------------------------------------------- main
 def main(argv) -> int:
-    global ROOT
+    global ROOT, CONTEXT
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mode", choices=("full", "quick"))
     ap.add_argument("--link", default="")
@@ -578,6 +584,9 @@ def main(argv) -> int:
     ROOT = os.environ.get("DUO_SYSROOT", "/")
     full = a.mode == "full"
     skip = set(a.skip.split(",")) - {""}
+    CONTEXT = os.environ.get("CONTEXT", "")                 # (as duo.sh exports it; else config.env's, for the host check)
+    if not CONTEXT and "host" not in skip:
+        CONTEXT = read_config(a.config or ["config.env"]).get("CONTEXT", "")
     steps = [("gpus", check_gpus), ("host", check_host)]
     if full:
         steps += [("docker", check_docker), ("clock", check_clock)]
