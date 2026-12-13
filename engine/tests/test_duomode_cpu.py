@@ -257,5 +257,37 @@ check("K31_DUO_FAILOVER_KEEP=3, a new epoch asked inside the lockstep: the whole
       s.resets == [True])
 duomode.KEEP = 0
 
+# vsplit CudaWire slot parity (vs.wire.n): a station that left LOCK one exchange ahead of its peer must not start the
+# next epoch on the opposite slot parity; stub wires without .n stay unaffected
+a, lsa, vsa = engine()
+b, lsb, vsb = engine()
+sa, sb = Sched(["r"]), Sched(["r"])
+vsa.wire.n = {240: 0, 241: 0, 242: 0, 243: 0, 251: 0, 252: 0}
+vsb.wire.n = {240: 0, 241: 0, 242: 0, 243: 0, 251: 0, 252: 0}
+a.epoch(1, 10)
+b.epoch(1, 10)
+run(a, 2)
+run(b, 2)
+vsa.wire.n.update({240: 853, 241: 7, 242: 1, 243: 3, 251: 5, 252: 5})
+vsb.wire.n.update({240: 854, 241: 8, 242: 0, 243: 2, 251: 6, 252: 6})
+lsa.status[0] += 1
+lsb.status[0] += 1
+a.watch(sa)
+b.watch(sb)
+check("mismatched vsplit slot parities after leaving LOCK",
+      a.m.mode == duomode.HOME and b.m.mode == duomode.HOME and (vsa.wire.n[240] & 1) != (vsb.wire.n[240] & 1))
+a.epoch(2, 50)
+b.epoch(2, 50)
+run(a)
+run(b)
+zero = {240: 0, 241: 0, 242: 0, 243: 0, 251: 0, 252: 0}
+check("next epoch resets vs.wire.n to 0 on both stations",
+      a.m.mode == duomode.LOCK and b.m.mode == duomode.LOCK and vsa.wire.n == zero and vsb.wire.n == zero,
+      f"(A={vsa.wire.n}, B={vsb.wire.n})")
+d, ls, vs = engine()
+d.epoch(1, 10)
+run(d)
+check("a wire without .n is unaffected by epoch begin", d.m.mode == duomode.LOCK and not hasattr(vs.wire, "n"))
+
 print("DUOMODE: ALL PASS" if not fails else f"DUOMODE: {fails} FAILED")
 sys.exit(1 if fails else 0)

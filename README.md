@@ -286,6 +286,9 @@ Built on top of:
 - Moonshot AI's Kimi K3.1 Pro, with its vision tower, and Inferact's DSpark draft model; vLLM's [image
   path](https://docs.vllm.ai/en/latest/features/multimodal_inputs.html) for Kimi, which reads and encodes the images.
 
+Contributions: [ebfio](https://github.com/ebfio) found and fixed a bug that made the two stations part again and
+again, until a restart, after one of them had gone on alone (1.4.1).
+
 Papers and articles behind what is here:
 
 - The model's own parts this design has to keep in step: its sparse attention and the indexer that picks the tokens

@@ -355,6 +355,10 @@ class Duo:
         ls.status[10] = max(GRACE_MS, self.hold_ms)
         if self.vs is not None:
             self.vs.wire.failure()                           # (what failed before the epoch counts no more)
+            n = getattr(self.vs.wire, "n", None)
+            if isinstance(n, dict):
+                for tag in n:
+                    n[tag] = 0                               # (both stations start the epoch on slot 0)
         self.base0 = self.counts()
         self._roll("lockstep")
         self.ends.clear()

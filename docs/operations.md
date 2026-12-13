@@ -228,6 +228,7 @@ A station goes on alone only if its own record store holds every expert. If one 
 | an engine waits at its start (`accept A on port`, `connect to B`) | the other engine is not that far yet, or a firewall drops connections on the direct link | wait; allow ports 18114 to 18117 on the link's addresses |
 | `messages lost` grows by one now and then | something on one station holds its GPU or CPU up for over a second | look for other work on the stations; a larger `K31_LS_TIMEOUT_MS` hides it |
 | `inputs unlike` above 0 | the stations compute differently: different model files, images or builds | `./duo.sh sync`, the same vLLM image on both, compare the files' sizes |
+| after one station went on alone and the two joined again, `left the lockstep` keeps growing and the service's log says `the sampling head's exchange failed` | before 1.4.1: the stations' message slots for the sampling head out of step after joining again | upgrade to 1.4.1; until then `./duo.sh restart` |
 | slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
 
 Where the logs are: `./duo.sh logs ...` while it runs; `state/logs/` on each station afterwards.
