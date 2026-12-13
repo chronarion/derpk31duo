@@ -1,17 +1,18 @@
 """N-way admission (engine/k31_engine/lsadmit.py: Admission(n_ranks=N)), CPU only:
   1. Direct unit tests for N = 3: min(own[f-2], peer0[f-2], peer1[f-2]) across 3 independent lag patterns;
-     tuple heard(f, (b0, b1)), per-peer heard(f, b, peer=p), and explicit step(f, True, peer_haves=...);
-     scalar heard() guard on N > 2; burst of 300 commands with 7-bit wraparound & 3 missed bytes per peer;
+     single entry path heard(f, Sequence) (tuple, list, and custom collections.abc.Sequence) + step(f, True);
+     scalar/wrong-length heard() guards on N > 2; burst of 300 commands with 7-bit wraparound & 3 missed bytes per peer;
      `end` command with asymmetric gaps across 3 stations.
   2. Full 3-station stochastic lockstep scheduler simulation (1,500 commands, random independent delivery delays,
      reordering, aborts, mixed prompt/decode steps): identical batches & row orders in every forward, identical
      completion forwards, no prompt/decode mixing while decoding, no deadlock.
   3. 4-station stochastic smoke (300 commands) proving arbitrary N >= 2.
    python3 -I engine/tests/test_lsadmit_nway_cpu.py      ("LSADMIT NWAY: ALL PASS")"""
+from collections import deque
+from collections.abc import Sequence
 import os
 import random
 import sys
-from collections import deque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -24,6 +25,19 @@ def check(name, cond, info=""):
     print(f"{'PASS' if cond else 'FAIL'}  {name} {info}", flush=True)
     if not cond:
         fails.append(name)
+
+
+class _Seq(Sequence):
+    """Minimal collections.abc.Sequence (neither tuple nor list) to verify heard() accepts any Sequence."""
+
+    def __init__(self, items):
+        self._items = tuple(items)
+
+    def __getitem__(self, idx):
+        return self._items[idx]
+
+    def __len__(self):
+        return len(self._items)
 
 
 # ------------------------------------------------------------------------------------ 1. Direct N = 3 Admission tests
@@ -40,11 +54,10 @@ for f in range(1, 45):
         for c in range(1, lim + 1):
             adms[r].receive(c, "add", f"k31c{c}-x")
     reps = [a.report(f) for a in adms]
-    # Test both tuple form (rank 0, 1) and per-peer indexed form (rank 2)
+    # Test tuple, list, and custom Sequence through the single heard() entry path
     adms[0].heard(f, (reps[1], reps[2]))
-    adms[1].heard(f, (reps[0], reps[2]))
-    adms[2].heard(f, reps[0], peer=0)
-    adms[2].heard(f, reps[1], peer=1)
+    adms[1].heard(f, [reps[0], reps[2]])
+    adms[2].heard(f, _Seq((reps[0], reps[1])))
     if f >= 3:
         for r in range(3):
             applied[r].append([n for n, *_ in adms[r].step(f, True)])
@@ -56,23 +69,32 @@ check("N=3 asymmetric 3-way lag: all 3 stations apply identical commands at ever
       applied[0] == applied[1] == applied[2] and all(a.applied == 50 for a in adms),
       f"applied={[a.applied for a in adms]}")
 
-# 1b. explicit peer_haves form in step()
+# 1b. single entry path: heard(f, Sequence) + step(f, True) watermark and Sequence/guard checks
 a_exp = lsadmit.Admission(n_ranks=3)
 for c in range(1, 11):
     a_exp.receive(c, "add", f"k31c{c}-x")
 a_exp.report(1)
+a_exp.heard(1, _Seq((7, 4)))
 a_exp.report(2)
-got_exp = [n for n, *_ in a_exp.step(3, True, peer_haves=(7, 4))]
-check("N=3 step(f, True, peer_haves=(7, 4)) takes min(10, 7, 4) = 4",
+got_exp = [n for n, *_ in a_exp.step(3, True)]
+check("N=3 single entry path heard(_Seq((7, 4))) + step(3, True) takes min(10, 7, 4) = 4",
       got_exp == [1, 2, 3, 4] and a_exp.applied == 4, str(got_exp))
 
-# 1c. scalar heard() rejected when n_ranks > 2
-guard_ok = False
-try:
-    a_exp.heard(3, 5)
-except ValueError:
-    guard_ok = True
-check("N=3 scalar heard(f, int) raises ValueError", guard_ok)
+# 1c. scalar heard(), wrong-length sequence, and removed extra kwargs rejected
+guard_ok = True
+for fn, exc in (
+    (lambda: a_exp.heard(3, 5), ValueError),
+    (lambda: a_exp.heard(3, (1,)), ValueError),
+    (lambda: a_exp.heard(3, (1, 2, 3)), ValueError),
+    (lambda: a_exp.heard(3, 1, peer=0), TypeError),
+    (lambda: a_exp.step(3, True, peer_haves=(7, 4)), TypeError),
+):
+    try:
+        fn()
+        guard_ok = False
+    except exc:
+        pass
+check("N=3 heard()/step() guards reject scalar, wrong-length sequence, and removed kwargs", guard_ok)
 
 # 1d. Burst of 300 commands + 3 consecutive missed bytes per peer across 3 stations
 burst = 300

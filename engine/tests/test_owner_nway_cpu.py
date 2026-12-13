@@ -117,11 +117,39 @@ for j in range(len(layers)):
     load[j, rng.permutation(O.E)] = 1.0 / (np.arange(O.E) + 3.0) ** 1.2
 load[0] = np.where(o3.table[0] == 0, load[0] * 4.0, load[0])
 load[1] = np.where(o3.table[1] == 2, load[1] * 4.0, load[1])
+# N = 2 & N = 3 unified share(), shares(), and moved() contracts
+load2 = load.copy()
+load2[0] = np.where(o2_a.table[0] == 0, load2[0] * 4.0, load2[0])
+sh2_0 = o2_a.share(load2)
+sh2_1 = o2_a.share(load2, 1)
+shs2 = o2_a.shares(load2)
+th2 = o2_a.rebalance(load2, 0.5, max_move=128, dead=0.02)
+o2_r = O.Owners(layers, 0.5)
+o2_r.apply(th2)
+mv2 = o2_a.moved(th2)
+diff2 = o2_a.table != o2_r.table
+check("Unified share()/shares() at N=2: share() shape (92,), shares() shape (92, 2), exact column match",
+      sh2_0.shape == (92,) and sh2_1.shape == (92,) and shs2.shape == (92, 2)
+      and np.array_equal(sh2_0, shs2[:, 0]) and np.array_equal(sh2_1, shs2[:, 1]))
+check("Unified moved() at N=2: nonzero iff table differs and encodes new_owner + 1 (1=A, 2=B)",
+      np.array_equal(mv2 != 0, diff2) and np.array_equal(mv2[diff2] - 1, o2_r.table[diff2]))
+
 s0 = o3.shares(load)
 th3 = o3.rebalance(load, max_move=128, dead=0.02)
 o3_r = O.Owners(layers, n_ranks=3)
 o3_r.apply(th3)
 s1 = o3_r.shares(load)
+check("Unified share()/shares() at N=3: share(load, r) shape (92,) matches shares(load)[:, r]",
+      o3.share(load).shape == (92,) and s0.shape == (92, 3)
+      and all(np.array_equal(o3.share(load, r), s0[:, r]) for r in range(3)))
+bad_sh = True
+for fn in (lambda: o3.share(load, -1), lambda: o3.share(load, 3), lambda: o2_a.share(load2, 2)):
+    try:
+        fn()
+        bad_sh = False
+    except ValueError:
+        pass
+check("share() rejects out-of-range station index with ValueError", bad_sh)
 check("N=3 rebalance keeps theta ordered and within max_move",
       th3.shape == (92, 2) and (th3[:, 0] <= th3[:, 1]).all()
       and int(np.abs(th3 - o3.theta).max()) <= 128)
@@ -295,6 +323,24 @@ for me in (0, 1, 2):
     ns = types.SimpleNamespace(idx={p_layers!r}, resident=start[me].copy())
     R.Residency.bind_plan(ns, ow, me, ow.checksum())
     assert ns.plan_args[2] == me
+for bad_me in (-1, 3):
+    ns_bad = types.SimpleNamespace(idx={p_layers!r}, resident=start[0].copy())
+    try:
+        R.Residency.bind_plan(ns_bad, ow, bad_me, ow.checksum())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for bad_me={{bad_me}}")
+ow2 = O.Owners({p_layers!r}, 0.5)
+start2 = O.plan_start(ow2, order, [32] * {L})
+for bad_me in (-1, 2):
+    ns_bad = types.SimpleNamespace(idx={p_layers!r}, resident=start2[0].copy())
+    try:
+        R.Residency.bind_plan(ns_bad, ow2, bad_me, ow2.checksum())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for N=2 bad_me={{bad_me}}")
 assert any('universe C' in m and 'peers A' in m for m in logs), logs
 pl = O.Plan(ow, start, 0.1, P=3, D=3, max_pending=16)
 pl.n_decided = [11, 12, 13]
@@ -303,8 +349,48 @@ assert dec_s == "11 for A, 12 for B, 13 for C", dec_s
 print('OK')
 """
     p = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, timeout=30)
-    check("residency.bind_plan works for N=3 ranks A/B/C without IndexError",
+    check("residency.bind_plan works for N=3 ranks A/B/C and raises ValueError on invalid ranks (-1, N)",
           p.returncode == 0 and "OK" in p.stdout, p.stderr[-200:])
+
+# ------------------------------------------------------------------------------------ 5. tools/own_rank.py canonicalization
+REPO = os.path.join(ENG, "..")
+own_rank_py = os.path.join(REPO, "tools", "own_rank.py")
+rank_src = os.path.join(REPO, "tools", "runner", "universes", "rank-pass1.json")
+if os.path.exists(rank_src):
+    with tempfile.TemporaryDirectory() as td:
+        def gen(sp, rl, name):
+            dst = os.path.join(td, name)
+            r = subprocess.run([sys.executable, "-I", own_rank_py, rank_src, sp, rl, dst],
+                               capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0, r.stderr
+            return open(dst, "rb").read()
+
+        b_05_A = gen("0.5", "A", "05_A.json")
+        b_u2_0 = gen("uniform:2", "0", "u2_0.json")
+        b_05_B = gen("0.5", "B", "05_B.json")
+        b_u2_1 = gen("uniform:2", "1", "u2_1.json")
+        ref_A = open(os.path.join(REPO, "tools", "runner", "universes", "rank-pass1-own-A.json"), "rb").read()
+        ref_B = open(os.path.join(REPO, "tools", "runner", "universes", "rank-pass1-own-B.json"), "rb").read()
+        check("own_rank.py: (0.5, A) == (uniform:2, 0) == committed rank-pass1-own-A.json byte-for-byte",
+              b_05_A == b_u2_0 == ref_A)
+        check("own_rank.py: (0.5, B) == (uniform:2, 1) == committed rank-pass1-own-B.json byte-for-byte",
+              b_05_B == b_u2_1 == ref_B)
+
+        b_62_A = gen("0.62", "A", "62_A.json")
+        b_62_0 = gen("0.620", "0", "62_0.json")
+        b_62_B = gen("0.62", "B", "62_B.json")
+        b_62_1 = gen("0.62", "1", "62_1.json")
+        ref_62A = open(os.path.join(REPO, "tools", "runner", "universes", "rank-pass1-own-A-s0.62.json"), "rb").read()
+        ref_62B = open(os.path.join(REPO, "tools", "runner", "universes", "rank-pass1-own-B-s0.62.json"), "rb").read()
+        check("own_rank.py: (0.62, A/B) == (0.620, 0/1) == committed s0.62 rank files byte-for-byte",
+              b_62_A == b_62_0 == ref_62A and b_62_B == b_62_1 == ref_62B)
+
+        b_u3_2 = gen("uniform:3", "2", "u3_2.json")
+        b_f3_C = gen("0.333251953125,0.666748046875", "C", "f3_C.json")
+        b_c3_1 = gen("0.20,0.60", "1", "c3_1.json")
+        b_c3_B = gen("0.2,0.6", "B", "c3_B.json")
+        check("own_rank.py: N=3 equivalent invocations produce byte-identical outputs",
+              b_u3_2 == b_f3_C and b_c3_1 == b_c3_B and b_u3_2 != b_c3_1)
 
 print("OWNER NWAY: " + ("ALL PASS" if not fails else f"FAILED ({len(fails)}): {fails}"), flush=True)
 sys.exit(1 if fails else 0)

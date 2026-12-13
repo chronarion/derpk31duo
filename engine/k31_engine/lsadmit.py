@@ -1,44 +1,48 @@
-"""K31_LS_ADMIT=1 (with K31_DUO_MODES=1): the lockstep with several conversations: which requests start and stop at which
-forward, and what runs in one step, decided alike on both stations (docs/release-architecture.md section 13).
+"""K31_LS_ADMIT=1 (with K31_DUO_MODES=1): the N-station lockstep (default N = 2) with several conversations: which
+requests start and stop at which forward, and what runs in one step, decided alike on every station
+(docs/release-architecture.md section 13).
 
-Commands. The front numbers its commands 1, 2, 3, ... and gives every one to both engines: an `add` is the request
-itself (its id is k31cN-..., N the command), an `abort` comes through the control port (POST /cmd). A station reports,
-in the control byte of every message of a forward (the plan word's top byte, lockstep.py), the highest N up to which it
-has received every command (a request counts once it waits ready to run: its grammar compiled). Then:
+Commands. The front numbers its commands 1, 2, 3, ... and gives every one to every engine: an `add` is the request
+itself (its id is k31cN-..., N the command), an `abort` comes through the control port (POST /cmd). Each station
+reports, in the control byte of every message of a forward (the plan word's top byte, lockstep.py), the highest N up to
+which it has received every command (a request counts once it waits ready to run: its grammar compiled). Then:
 
-  busy (something runs): before forward n, a station applies every command up to the smaller of the two numbers that the
-       two stations reported in forward n - 2. Both know both numbers by then (forward n - 2 has finished: vLLM keeps two
-       steps in flight), so both apply the same commands before the same forward. No leader, no extra message.
+  busy (something runs): before forward n, a station applies every command up to the smallest of the N numbers that all
+       stations reported in forward n - 2. Every station knows all N numbers by then (forward n - 2 has finished: vLLM
+       keeps two steps in flight), so every station applies the same commands before the same forward. No leader, no
+       extra message.
   idle (nothing runs or may start): the next commands in order, up to and including one add, as soon as they are
-       here: both stations get idle after the same forward and start the same request next, whichever hears first.
+       here: all stations get idle after the same forward and start the same request next, whichever hears first.
 
 Prompt steps and decode steps. While any conversation decodes, a prompt chunk runs alone: first a step of prompt rows
 only, then K31_LS_DECODE_BETWEEN (16) steps of decode rows only. Decode rows then always take upstream's exact top-k
 (dsa_fused.py: decode-only steps), and a long prompt leaves the other conversations most of their speed. With only
-prompts or only decodes every step takes what there is. K31_LS_PROMPT_ROWS=N (0: no limit of its own): a prompt chunk that
-other conversations wait for has at most N rows; one that nobody waits for, the engine's largest chunk.
+prompts or only decodes every step takes what there is. K31_LS_PROMPT_ROWS=N (0: no limit of its own): a prompt chunk
+that other conversations wait for has at most N rows; one that nobody waits for, the engine's largest chunk.
 
 Drafts (K31_LS_DRAFT_CAP=1): a step verifies the drafts made in the step before it, for that step's number of
 conversations (vLLM's num_speculative_tokens_per_batch_size, K31_DRAFTS_BY). When the batch grows, the next step would
-verify the older, larger counts: shapes outside the table, without their decode graphs (window LC3: 37 rows of 8 requests
-in a 40-row graph, the first five-call joint step; the stations parted there). So every request of a decode step
-verifies at most the table's count for the requests that step runs; the drafts beyond it are dropped. Both stations
-cut alike (the same requests, the same table).
+verify the older, larger counts: shapes outside the table, without their decode graphs (window LC3: 37 rows of 8
+requests in a 40-row graph, the first five-call joint step; the stations parted there). So every request of a decode
+step verifies at most the table's count for the requests that step runs; the drafts beyond it are dropped. Every station
+cuts alike (the same requests, the same table).
 
-Orphans (K31_LS_ORPHANS=1, default): in the lockstep an engine never ends a numbered request on its own. vLLM's API server
-ends a request whose client went away (the front's connection to this station dropped, or the front itself died) and
-asks the engine core to abort it, at a moment that is this station's own; the other station would go on with it and the
-two batches part. Here such a request is only marked (an orphan) and goes on in step on both stations, its outputs
-unread, until a numbered command ends it: the front's abort, or an `end` command (POST /cmd {"n": .., "end": M}) that
-ends every request numbered M or lower at one forward on both stations, and makes every number below its own count as
-received (a new front sends it for an earlier front's requests). A request numbered M or lower that arrives later, or
+Orphans (K31_LS_ORPHANS=1, default): in the lockstep an engine never ends a numbered request on its own. vLLM's API
+server ends a request whose client went away (the front's connection to this station dropped, or the front itself died)
+and asks the engine core to abort it, at a moment that is this station's own; the other stations would go on with it
+and the batches would part. Here such a request is only marked (an orphan) and goes on in step on every station, its
+outputs unread, until a numbered command ends it: the front's abort, or an `end` command (POST /cmd {"n": .., "end": M})
+that ends every request numbered M or lower at one forward on every station, and makes every number below its own count
+as received (a new front sends it for an earlier front's requests). A request numbered M or lower that arrives later, or
 any numbered request older than an epoch's first command, is ended on arrival: it never runs. Out of the lockstep the
 marked requests are ended at once.
 
 Stop strings: the front takes them off its requests and sends an abort when its text shows one (a stop string found by
 an engine's API server would end the request at a different step on each station). The engines stop on token-level
-conditions alone (EOS, stop_token_ids, max_tokens), which both reach at the same forward. A request an abort command
-ends gets its last message (finish reason "abort") from the engine core, as vLLM's own aborts of every request do."""
+conditions alone (EOS, stop_token_ids, max_tokens), which all stations reach at the same forward. A request an abort
+command ends gets its last message (finish reason "abort") from the engine core, as vLLM's own aborts of every request
+do."""
+from collections.abc import Sequence
 import os
 import re
 import sys
@@ -128,45 +132,32 @@ class Admission:
         self.peers[p][f] = self.peers_last[p]
         self.peers[p].pop(f - 64, None)
 
-    def heard(self, f: int, byte, peer: int = None) -> None:
-        """Peer control byte(s) in forward f.
-        - peer=None, byte=None: nothing heard.
-        - peer=None, byte=int: single peer (N = 2).
-        - peer=None, byte=(b0, ...): sequence of N - 1 peer bytes (None entries skipped).
-        - peer=p: control byte (or None) for peer index p in 0 .. n_peers - 1."""
+    def heard(self, f: int, byte) -> None:
+        """Peer control byte(s) in forward f:
+        - None: nothing heard.
+        - int: single peer (N = 2).
+        - Sequence of length N - 1: one control byte (or None) per peer."""
         if byte is None:
             return
         with self.lock:
-            if peer is not None:
-                p = int(peer)
-                if not 0 <= p < self.n_peers:
-                    raise ValueError(f"Admission.heard: peer={p} out of range 0..{self.n_peers - 1}")
-                self._heard_one(f, byte, p)
-                return
-            if isinstance(byte, (tuple, list)):
+            if isinstance(byte, Sequence) and not isinstance(byte, str):
                 if len(byte) != self.n_peers:
                     raise ValueError(f"Admission.heard: got {len(byte)} peer bytes for n_peers={self.n_peers}")
                 for p, b in enumerate(byte):
                     self._heard_one(f, b, p)
                 return
             if self.n_peers != 1:
-                raise ValueError(f"Admission.heard: scalar byte requires n_peers=1 (got {self.n_peers}); pass peer= or a sequence")
+                raise ValueError(f"Admission.heard: scalar byte requires n_peers=1 (got {self.n_peers}); pass a sequence")
             self._heard_one(f, byte, 0)
 
-    def step(self, f: int, busy: bool, peer_haves=None) -> list:
+    def step(self, f: int, busy: bool) -> list:
         """Before forward f's batch is made: the commands to apply now, in order: [(n, kind, request id)].
-        When `busy`, advances to min(own[f - 2], *peer_haves) across all N - 1 peers."""
+        When `busy`, advances to min(own[f - 2], *(p[f - 2] for p in peers)) across all N - 1 peers."""
         with self.lock:
             lim = self.applied
             if busy:
                 k = f - 2
-                if peer_haves is not None:
-                    haves = list(peer_haves)
-                    if len(haves) != self.n_peers:
-                        raise ValueError(f"Admission.step: got {len(haves)} peer_haves for n_peers={self.n_peers}")
-                    if k in self.own and all(v is not None for v in haves):
-                        lim = max(lim, min(self.own[k], *(int(v) for v in haves)))
-                elif k in self.own and all(k in p for p in self.peers):
+                if k in self.own and all(k in p for p in self.peers):
                     lim = max(lim, min(self.own[k], *(p[k] for p in self.peers)))
             else:
                 n = self.applied

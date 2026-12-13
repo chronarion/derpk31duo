@@ -9,11 +9,22 @@ import threading
 import time
 import urllib.request
 
+def roles_for(n_ranks: int) -> list:
+    if n_ranks < 2:
+        raise ValueError(f"SIM_RANKS must be >= 2, got {n_ranks}")
+    return [chr(65 + i) for i in range(n_ranks)]
+
+
+def ports_for(roles: list) -> tuple:
+    port = {s: (28114 if i == 0 else 28180 + i) for i, s in enumerate(roles)}
+    ctl = {s: 28861 + i for i, s in enumerate(roles)}
+    udp = {s: 28830 + i for i, s in enumerate(roles)}
+    return port, ctl, udp
+
+
 N_RANKS = int(os.environ.get("SIM_RANKS", "2") or 2)
-ROLES = [chr(65 + i) for i in range(N_RANKS)]
-PORT = {s: (28114 if i == 0 else 28180 + i) for i, s in enumerate(ROLES)}
-CTL = {s: 28861 + i for i, s in enumerate(ROLES)}
-UDP = {s: 28830 + i for i, s in enumerate(ROLES)}
+ROLES = roles_for(N_RANKS)
+PORT, CTL, UDP = ports_for(ROLES)
 JITTER_DEFAULT = ("2", "5", "3", "4")
 FRONT = 28150
 OUT = "/out"
@@ -34,17 +45,27 @@ def up(url: str) -> bool:
         return False
 
 
-def engine(s: str) -> None:
-    peers = [p for p in ROLES if p != s]
-    env = dict(os.environ, K31_SIM="1", VLLM_USE_V2_MODEL_RUNNER="1", PYTHONPATH="/r/duo/sim/site:/r/engine", HF_HUB_OFFLINE="1", K31_DUO_MODES="1",
-               K31_LS_ADMIT="1", K31_LS_RANKS=str(N_RANKS), K31_DUO_CTL=f"127.0.0.1:{CTL[s]}",
-               K31_DUO_WARM_MS="60000", SIM_ROLE=s, SIM_PORT=str(UDP[s]),
-               SIM_PEER=f"127.0.0.1:{UDP[peers[0]]}",
-               SIM_PEERS=",".join(f"127.0.0.1:{UDP[p]}" for p in peers),
-               SIM_PEER_ROLES=",".join(peers))
-    env.setdefault("SIM_JITTER_MS", JITTER_DEFAULT[ROLES.index(s) % len(JITTER_DEFAULT)])
+def engine_env(s: str, roles: list = None, ctl: dict = None, udp: dict = None, base_env=None, out: str = OUT) -> dict:
+    roles = ROLES if roles is None else roles
+    ctl = CTL if ctl is None else ctl
+    udp = UDP if udp is None else udp
+    peers = [p for p in roles if p != s]
+    env = dict(os.environ if base_env is None else base_env,
+               K31_SIM="1", VLLM_USE_V2_MODEL_RUNNER="1", PYTHONPATH="/r/duo/sim/site:/r/engine",
+               HF_HUB_OFFLINE="1", K31_DUO_MODES="1", K31_LS_ADMIT="1", K31_LS_RANKS=str(len(roles)),
+               K31_DUO_CTL=f"127.0.0.1:{ctl[s]}", K31_DUO_WARM_MS="60000", SIM_ROLE=s, SIM_PORT=str(udp[s]),
+               SIM_PEER=f"127.0.0.1:{udp[peers[0]]}",
+               SIM_PEERS=",".join(f"127.0.0.1:{udp[p]}" for p in peers),
+               SIM_PEER_ROLES=",".join(peers),
+               SIM_LINK_FILE=f"{out}/linkfail")
+    env.setdefault("SIM_JITTER_MS", JITTER_DEFAULT[roles.index(s) % len(JITTER_DEFAULT)])
     env.setdefault("SIM_LS_MS", "1000")
     env.setdefault("SIM_EAGER_MS", "5000")
+    return env
+
+
+def engine(s: str) -> None:
+    env = engine_env(s)
     spec = {"model": "/draft", "num_speculative_tokens": 4, "method": "dspark", "draft_sample_method": "probabilistic",
             "rejection_sample_method": "block"}
     by = [int(k) for k in os.environ.get("K31_DRAFTS_BY", "").split(",") if k.strip()]       # (k31.sh's, for the engines)
@@ -69,28 +90,70 @@ def kill(s: str) -> None:
     procs[s].wait()
 
 
+def read_kill_target(path: str, roles: list = None, default: str = None) -> str:
+    roles = ROLES if roles is None else roles
+    fallback = os.environ.get("SIM_KILL", "B") if default is None else default
+    who = ""
+    try:
+        with open(path) as f:
+            who = f.read().strip()
+    except OSError:
+        pass
+    s = who or fallback
+    if s not in roles:
+        raise ValueError(f"SIM_KILL target {s!r} is not in roles {roles!r}")
+    return s
+
+
 def killer() -> None:
-    while not os.path.exists(f"{OUT}/kill"):
+    path = f"{OUT}/kill"
+    while not os.path.exists(path):
         time.sleep(0.2)
-    s = os.environ.get("SIM_KILL", "B")
+    s = read_kill_target(path)
     kill(s)
     print(f"SIM: engine {s} killed")
 
 
-def front() -> None:
-    homes = os.environ.get("SIM_HOMES", "".join(ROLES))
-    if N_RANKS == 2:
-        cmd = ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(FRONT), "--a",
-               f"http://127.0.0.1:{PORT['A']}", "--b", f"http://127.0.0.1:{PORT['B']}", "--a-ctl", f"http://127.0.0.1:{CTL['A']}",
-               "--b-ctl", f"http://127.0.0.1:{CTL['B']}", "--max", "8", "--homes", homes, "--warm"]
+def front_cmd(roles: list = None, port: dict = None, ctl: dict = None, front_port: int = FRONT,
+              homes: str = None, test_hooks: bool = None) -> list:
+    roles = ROLES if roles is None else roles
+    port = PORT if port is None else port
+    ctl = CTL if ctl is None else ctl
+    homes = os.environ.get("SIM_HOMES", "".join(roles)) if homes is None else homes
+    test_hooks = (os.environ.get("SIM_TEST_HOOKS") == "1") if test_hooks is None else test_hooks
+    if len(roles) == 2:
+        cmd = ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(front_port), "--a",
+               f"http://127.0.0.1:{port[roles[0]]}", "--b", f"http://127.0.0.1:{port[roles[1]]}", "--a-ctl",
+               f"http://127.0.0.1:{ctl[roles[0]]}", "--b-ctl", f"http://127.0.0.1:{ctl[roles[1]]}", "--max", "8",
+               "--homes", homes, "--warm"]
     else:
-        cmd = ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(FRONT),
-               "--engines", ",".join(f"http://127.0.0.1:{PORT[s]}" for s in ROLES),
-               "--ctls", ",".join(f"http://127.0.0.1:{CTL[s]}" for s in ROLES),
-               "--roles", ",".join(ROLES), "--max", "8", "--homes", homes, "--warm"]
-    procs["front"] = subprocess.Popen(
-        cmd + (["--test-hooks"] if os.environ.get("SIM_TEST_HOOKS") == "1" else []),
-        stdout=open(f"{OUT}/front.log", "a"), stderr=subprocess.STDOUT)
+        cmd = ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(front_port),
+               "--engines", ",".join(f"http://127.0.0.1:{port[s]}" for s in roles),
+               "--ctls", ",".join(f"http://127.0.0.1:{ctl[s]}" for s in roles),
+               "--roles", ",".join(roles), "--max", "8", "--homes", homes, "--warm"]
+    return cmd + (["--test-hooks"] if test_hooks else [])
+
+
+def front() -> None:
+    procs["front"] = subprocess.Popen(front_cmd(), stdout=open(f"{OUT}/front.log", "a"), stderr=subprocess.STDOUT)
+
+
+def lcfront_cmd(url: str, out: str, phases: str, roles: list = None, port: dict = None, ctl: dict = None,
+                env=None) -> list:
+    roles = ROLES if roles is None else roles
+    port = PORT if port is None else port
+    ctl = CTL if ctl is None else ctl
+    env = os.environ if env is None else env
+    kill_role = env.get("SIM_KILL", "B")
+    if kill_role not in roles:
+        raise ValueError(f"SIM_KILL={kill_role!r} is not in roles {roles!r}")
+    return ["python3", "-I", "/r/duo/lcfront.py", url, f"{out}/lcfront.json", "--phases", phases, "--metrics",
+            f"http://127.0.0.1:{port[roles[0]]}", "--killfile", f"{out}/kill", "--kill-role", kill_role,
+            "--linkfail-file", f"{out}/linkfail", "--link-fail", env.get("SIM_LINK_FAIL", f"{roles[0]}-{roles[1]}"),
+            "--roles", ",".join(roles), "--ctls", ",".join(f"http://127.0.0.1:{ctl[s]}" for s in roles),
+            "--tag", "SIM", "--sim", "--tokens", env.get("SIM_TOKENS", "512"),
+            "--metrics-b", f"http://127.0.0.1:{port[roles[1]]}",
+            "--ctl-a", f"http://127.0.0.1:{ctl[roles[0]]}", "--ctl-b", f"http://127.0.0.1:{ctl[roles[1]]}"]
 
 
 def restart_front() -> None:
@@ -140,14 +203,12 @@ def main() -> int:
         rc = subprocess.run(["bash", "-c", os.environ["SIM_CMD"]], env=dict(os.environ, URL=url)).returncode
         print(json.dumps(get(url + "/duo/health")["counters"]))
         return rc
-    rc = subprocess.run(["python3", "-I", "/r/duo/lcfront.py", url, f"{OUT}/lcfront.json", "--phases", phases, "--metrics",
-                         f"http://127.0.0.1:{PORT['A']}", "--killfile", f"{OUT}/kill", "--tag", "SIM", "--sim", "--tokens",
-                         os.environ.get("SIM_TOKENS", "512"), "--metrics-b", f"http://127.0.0.1:{PORT['B']}",
-                         "--ctl-a", f"http://127.0.0.1:{CTL['A']}", "--ctl-b", f"http://127.0.0.1:{CTL['B']}"]).returncode
+    rc = subprocess.run(lcfront_cmd(url, OUT, phases)).returncode
     print(json.dumps(get(url + "/duo/health")["counters"]))
-    if procs["A"].poll() is None:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT['A']}/metrics", timeout=5) as r:
-            print("SIM: engine A:", [x for x in r.read().decode().splitlines() if x.startswith("vllm:num_preemptions_total")])
+    for s in ROLES:
+        if procs[s].poll() is None:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT[s]}/metrics", timeout=5) as r:
+                print(f"SIM: engine {s}:", [x for x in r.read().decode().splitlines() if x.startswith("vllm:num_preemptions_total")])
     for p in procs.values():
         p.terminate()
     time.sleep(2)

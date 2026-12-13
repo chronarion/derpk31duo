@@ -1,4 +1,5 @@
-"""The release's serving path under load (window LC3): clients of duo/front.py, the two engines in lockstep behind it.
+"""The release's serving path under load (window LC3): clients of duo/front.py, the N >= 2 engines (default two: A and B)
+in lockstep behind it.
 
   arrivals  20 requests of different sizes arriving at random, up to 8 at once, some ending by themselves
   cells     1, 2, 3, 4 and 8 conversations decoding (LF_CELLS; lcbench.py's cell, through the front's numbered commands)
@@ -11,8 +12,11 @@
   soak      SOAK_S seconds of everything at once: 10 clients, chats and completions, short and long, stop strings,
             clients that leave, schemas, whole answers, requests that are refused; SOAK_LONG=N: and a prompt of N
             tokens arriving a quarter and three fifths of the way through (each read beside the rest, its answer checked)
-  kill      two long answers; engine B is killed in the middle: both go on at A, nothing lost
-  killprompt  the same with a long prompt being read beside them: it is read again at A
+  kill      two long answers; engine --kill-role (default B; SIM_KILL=A tests live splicing) is killed in the middle:
+            running answers continue on surviving station(s), nothing lost
+  killprompt  the same with a long prompt being read beside them: it is answered on surviving station(s)
+  linkfail  single-cable failure (e.g. A-B cut in a 3-station triangle while B-C and C-A stay up): clean lockstep
+            departure to HOMES while running answers finish, then clean recovery to a new LOCK epoch once restored
   tails     a prompt's tail of 1-5 tokens in the step of another prompt's chunk (rows vLLM files as decode rows), at
             more than 8K keys: four pairs alone, two beside two answers
   home      engine A sent home on purpose in the middle of an answer (POST /home), the answer finished alone; decode
@@ -21,7 +25,7 @@
 After each phase the stations' state: one line, and FAILED if the lockstep was left or the stations' inputs or answers
 ever differed (not after kill). Every line goes to stdout and, with --log, to the window's log.
    python3 -I lcfront.py URL OUT.json --phases arrivals,cells,prompts,stops,kill --metrics http://127.0.0.1:8114 \\
-       [--killfile FILE --log FILE --tag LC3]"""
+       [--killfile FILE --kill-role B --roles A,B --linkfail-file FILE --link-fail A-B --log FILE --tag LC3]"""
 import argparse
 import json
 import os
@@ -59,8 +63,28 @@ def health() -> dict:
         return json.load(r)
 
 
+def roles_of(h: dict = None) -> list:
+    """Ordered station role names (from --roles when passed, else /duo/health engines, else ['A', 'B'])."""
+    raw = getattr(ARGS, "roles", "") if ARGS is not None else ""
+    if raw:
+        return [x.strip() for x in raw.split(",") if x.strip()]
+    if h and h.get("engines"):
+        return sorted(h["engines"])
+    return ["A", "B"]
+
+
+def post_kill_state(roles: list, killed: str) -> str:
+    """Expected front state after `killed` goes down while all other roles stay up."""
+    alive = [r for r in roles if r != killed]
+    if not alive:
+        return "DOWN"
+    if len(alive) == 1:
+        return f"SOLO-{alive[0]}"
+    return "HOMES-" + "".join(alive)
+
+
 def idle(secs: float) -> bool:
-    """Whether every request has ended, on both engines, within secs."""
+    """Whether every request has ended, on every up engine, within secs."""
     t = time.time() + secs
     while time.time() < t:
         h = health()
@@ -76,14 +100,18 @@ def lockstep(phase: str, must: bool = True) -> None:
     time.sleep(2)                                          # (the front reads the engines every second)
     h = health()
     c = h["counters"]
+    roles = roles_of(h)
     st = {s: (e.get("status") or [0] * 16)[:5] for s, e in h["engines"].items()}
     adm = {s: (e.get("admit") or {}).get("counts") for s, e in h["engines"].items()}
-    st_s = " ".join(f"{s} {st.get(s)}" for s in sorted(st)) if st else f"A {st.get('A')} B {st.get('B')}"
+    st_s = " ".join(f"{s} {st.get(s)}" for s in roles)
+    adm_s = " ".join(f"{s} {adm.get(s)}" for s in roles)
     say(f"lockstep after {phase}: {h['state']}, epoch {h['epoch']}, left {c['left_lockstep']} times; answers alike "
         f"{c['same']}, unlike {c['differ']}; [timeouts, inputs, owners, sends, waits] {st_s}; "
-        f"steps A {adm.get('A')}")
+        f"steps {adm_s}")
     RES[f"health after {phase}"] = h
-    if must and (h["state"] != "LOCK" or c["left_lockstep"] or c["differ"] or any(sum(x[:4]) for x in st.values())):
+    missing = [s for s in roles if s not in h["engines"]]
+    if must and (h["state"] != "LOCK" or c["left_lockstep"] or c["differ"] or h.get("down") or missing
+                 or any(sum(x[:4]) for x in st.values())):
         failed(f"{phase}: the lockstep did not hold ({h['log'][-2:]})")
 
 
@@ -393,15 +421,23 @@ def soak() -> None:
 def kill() -> None:
     if not ARGS.killfile:
         return
-    say("kill: armed")
+    h0 = health()
+    roles = roles_of(h0)
+    who = ARGS.kill_role or "B"
+    if who not in roles:
+        return failed(f"kill: kill role {who!r} not in station roles {roles}")
+    spliced0 = h0["counters"].get("spliced", 0)
+    say(f"kill: armed (target {who})")
     time.sleep(16)                                         # (the window's script sees this line, then looks every second)
-    ds = [stream(explain(40 + i), 2500, 500 + i) for i in range(2)]
+    n_tok = int(os.environ.get("KILL_TOKENS", "2500"))
+    ds = [stream(explain(40 + i), n_tok, 500 + i) for i in range(2)]
     ths = start(*ds)
     if not wait_tokens(ds, 60):
         return failed(f"kill: the answers did not start: {[d.err for d in ds]}")
     time.sleep(8)
     t0 = time.time()
-    open(ARGS.killfile, "w").close()
+    with open(ARGS.killfile, "w") as f:
+        f.write(who)
     for t in ths:
         t.join(300)
     rows = []
@@ -411,17 +447,29 @@ def kill() -> None:
         rows.append({"err": d.err, "tokens": d.total, "gap_s": round(gaps[0][0], 2) if gaps else None,
                      "gap_at_s": round(gaps[0][1], 1) if gaps else None})
     g = max((x["gap_at_s"] or 0) + (x["gap_s"] or 0) for x in rows)
-    end = min(d.t_end for d in ds)
-    say(f"front: engine B killed: answers {rows}; before {rate(ds, t0 - 6, t0):.1f} tok/s, after "
-        f"{rate(ds, t0 + g + 2, end):.1f}")
+    end = min((d.t_end for d in ds if d.t_end), default=time.time())
+    time.sleep(1.5)
+    h1 = health()
+    want_state = post_kill_state(roles, who)
+    spliced = h1["counters"].get("spliced", 0) - spliced0
+    say(f"front: engine {who} killed: state {h1['state']} (want {want_state}), down {h1['down']}, spliced +{spliced}; "
+        f"answers {rows}; before {rate(ds, t0 - 6, t0):.1f} tok/s, after {rate(ds, t0 + g + 2, end):.1f}")
     RES["kill"] = rows
-    if any(d.err or d.total < 2500 for d in ds):
-        failed("kill: an answer was lost")
-    s = stream("Say hello in three languages.", 60, 3, 0.0, False, reasoning_effort="none")
-    s.run()
-    say(f"front: a new request after the kill: {s.text.strip()[:80]!r} {s.err or ''}")
-    if s.err or not s.text:
-        failed("kill: a new request got no answer")
+    RES["kill_info"] = {"role": who, "state": h1["state"], "want_state": want_state, "down": h1["down"],
+                        "spliced": spliced}
+    if any(d.err or d.total < n_tok for d in ds):
+        failed(f"kill ({who}): an answer was lost")
+    if who not in h1["down"] or h1["state"] != want_state:
+        failed(f"kill ({who}): unexpected post-kill state {h1['state']} / down {h1['down']} (want {want_state})")
+    if who == roles[0] and spliced < 1:
+        failed(f"kill ({who}): primary was killed while answers ran, expected splice count >= 1 (got {spliced})")
+    n_after = max(1, len(roles) - 1)
+    for i in range(n_after):
+        s = stream("Say hello in three languages.", 60, 3 + i, 0.0, False, reasoning_effort="none")
+        s.run()
+        say(f"front: a new request after the kill ({i + 1}/{n_after}): {s.text.strip()[:80]!r} {s.err or ''}")
+        if s.err or not s.text:
+            failed(f"kill ({who}): a new request got no answer")
     lockstep("kill", must=False)
 
 
@@ -526,6 +574,12 @@ def home() -> None:
 
 
 def killprompt() -> None:
+    h0 = health()
+    roles = roles_of(h0)
+    who = ARGS.kill_role or "B"
+    if who not in roles:
+        return failed(f"killprompt: kill role {who!r} not in station roles {roles}")
+    spliced0 = h0["counters"].get("spliced", 0)
     ds = [stream(explain(40 + i), 1500, 500 + i) for i in range(2)]
     ths = start(*ds)
     if not wait_tokens(ds, 60):
@@ -533,15 +587,83 @@ def killprompt() -> None:
     p = stream(prompt_of(60000, 9), 40, 5, 0.0, False)
     t = start(p)
     time.sleep(float(os.environ.get("KILL_AT_S", "2.5")))
-    open(ARGS.killfile, "w").close()
+    with open(ARGS.killfile, "w") as f:
+        f.write(who)
     for x in ths + t:
         x.join(300)
-    say(f"front: engine B killed while a prompt was read: the prompt's answer {p.total} tokens ({p.err}), first after "
-        f"{p.first - p.t0 if p.at else 0:.1f} s; the others {[(d.total, d.err) for d in ds]}; counters "
-        f"{health()['counters']}")
+    h1 = health()
+    spliced = h1["counters"].get("spliced", 0) - spliced0
+    say(f"front: engine {who} killed while a prompt was read: the prompt's answer {p.total} tokens ({p.err}), first after "
+        f"{p.first - p.t0 if p.at else 0:.1f} s; the others {[(d.total, d.err) for d in ds]}; counters {h1['counters']}")
     if any(d.err or d.total < 1500 for d in ds) or p.err or not p.at:
-        failed("killprompt: an answer was lost")
+        failed(f"killprompt ({who}): an answer was lost")
+    if who == roles[0] and spliced < 1:
+        failed(f"killprompt ({who}): expected splice count >= 1 (got {spliced})")
     lockstep("killprompt", must=False)
+
+
+def linkfail() -> None:
+    """Single-cable failure (e.g. A-B cut in a 3-station triangle while B-C and C-A stay up): all stations stay alive
+    and cleanly leave LOCK -> HOMES while running answers finish on primary, then recover to a new LOCK epoch once the
+    link is restored."""
+    if not ARGS.linkfail_file:
+        say("front: linkfail: no --linkfail-file: skipped")
+        return
+    h0 = health()
+    roles = roles_of(h0)
+    pair = (ARGS.link_fail or f"{roles[0]}-{roles[1]}").strip()
+    ends = [p.strip() for p in pair.split("-") if p.strip()]
+    if len(ends) != 2 or ends[0] == ends[1] or any(e not in roles for e in ends):
+        return failed(f"linkfail: invalid link pair {pair!r} for roles {roles}")
+    e0 = h0["epoch"]
+    n_tok = int(os.environ.get("LINKFAIL_TOKENS", "600" if ARGS.sim else "2500"))
+    ds = [stream(explain(45 + i), n_tok, 550 + i) for i in range(2)]
+    ths = start(*ds)
+    if not wait_tokens(ds, 60):
+        return failed(f"linkfail: the answers did not start: {[d.err for d in ds]}")
+    time.sleep(float(os.environ.get("LINKFAIL_AT_S", "1.0")))
+    mid_state, mid_down = None, None
+    try:
+        with open(ARGS.linkfail_file, "w") as f:
+            f.write(pair)
+        t = time.time() + 30
+        while time.time() < t:
+            hm = health()
+            if hm["state"] != "LOCK":
+                mid_state, mid_down = hm["state"], hm["down"]
+                break
+            time.sleep(0.2)
+        for th in ths:
+            th.join(300)
+    finally:
+        try:
+            os.remove(ARGS.linkfail_file)
+        except OSError:
+            pass
+    t = time.time() + 90
+    while time.time() < t:
+        h1 = health()
+        if h1["state"] == "LOCK" and h1["epoch"] > e0:
+            break
+        time.sleep(0.5)
+    h1 = health()
+    say(f"front: linkfail ({pair} cut, {len(roles)} stations): mid state {mid_state}, down {mid_down}; answers "
+        f"{[(d.total, d.err) for d in ds]}; recovered {h1['state']}, epoch {e0} -> {h1['epoch']}")
+    RES["linkfail"] = {"pair": pair, "mid_state": mid_state, "mid_down": mid_down,
+                       "answers": [(d.total, d.err) for d in ds], "epoch_before": e0, "epoch_after": h1["epoch"],
+                       "state_after": h1["state"]}
+    if mid_state != "HOMES" or mid_down:
+        failed(f"linkfail ({pair}): expected clean LOCK -> HOMES with down=[], got {mid_state} / {mid_down}")
+    if any(d.err or d.total < n_tok for d in ds):
+        failed(f"linkfail ({pair}): an answer was lost ({[(d.total, d.err) for d in ds]})")
+    if h1["state"] != "LOCK" or h1["epoch"] <= e0:
+        return failed(f"linkfail ({pair}): did not recover to new LOCK epoch ({h1['state']}, {h1['log'][-2:]})")
+    c0 = lcedge.counts()
+    s = stream("Say hello in three languages.", 30, 77, 0.0, False, reasoning_effort="none")
+    s.run()
+    if s.err or not s.at or not lcedge.check(f"linkfail ({pair}): follow-up in new epoch", c0):
+        failed(f"linkfail ({pair}): follow-up request failed ({s.err or 'lockstep did not hold'})")
+    lockstep("linkfail", must=False)
 
 
 def main() -> int:
@@ -554,6 +676,11 @@ def main() -> int:
     ap.add_argument("--metrics", default="")
     ap.add_argument("--tokens", type=int, default=1024)
     ap.add_argument("--killfile", default="")
+    ap.add_argument("--kill-role", default=os.environ.get("SIM_KILL", "B"))
+    ap.add_argument("--linkfail-file", default="")
+    ap.add_argument("--link-fail", default=os.environ.get("SIM_LINK_FAIL", "A-B"))
+    ap.add_argument("--roles", default="")
+    ap.add_argument("--ctls", default="")
     ap.add_argument("--log", default="")
     ap.add_argument("--tag", default="LC3")
     # (lcedge.py's phases: the engines' control ports, B's metrics, engine A's container for the stall phase)
@@ -562,12 +689,18 @@ def main() -> int:
     ap.add_argument("--metrics-b", default=os.environ.get("LF_METRICS_B", ""))
     ap.add_argument("--pause", default=os.environ.get("LF_PAUSE", ""))
     ARGS = ap.parse_args()
+    if ARGS.ctls:
+        ctls = [x.strip() for x in ARGS.ctls.split(",") if x.strip()]
+        if not ARGS.ctl_a and len(ctls) >= 1:
+            ARGS.ctl_a = ctls[0]
+        if not ARGS.ctl_b and len(ctls) >= 2:
+            ARGS.ctl_b = ctls[1]
     lcedge.bind(sys.modules[__name__])
     for name in ARGS.phases.split(","):
         t0 = time.time()
         try:
             {"arrivals": arrivals, "cells": cells, "long": long_answers, "prompts": prompts, "stops": stops, "json": json_out, "badreq": badreq, "soak": soak,
-             "tails": tails, "home": home, "kill": kill, "killprompt": killprompt, **lcedge.PHASES}[name]()
+             "tails": tails, "home": home, "kill": kill, "killprompt": killprompt, "linkfail": linkfail, **lcedge.PHASES}[name]()
         except Exception as ex:                            # noqa: BLE001
             failed(f"{name}: {type(ex).__name__}: {ex}")
         RES[f"{name}_s"] = round(time.time() - t0, 1)

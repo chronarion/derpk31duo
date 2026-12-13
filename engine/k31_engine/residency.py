@@ -1057,6 +1057,9 @@ class Residency:
         maps); this station's rows must hold exactly its universe's start set."""
         import json
         from . import owner as _ow
+        me = int(me)
+        if not 0 <= me < owners.n_ranks:
+            raise ValueError(f"K31_RES_PLAN: rank {me} out of range 0..{owners.n_ranks - 1}")
         if list(owners.layers) != list(self.idx):
             raise RuntimeError("K31_RES_PLAN: the owner table's layers are not the residency's")
         raw = json.load(open(PLAN_RANK))
@@ -1071,9 +1074,6 @@ class Residency:
                                f"(layer {self.idx[j]}: {int((start[me][j] & ~self.resident[j]).sum())} start experts "
                                f"without a row, {int((self.resident[j] & ~start[me][j]).sum())} rows outside it); its "
                                f"rank file must list its universe's experts in {PLAN_RANK}'s order first")
-        me = int(me)
-        if not 0 <= me < owners.n_ranks:
-            raise RuntimeError(f"K31_RES_PLAN: rank {me} out of range 0..{owners.n_ranks - 1}")
         self.plan_args = (owners, start, me, int(owner_cks))
         if owners.n_ranks == 2:
             peers = f"the peer {int(start[1 - me].sum())}"

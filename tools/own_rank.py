@@ -19,11 +19,27 @@ spec.loader.exec_module(owner)
 
 def _parse_split(raw: str):
     if raw.startswith("uniform:"):
-        return None, int(raw.split(":", 1)[1])
+        try:
+            nr = int(raw.split(":", 1)[1])
+        except ValueError as ex:
+            raise SystemExit(f"split {raw!r}: expected uniform:N with integer N >= 2") from ex
+        if nr < 2:
+            raise SystemExit(f"split {raw!r}: N must be >= 2")
+        return (0.5, 2) if nr == 2 else (None, nr)
     if "," in raw:
         vals = [float(x) for x in raw.split(",")]
         return vals, len(vals) + 1
     return float(raw), 2
+
+
+def _canonical_split(split, n_ranks: int, own) -> str:
+    if n_ranks == 2:
+        val = 0.5 if split is None else (split[0] if isinstance(split, list) else float(split))
+        return f"split {val:g}"
+    unif = [owner._quant(k / n_ranks) for k in range(1, n_ranks)]
+    if split is None or (len(own.theta) and own.theta[0].tolist() == unif):
+        return f"uniform N={n_ranks}"
+    return "split " + ",".join(f"{float(x):g}" for x in split)
 
 
 def _parse_role(role: str, n_ranks: int) -> int:
@@ -39,15 +55,19 @@ def _parse_role(role: str, n_ranks: int) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) != 5:
+        raise SystemExit("usage: own_rank.py RANK.json SPLIT ROLE OUT.json")
     src, split_s, role, dst = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     split, n_ranks = _parse_split(split_s)
     me = _parse_role(role, n_ranks)
-    raw = json.load(open(src))
+    role_name = owner.rank_name(me)
+    with open(src) as f:
+        raw = json.load(f)
     keys = sorted(raw["layers"], key=int)
     own = owner.Owners([int(k) for k in keys], split=split, n_ranks=n_ranks)
     out = {k: v for k, v in raw.items() if k != "layers"}
-    sp_desc = f"split {split:g}" if isinstance(split, float) else (f"uniform N={n_ranks}" if split is None else f"split {split_s}")
-    out["source"] = f"{raw.get('source', os.path.basename(src))}; own universe of station {role} first ({sp_desc}, " \
+    sp_desc = _canonical_split(split, n_ranks, own)
+    out["source"] = f"{raw.get('source', os.path.basename(src))}; own universe of station {role_name} first ({sp_desc}, " \
                     f"owner table {own.checksum():016x})"
     out["layers"] = {}
     mine_n = []
@@ -56,8 +76,9 @@ def main() -> int:
         mine = [e for e in v if int(own.table[j][e]) == me]
         out["layers"][k] = mine + [e for e in v if int(own.table[j][e]) != me]
         mine_n.append(len(mine))
-    json.dump(out, open(dst, "w"))
-    print(f"{dst}: {len(keys)} layers, station {role} owns {min(mine_n)}-{max(mine_n)} experts per layer "
+    with open(dst, "w") as f:
+        json.dump(out, f)
+    print(f"{dst}: {len(keys)} layers, station {role_name} owns {min(mine_n)}-{max(mine_n)} experts per layer "
           f"({sum(mine_n)} in all), owner table {own.checksum():016x}")
     return 0
 

@@ -198,15 +198,16 @@ class Owners:
         return np.stack([np.where(tot > 0, np.where(self.table == r, ld, 0.0).sum(axis=1) / denom, dflt)
                          for r in range(self.n_ranks)], axis=1)
 
-    def share(self, load: np.ndarray) -> np.ndarray:
-        """For N = 2, float64 [layers]: A's share of each layer's load (0.5 for a layer with none).
-        For N > 2, float64 [layers, n_ranks]: every station's share (same as shares())."""
-        if self.n_ranks == 2:
-            ld = np.asarray(load, dtype=np.float64)
-            tot = ld.sum(axis=1)
-            a = np.where(self.table == 0, ld, 0.0).sum(axis=1)
-            return np.where(tot > 0, a / np.where(tot > 0, tot, 1.0), 0.5)
-        return self.shares(load)
+    def share(self, load: np.ndarray, station: int = 0) -> np.ndarray:
+        """float64 [layers]: station `station` (0 .. n_ranks - 1)'s share of each layer's load (1 / n_ranks for a
+        layer with none)."""
+        s = int(station)
+        if not 0 <= s < self.n_ranks:
+            raise ValueError(f"Owners: station {s} out of range 0..{self.n_ranks - 1}")
+        ld = np.asarray(load, dtype=np.float64)
+        tot = ld.sum(axis=1)
+        a = np.where(self.table == s, ld, 0.0).sum(axis=1)
+        return np.where(tot > 0, a / np.where(tot > 0, tot, 1.0), 1.0 / self.n_ranks)
 
     def rebalance(self, load: np.ndarray, target=None, max_move: int = 64, dead: float = 0.02) -> np.ndarray:
         """The next theta (a new array; the table is not changed): per layer, thresholds within max_move steps of the
@@ -272,11 +273,8 @@ class Owners:
         return new
 
     def moved(self, theta_new: np.ndarray) -> np.ndarray:
-        """int8 [layers, 896]: for N = 2, +1 where an expert moves to A, -1 where it moves to B, 0 elsewhere;
-        for N > 2, (new_owner + 1) where an expert changed owner, 0 elsewhere."""
+        """int8 [layers, 896]: (new_owner + 1) in 1 .. n_ranks where an expert changed owner, 0 elsewhere."""
         t1 = self.table_of(theta_new)
-        if self.n_ranks == 2:
-            return (self.table.astype(np.int16) - t1.astype(np.int16)).astype(np.int8)
         return np.where(self.table != t1, t1.astype(np.int16) + 1, 0).astype(np.int8)
 
     def apply(self, theta_new: np.ndarray) -> None:

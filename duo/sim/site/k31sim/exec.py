@@ -43,6 +43,16 @@ class _Event:
     wait = synchronize
 
 
+def parse_link_fails(spec: str) -> set:
+    """Parse comma-separated pairwise link specs (e.g. 'A-B' or 'A-B,C-A') into unordered role pairs."""
+    out = set()
+    for item in (spec or "").split(","):
+        parts = [p.strip() for p in item.split("-") if p.strip()]
+        if len(parts) == 2 and parts[0] != parts[1]:
+            out.add(frozenset(parts))
+    return out
+
+
 class FakeLS:
     """What duomode.py and lsadmit.py use of lockstep.LockStep (N >= 2 simulated stations over UDP)."""
 
@@ -51,6 +61,8 @@ class FakeLS:
         self.seq = torch.zeros(1, dtype=torch.int64)
         self.status = torch.zeros(16, dtype=torch.int32)
         self.ctl = 0
+        self.link_file = os.environ.get("SIM_LINK_FILE", "")
+        self.link_fail_env = os.environ.get("SIM_LINK_FAIL", "")
         raw_peers = os.environ.get("SIM_PEERS", "") or os.environ["SIM_PEER"]
         self.peers = [(h.strip(), int(p.strip())) for item in raw_peers.split(",") if item.strip()
                       for h, p in (item.rsplit(":", 1),)]
@@ -74,25 +86,61 @@ class FakeLS:
         threading.Thread(target=self._recv, daemon=True).start()
         threading.Thread(target=self._send, daemon=True).start()
 
+    def _dropped_links(self) -> set:
+        """Pairwise links currently cut (from SIM_LINK_FILE when configured, else SIM_LINK_FAIL)."""
+        if self.link_file:
+            if not os.path.exists(self.link_file):
+                return set()
+            try:
+                with open(self.link_file) as f:
+                    text = f.read().strip()
+            except OSError:
+                return set()
+            return parse_link_fails(text or self.link_fail_env or "A-B")
+        return parse_link_fails(self.link_fail_env)
+
     def _send(self):
         """This station's messages leave when its own share of the forward is done (a station that dies before: lost)."""
         while True:
-            at, msg = self.out.get()
+            item = self.out.get()
+            if item is None:
+                break
+            at, msg = item
             time.sleep(max(0.0, at - time.monotonic()))
-            for to in self.peers:
-                self.sock.sendto(msg, to)
+            dropped = self._dropped_links()
+            for peer_role, to in zip(self.peer_roles, self.peers):
+                if frozenset((self.role, peer_role)) in dropped:
+                    continue
+                try:
+                    self.sock.sendto(msg, to)
+                except OSError:
+                    break
 
     def _recv(self):
         while True:
-            d = json.loads(self.sock.recv(65536))
+            try:
+                raw = self.sock.recv(65536)
+            except OSError:
+                break
+            d = json.loads(raw)
+            sender = d.get("r")
+            if sender and frozenset((self.role, sender)) in self._dropped_links():
+                continue
             with self.cond:
-                idx = self.peer_idx.get(d.get("r"), 0)
+                idx = self.peer_idx.get(sender, 0)
                 s = d["s"]
                 self.peers_recv.setdefault(s, {})[idx] = (d["b"], d["sig"])
                 if idx == 0:
                     self.peer[s] = (d["b"], d["sig"])
                 self._match(s)
                 self.cond.notify_all()
+
+    def close(self):
+        self.out.put(None)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
     def _match(self, s):
         if s not in self.mine:
