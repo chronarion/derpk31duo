@@ -61,22 +61,38 @@ def command(rid: str):
 
 
 class Admission:
-    """The commands on one station (pure bookkeeping; tests/test_lsadmit_cpu.py runs two against each other)."""
+    """The commands on one station in an N-station lockstep (pure bookkeeping; tests/test_lsadmit_cpu.py runs 2,
+    tests/test_lsadmit_nway_cpu.py runs N >= 2)."""
 
-    def __init__(self):
+    def __init__(self, n_ranks: int = 2):
+        n_ranks = int(n_ranks)
+        if n_ranks < 2:
+            raise ValueError(f"Admission: n_ranks={n_ranks} (expected >= 2)")
+        self.n_ranks = n_ranks
+        self.n_peers = n_ranks - 1
         self.lock = threading.Lock()           # (receive may be called from the control port's thread)
         self.reset()
 
+    @property
+    def peer_last(self) -> int:
+        return self.peers_last[0]
+
+    @peer_last.setter
+    def peer_last(self, v: int) -> None:
+        self.peers_last[0] = v
+
     def reset(self, first: int = 0) -> None:
-        """An epoch: commands up to `first` are done on both stations."""
+        """An epoch: commands up to `first` are done on every station."""
         with self.lock:
             self.have = self.applied = first   # received up to / applied up to (every command)
             self.got = set()                   # received beyond `have`
-            self.kind = {}                     # command -> ("add" | "abort", request id)
-            self.own, self.peer = {}, {}       # forward -> the number this station / the peer reported in it
-            self.peer_last = first
-            self.own_last = first                # the count this station reported last
-            self.end_upto = first                # requests numbered this or lower end on arrival (an earlier front's)
+            self.kind = {}                     # command -> ("add" | "abort" | "end", request id)
+            self.own = {}                      # forward -> the number this station reported in it
+            self.peers = [{} for _ in range(self.n_peers)]     # per peer: forward -> number reported
+            self.peer = self.peers[0]          # (N = 2 alias: first peer's dict)
+            self.peers_last = [first] * self.n_peers
+            self.own_last = first              # the count this station reported last
+            self.end_upto = first              # requests numbered this or lower end on arrival (an earlier front's)
 
     def receive(self, n: int, kind: str, rid: str = "") -> None:
         with self.lock:
@@ -95,9 +111,9 @@ class Admission:
 
     def report(self, f: int) -> int:
         """The control byte (its low 7 bits) of forward f's messages: what this station has received so far, but at most
-        REPORT_STEP more than it reported last: the peer rebuilds the count from 7 bits, which holds only while it moves
-        by less than 128 between two bytes it reads (a burst of refused requests could move it further; with 31 it
-        still holds when the peer misses three forwards' bytes in a row). The rest goes out in the next forwards."""
+        REPORT_STEP more than it reported last: peers rebuild the count from 7 bits, which holds only while it moves
+        by less than 128 between two bytes they read (a burst of refused requests could move it further; with 31 it
+        still holds when a peer misses three forwards' bytes in a row). The rest goes out in the next forwards."""
         with self.lock:
             v = min(self.have, self.own_last + REPORT_STEP)
             self.own_last = v
@@ -105,23 +121,53 @@ class Admission:
             self.own.pop(f - 64, None)
             return v & 0x7F
 
-    def heard(self, f: int, byte) -> None:
-        """The peer's control byte in forward f (None: unknown)."""
+    def _heard_one(self, f: int, byte, p: int) -> None:
+        if byte is None:
+            return
+        self.peers_last[p] += ((byte & 0x7F) - self.peers_last[p]) & 0x7F
+        self.peers[p][f] = self.peers_last[p]
+        self.peers[p].pop(f - 64, None)
+
+    def heard(self, f: int, byte, peer: int = None) -> None:
+        """Peer control byte(s) in forward f.
+        - peer=None, byte=None: nothing heard.
+        - peer=None, byte=int: single peer (N = 2).
+        - peer=None, byte=(b0, ...): sequence of N - 1 peer bytes (None entries skipped).
+        - peer=p: control byte (or None) for peer index p in 0 .. n_peers - 1."""
         if byte is None:
             return
         with self.lock:
-            self.peer_last += ((byte & 0x7F) - self.peer_last) & 0x7F
-            self.peer[f] = self.peer_last
-            self.peer.pop(f - 64, None)
+            if peer is not None:
+                p = int(peer)
+                if not 0 <= p < self.n_peers:
+                    raise ValueError(f"Admission.heard: peer={p} out of range 0..{self.n_peers - 1}")
+                self._heard_one(f, byte, p)
+                return
+            if isinstance(byte, (tuple, list)):
+                if len(byte) != self.n_peers:
+                    raise ValueError(f"Admission.heard: got {len(byte)} peer bytes for n_peers={self.n_peers}")
+                for p, b in enumerate(byte):
+                    self._heard_one(f, b, p)
+                return
+            if self.n_peers != 1:
+                raise ValueError(f"Admission.heard: scalar byte requires n_peers=1 (got {self.n_peers}); pass peer= or a sequence")
+            self._heard_one(f, byte, 0)
 
-    def step(self, f: int, busy: bool) -> list:
-        """Before forward f's batch is made: the commands to apply now, in order: [(n, kind, request id)]."""
+    def step(self, f: int, busy: bool, peer_haves=None) -> list:
+        """Before forward f's batch is made: the commands to apply now, in order: [(n, kind, request id)].
+        When `busy`, advances to min(own[f - 2], *peer_haves) across all N - 1 peers."""
         with self.lock:
             lim = self.applied
             if busy:
                 k = f - 2
-                if k in self.own and k in self.peer:
-                    lim = max(lim, min(self.own[k], self.peer[k]))
+                if peer_haves is not None:
+                    haves = list(peer_haves)
+                    if len(haves) != self.n_peers:
+                        raise ValueError(f"Admission.step: got {len(haves)} peer_haves for n_peers={self.n_peers}")
+                    if k in self.own and all(v is not None for v in haves):
+                        lim = max(lim, min(self.own[k], *(int(v) for v in haves)))
+                elif k in self.own and all(k in p for p in self.peers):
+                    lim = max(lim, min(self.own[k], *(p[k] for p in self.peers)))
             else:
                 n = self.applied
                 while n < self.have:
@@ -150,12 +196,12 @@ def what(prefill: int, decode: int, waiting: int, between: int, n: int = None) -
 
 
 class State:
-    """Per engine: the admission, where the forward counter and the peer's byte come from, and the step rule's
-    count. `source()` gives (next forward, peer byte of the one two before it) in the lockstep, None otherwise (then
-    vLLM schedules as it would)."""
+    """Per engine: the admission, where the forward counter and peer byte(s) come from, and the step rule's
+    count. `source()` gives (next forward, peer byte or N - 1 peer bytes of the one two before it) in the lockstep,
+    None otherwise (then vLLM schedules as it would)."""
 
-    def __init__(self, source, watch=lambda sched: None):
-        self.adm = Admission()
+    def __init__(self, source, watch=lambda sched: None, n_ranks: int = 2):
+        self.adm = Admission(n_ranks=n_ranks)
         self.source = source
         self.watch = watch
         self.between = 1 << 30                 # (a first prompt needs no decode steps before it)
@@ -332,7 +378,12 @@ def engine_source():
     for s, ev in list(d.ends):                               # forward f - 2 has finished (normally: no wait)
         if s <= f - 2:
             ev.synchronize()
-    peer = d.ls.peer_byte(f - 2) if hasattr(d.ls, "peer_byte") else None
+    if hasattr(d.ls, "peer_bytes"):
+        peer = d.ls.peer_bytes(f - 2)
+    elif hasattr(d.ls, "peer_byte"):
+        peer = d.ls.peer_byte(f - 2)
+    else:
+        peer = None
     return f, peer
 
 
@@ -373,13 +424,14 @@ def state() -> dict:
             "counts": dict(STATE.n), "requests": len(reqs), "orphans": len([x for x in STATE.orphans if x in reqs])}
 
 
-def patch(module, log=_LOG) -> None:
+def patch(module, log=_LOG, n_ranks: int = None) -> None:
     global STATE
     cls = getattr(module, "Scheduler", None)
     if cls is None or getattr(cls, "_k31_admit", False):
         return
     from . import duomode
-    STATE = State(engine_source, duomode.DUO.watch)
+    nr = int(os.environ.get("K31_LS_RANKS", "2") or 2) if n_ranks is None else int(n_ranks)
+    STATE = State(engine_source, duomode.DUO.watch, n_ranks=nr)
     orig, take = cls.schedule, cls.update_from_output
 
     def sched(self, *a, **kw):

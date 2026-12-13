@@ -1,19 +1,20 @@
-"""Expert ownership for the sharded lockstep: every routed expert of every MoE layer has exactly one owner station,
-given by a fixed function of (layer, expert) against a per-layer split, so both stations know who computes every
-pick without exchanging a pick list.
+"""Expert ownership for the sharded lockstep: every routed expert of every MoE layer has exactly one owner station in
+0 .. N - 1, given by a fixed function of (layer, expert) against per-layer split thresholds, so every station knows
+who computes every pick without exchanging a pick list.
 
   u(L, e)      a 32-bit mix of (layer, expert): murmur3's finalizer of ((L << 10) | e) ^ SEED (the same on any host)
-  owner(L, e)  0 (station A) when u(L, e) < theta[L] * 2^32 / Q, else 1 (station B); theta[L] in 0 .. Q (Q = 4096),
-               so a split moves in steps of 1/Q of the hash space
-  table        int8 [layers, 896], the same bytes on both stations; checksum() (64-bit FNV-1a over theta and the table)
-               rides in the exchange headers: two stations with different tables show different checksums
+  owner(L, e)  for N = 2: 0 (station A) when u(L, e) < theta[L] * 2^32 / Q, else 1 (station B);
+               for N >= 2: count of k in 0 .. N - 2 with u(L, e) >= theta[L, k] * 2^32 / Q, where
+               0 <= theta[L, 0] <= ... <= theta[L, N - 2] <= Q (Q = 4096), e.g. uniform N = 3 splits at 1365, 2731
+  table        int8 [layers, 896], the same bytes on every station; checksum() (64-bit FNV-1a over theta and the table)
+               rides in the exchange headers: stations with different tables show different checksums
 
-Split changes are a function of the identical pick stream, decided by both stations at the same step and applied
-at a later named step (Schedule): rebalance() moves each layer's theta towards a target share of the layer's load
-(any per-expert load both stations hold identically, e.g. the planner's decayed routing-weight scores), at most
-`max_move` steps per decision, never inside a dead band; the experts that change owner are known to both (moved()):
-the new owner loads them during the lead, and until the apply step the old owner computes them.
-All arithmetic is integer or float64 numpy in a fixed order: the same inputs give the same bytes on both stations.
+Split changes are a function of the identical pick stream, decided by every station at the same step and applied at a
+later named step (Schedule): rebalance() moves each layer's thresholds towards target shares of the layer's load (any
+per-expert load every station holds identically, e.g. the planner's decayed routing-weight scores), at most `max_move`
+steps per decision, never inside a dead band; the experts that change owner are known to all (moved()): the new owner
+loads them during the lead, and until the apply step the old owner computes them.
+All arithmetic is integer or float64 numpy in a fixed order: the same inputs give the same bytes on every station.
 """
 import numpy as np
 
@@ -21,6 +22,11 @@ E = 896
 SEED = 0x5EEDD0E5
 Q = 4096                         # split resolution: theta in 0 .. Q
 _SHIFT = 32 - 12                 # log2(2^32 / Q)
+
+
+def rank_name(u: int) -> str:
+    """Short label for rank u (0 -> 'A', 1 -> 'B', 2 -> 'C', ...)."""
+    return chr(65 + u) if 0 <= u < 26 else f"R{u}"
 
 
 def mix32(x: np.ndarray) -> np.ndarray:
@@ -58,79 +64,239 @@ def fnv64(*arrays) -> int:
     return h
 
 
-class Owners:
-    """The owner table of the MoE layers `layers` (sorted layer indices), split `split` (a float for every layer, or
-    {layer: float}): the share of the hash space station A owns."""
+def _quant(s: float) -> int:
+    return int(round(min(max(float(s), 0.0), 1.0) * Q))
 
-    def __init__(self, layers, split=0.5, seed: int = SEED):
+
+class Owners:
+    """The owner table of the MoE layers `layers` (sorted layer indices) across `n_ranks` >= 2 stations.
+    `split`: for N = 2, a float (station A's share, default 0.5) or {layer: float}; for N >= 2, a sequence of N - 1
+    ordered cumulative fractions in [0, 1] (default uniform k / N), {layer: sequence}, or [layers, N - 1]."""
+
+    def __init__(self, layers, split=None, seed: int = SEED, n_ranks: int = None):
         self.layers = sorted(int(L) for L in layers)
+        self._j = {L: j for j, L in enumerate(self.layers)}
         self.seed = seed
         self.u = hash_u(self.layers, seed)
-        sp = [split.get(L, 0.5) if isinstance(split, dict) else float(split) for L in self.layers]
-        self.theta = np.array([int(round(min(max(s, 0.0), 1.0) * Q)) for s in sp], dtype=np.int64)
+        if split is None:
+            nr = 2 if n_ranks is None else int(n_ranks)
+            if not 2 <= nr <= 127:
+                raise ValueError(f"Owners: n_ranks={nr} (expected 2..127)")
+            self.n_ranks = nr
+            if nr == 2:
+                self.theta = np.full(len(self.layers), _quant(0.5), dtype=np.int64)
+            else:
+                row = [_quant(k / nr) for k in range(1, nr)]
+                self.theta = np.broadcast_to(np.array(row, dtype=np.int64), (len(self.layers), nr - 1)).copy()
+        elif isinstance(split, dict):
+            if n_ranks is None:
+                if split:
+                    v0 = next(iter(split.values()))
+                    nr = 2 if np.ndim(v0) == 0 else len(v0) + 1
+                else:
+                    nr = 2
+            else:
+                nr = int(n_ranks)
+            if not 2 <= nr <= 127:
+                raise ValueError(f"Owners: n_ranks={nr} (expected 2..127)")
+            self.n_ranks = nr
+            if nr == 2:
+                sp = [split.get(L, 0.5) for L in self.layers]
+                self.theta = np.array([_quant(x[0] if np.ndim(x) > 0 else x) for x in sp], dtype=np.int64)
+            else:
+                dflt = tuple(k / nr for k in range(1, nr))
+                rows = []
+                for L in self.layers:
+                    v = split.get(L, dflt)
+                    if np.ndim(v) == 0 or len(v) != nr - 1:
+                        raise ValueError(f"Owners: layer {L} split {v!r} does not have {nr - 1} thresholds")
+                    rows.append([_quant(x) for x in v])
+                self.theta = np.array(rows, dtype=np.int64).reshape(len(self.layers), nr - 1)
+        elif np.ndim(split) == 0:
+            nr = 2 if n_ranks is None else int(n_ranks)
+            if nr != 2:
+                raise ValueError(f"Owners: scalar split={split} requires n_ranks=2, got {nr}")
+            self.n_ranks = 2
+            self.theta = np.full(len(self.layers), _quant(float(split)), dtype=np.int64)
+        else:
+            arr = np.asarray(split, dtype=np.float64)
+            if arr.ndim == 1:
+                m = arr.shape[0]
+                nr = m + 1 if n_ranks is None else int(n_ranks)
+                if not 2 <= nr <= 127 or m != nr - 1:
+                    raise ValueError(f"Owners: split length {m} does not match n_ranks={nr}")
+                self.n_ranks = nr
+                if nr == 2:
+                    self.theta = np.full(len(self.layers), _quant(arr[0]), dtype=np.int64)
+                else:
+                    row = [_quant(x) for x in arr.tolist()]
+                    self.theta = np.broadcast_to(np.array(row, dtype=np.int64), (len(self.layers), nr - 1)).copy()
+            elif arr.ndim == 2:
+                if arr.shape[0] != len(self.layers):
+                    raise ValueError(f"Owners: split has {arr.shape[0]} rows for {len(self.layers)} layers")
+                m = arr.shape[1]
+                nr = m + 1 if n_ranks is None else int(n_ranks)
+                if not 2 <= nr <= 127 or m != nr - 1:
+                    raise ValueError(f"Owners: split width {m} does not match n_ranks={nr}")
+                self.n_ranks = nr
+                if nr == 2:
+                    self.theta = np.array([_quant(x) for x in arr[:, 0].tolist()], dtype=np.int64)
+                else:
+                    self.theta = np.array([[_quant(x) for x in row] for row in arr.tolist()], dtype=np.int64)
+            else:
+                raise ValueError(f"Owners: split has shape {arr.shape}")
         self.table = self.table_of(self.theta)
 
+    def _theta2d(self, theta: np.ndarray) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.int64)
+        if th.ndim == 1 and self.n_ranks == 2:
+            th = th[:, None]
+        if th.shape != (len(self.layers), self.n_ranks - 1):
+            raise ValueError(f"Owners: theta shape {th.shape} != {(len(self.layers), self.n_ranks - 1)}")
+        if th.size and (int(th.min()) < 0 or int(th.max()) > Q):
+            raise ValueError(f"Owners: theta out of range 0..{Q}")
+        if self.n_ranks > 2 and th.size and (np.diff(th, axis=1) < 0).any():
+            raise ValueError("Owners: theta thresholds must be non-decreasing per layer")
+        return th
+
     def table_of(self, theta: np.ndarray) -> np.ndarray:
-        """int8 [layers, 896]: 0 = A owns, 1 = B owns."""
-        bound = np.asarray(theta, dtype=np.uint64)[:, None] << np.uint64(_SHIFT)
-        return (self.u >= bound).astype(np.int8)
+        """int8 [layers, 896]: owner rank in 0 .. n_ranks - 1."""
+        if self.n_ranks == 2:
+            th = np.asarray(theta, dtype=np.int64)
+            if th.ndim == 2 and th.shape[1] == 1:
+                th = th[:, 0]
+            if th.shape != (len(self.layers),):
+                raise ValueError(f"Owners: theta shape {th.shape} != {(len(self.layers),)}")
+            if th.size and (int(th.min()) < 0 or int(th.max()) > Q):
+                raise ValueError(f"Owners: theta out of range 0..{Q}")
+            bound = th.astype(np.uint64)[:, None] << np.uint64(_SHIFT)
+            return (self.u >= bound).astype(np.int8)
+        th = self._theta2d(theta)
+        bounds = th.astype(np.uint64)[:, :, None] << np.uint64(_SHIFT)
+        return (self.u[:, None, :] >= bounds).sum(axis=1, dtype=np.int8)
+
+    def owner(self, layer: int, expert: int) -> int:
+        """Owner rank in 0 .. n_ranks - 1 for MoE layer `layer` and expert `expert`."""
+        return int(self.table[self._j[int(layer)], int(expert)])
 
     def checksum(self) -> int:
         return fnv64(self.theta.astype("<i8"), self.table)
 
     def owned(self, station: int) -> np.ndarray:
-        """bool [layers, 896]: the experts station 0 (A) or 1 (B) owns."""
-        return self.table == station
+        """bool [layers, 896]: the experts station `station` (0 .. n_ranks - 1) owns."""
+        s = int(station)
+        if not 0 <= s < self.n_ranks:
+            raise ValueError(f"Owners: station {s} out of range 0..{self.n_ranks - 1}")
+        return self.table == s
 
-    def share(self, load: np.ndarray) -> np.ndarray:
-        """float64 [layers]: A's share of each layer's load (load [layers, 896], >= 0); 0.5 for a layer with none."""
+    def shares(self, load: np.ndarray) -> np.ndarray:
+        """float64 [layers, n_ranks]: each station's share of each layer's load; 1 / n_ranks for a layer with none."""
         ld = np.asarray(load, dtype=np.float64)
         tot = ld.sum(axis=1)
-        a = np.where(self.table == 0, ld, 0.0).sum(axis=1)
-        return np.where(tot > 0, a / np.where(tot > 0, tot, 1.0), 0.5)
+        denom = np.where(tot > 0, tot, 1.0)
+        dflt = 1.0 / self.n_ranks
+        return np.stack([np.where(tot > 0, np.where(self.table == r, ld, 0.0).sum(axis=1) / denom, dflt)
+                         for r in range(self.n_ranks)], axis=1)
 
-    def rebalance(self, load: np.ndarray, target=0.5, max_move: int = 64, dead: float = 0.02) -> np.ndarray:
-        """The next theta (a new array; the table is not changed): per layer, the theta within max_move steps of the
-        current one whose share of `load` is nearest `target` (a float or [layers]); layers whose share is within
-        `dead` of the target keep theta. Ties go to the smaller move, then to the lower theta."""
+    def share(self, load: np.ndarray) -> np.ndarray:
+        """For N = 2, float64 [layers]: A's share of each layer's load (0.5 for a layer with none).
+        For N > 2, float64 [layers, n_ranks]: every station's share (same as shares())."""
+        if self.n_ranks == 2:
+            ld = np.asarray(load, dtype=np.float64)
+            tot = ld.sum(axis=1)
+            a = np.where(self.table == 0, ld, 0.0).sum(axis=1)
+            return np.where(tot > 0, a / np.where(tot > 0, tot, 1.0), 0.5)
+        return self.shares(load)
+
+    def rebalance(self, load: np.ndarray, target=None, max_move: int = 64, dead: float = 0.02) -> np.ndarray:
+        """The next theta (a new array; the table is not changed): per layer, thresholds within max_move steps of the
+        current ones whose shares of `load` are nearest `target`; layers whose shares are within `dead` of target keep
+        theta. Ties go to the smaller move, then to the lower threshold."""
         ld = np.asarray(load, dtype=np.float64)
-        tgt = np.broadcast_to(np.asarray(target, dtype=np.float64), (len(self.layers),))
-        cur = self.share(ld)
+        if self.n_ranks == 2:
+            tgt = np.broadcast_to(np.asarray(0.5 if target is None else target, dtype=np.float64), (len(self.layers),))
+            cur = self.share(ld)
+            new = self.theta.copy()
+            for j in range(len(self.layers)):
+                if abs(cur[j] - tgt[j]) <= dead:
+                    continue
+                tot = ld[j].sum()
+                if tot <= 0:
+                    continue
+                # A's load as a function of theta: experts sorted by u; owner A when u < theta << SHIFT
+                order = np.argsort(self.u[j], kind="stable")
+                cum = np.concatenate([[0.0], np.cumsum(ld[j][order])])
+                us = self.u[j][order]
+                lo, hi = max(0, int(self.theta[j]) - max_move), min(Q, int(self.theta[j]) + max_move)
+                cand = np.arange(lo, hi + 1, dtype=np.int64)
+                nA = np.searchsorted(us, cand.astype(np.uint64) << np.uint64(_SHIFT), side="left")
+                err = np.abs(cum[nA] / tot - tgt[j])
+                mv = np.abs(cand - self.theta[j])
+                best = np.lexsort((cand, mv, np.round(err, 12)))[0]
+                new[j] = cand[best]
+            return new
+        L, N = len(self.layers), self.n_ranks
+        if target is None:
+            rtgt = np.full((L, N), 1.0 / N, dtype=np.float64)
+            ctgt = np.cumsum(rtgt, axis=1)[:, :-1]
+        else:
+            t = np.asarray(target, dtype=np.float64)
+            if t.ndim >= 1 and t.shape[-1] == N:
+                rtgt = np.broadcast_to(t, (L, N))
+                ctgt = np.cumsum(rtgt, axis=1)[:, :-1]
+            elif t.ndim >= 1 and t.shape[-1] == N - 1:
+                ctgt = np.broadcast_to(t, (L, N - 1))
+                rtgt = np.diff(np.concatenate([np.zeros((L, 1)), ctgt, np.ones((L, 1))], axis=1), axis=1)
+            else:
+                raise ValueError(f"Owners.rebalance: target shape {t.shape} incompatible with n_ranks={N}")
+        cur = self.shares(ld)
         new = self.theta.copy()
-        for j in range(len(self.layers)):
-            if abs(cur[j] - tgt[j]) <= dead:
+        for j in range(L):
+            if np.max(np.abs(cur[j] - rtgt[j])) <= dead:
                 continue
             tot = ld[j].sum()
             if tot <= 0:
                 continue
-            # A's load as a function of theta: experts sorted by u; owner A when u < theta << SHIFT
             order = np.argsort(self.u[j], kind="stable")
             cum = np.concatenate([[0.0], np.cumsum(ld[j][order])])
             us = self.u[j][order]
-            lo, hi = max(0, int(self.theta[j]) - max_move), min(Q, int(self.theta[j]) + max_move)
-            cand = np.arange(lo, hi + 1, dtype=np.int64)
-            nA = np.searchsorted(us, cand.astype(np.uint64) << np.uint64(_SHIFT), side="left")
-            err = np.abs(cum[nA] / tot - tgt[j])
-            mv = np.abs(cand - self.theta[j])
-            best = np.lexsort((cand, mv, np.round(err, 12)))[0]
-            new[j] = cand[best]
+            for k in range(N - 1):
+                lo = max(0 if k == 0 else int(new[j, k - 1]), int(self.theta[j, k]) - max_move)
+                hi = min(Q, int(self.theta[j, k]) + max_move)
+                cand = np.arange(lo, hi + 1, dtype=np.int64)
+                n_le = np.searchsorted(us, cand.astype(np.uint64) << np.uint64(_SHIFT), side="left")
+                err = np.abs(cum[n_le] / tot - ctgt[j, k])
+                mv = np.abs(cand - self.theta[j, k])
+                best = np.lexsort((cand, mv, np.round(err, 12)))[0]
+                new[j, k] = cand[best]
         return new
 
     def moved(self, theta_new: np.ndarray) -> np.ndarray:
-        """int8 [layers, 896]: +1 where an expert moves to A, -1 where it moves to B, 0 elsewhere."""
+        """int8 [layers, 896]: for N = 2, +1 where an expert moves to A, -1 where it moves to B, 0 elsewhere;
+        for N > 2, (new_owner + 1) where an expert changed owner, 0 elsewhere."""
         t1 = self.table_of(theta_new)
-        return (self.table.astype(np.int16) - t1.astype(np.int16)).astype(np.int8)
+        if self.n_ranks == 2:
+            return (self.table.astype(np.int16) - t1.astype(np.int16)).astype(np.int8)
+        return np.where(self.table != t1, t1.astype(np.int16) + 1, 0).astype(np.int8)
 
     def apply(self, theta_new: np.ndarray) -> None:
-        self.theta = np.asarray(theta_new, dtype=np.int64).copy()
-        self.table = self.table_of(self.theta)
+        if self.n_ranks == 2:
+            th = np.asarray(theta_new, dtype=np.int64)
+            if th.ndim == 2 and th.shape[1] == 1:
+                th = th[:, 0]
+            self.table = self.table_of(th)
+            self.theta = th.copy()
+        else:
+            th = self._theta2d(theta_new)
+            self.table = self.table_of(th)
+            self.theta = th.copy()
 
 
 class Schedule:
     """Split changes at named steps: a decision at every step S with S % period == 0 (S >= period) takes effect at
-    S + lead. Both stations call step(S, load) with the same S and the same load and get the same answers."""
+    S + lead. Every station calls step(S, load) with the same S and the same load and gets the same answers."""
 
-    def __init__(self, owners: Owners, period: int = 4096, lead: int = 512, target=0.5, max_move: int = 64,
+    def __init__(self, owners: Owners, period: int = 4096, lead: int = 512, target=None, max_move: int = 64,
                  dead: float = 0.02):
         assert lead < period, "one decision in flight at a time"
         self.o, self.period, self.lead = owners, period, lead
@@ -146,7 +312,7 @@ class Schedule:
         if self.pending is not None and S == self.pending[0]:
             mv = self.o.moved(self.pending[1])
             self.o.apply(self.pending[1])
-            self.log.append((S - self.lead, S, int(np.abs(mv).sum()), self.o.checksum()))
+            self.log.append((S - self.lead, S, int((mv != 0).sum()), self.o.checksum()))
             self.pending = None
             out = ("apply", mv)
         if S > 0 and S % self.period == 0 and load is not None and self.pending is None:
@@ -200,8 +366,8 @@ def score_step(score: np.ndarray, ids: np.ndarray, w, A: int, table: np.ndarray)
 
 
 class Plan:
-    """The exact tier of both universes (u = 0: station A, 1: B) as K31_RES_DET's residency decides it, from the
-    integer scores, on both stations alike:
+    """The exact tier of all N universes (u = 0 .. N - 1) as K31_RES_DET's residency decides it, from the integer
+    scores, on every station alike:
       members[u]   bool [layers, 896]: decided-in experts (an entrant joins at its landing tick; a victim leaves at
                    its decision, for the decisions' sake, but keeps its row until the entrant lands)
       coming[u]    entrants decided and not landed; leaving[u]: victims decided and not landed
@@ -215,7 +381,7 @@ class Plan:
                universe; credits as _tick_det's, in integer units
     A swap decided at tick S lands at S + D. exact(u) is what u holds exactly at the current tick.
     prompt = (n_big, pending, rounds, lead) (K31_RES_PROMPT, residency.py; None: off): a tick whose previous forward read at
-    least n_big prompt rows (step(..., big=True): both stations count the same rows) decides as well, whatever its place
+    least n_big prompt rows (step(..., big=True): every station counts the same rows) decides as well, whatever its place
     in the period, with its own pending cap, rounds per layer and lead: the cache follows a long prompt chunk by chunk.
     The four values are part of the hash.
     now (K31_RES_PROMPT_NOW, with prompt): the station feeds a prompt tick the scores of that tick's own forward instead of
@@ -228,6 +394,8 @@ class Plan:
     def __init__(self, owners: Owners, start, promote: float, cw=None, P: int = 8, D: int = 32,
                  max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None, now: bool = False):
         self.o = owners
+        self.n_ranks = owners.n_ranks
+        U = self.n_ranks
         n = len(owners.layers)
         self.P, self.D, self.max_pending, self.rounds, self.epoch = int(P), int(D), int(max_pending), int(rounds), epoch
         self.prompt = None if prompt is None else tuple(int(x) for x in prompt)
@@ -240,18 +408,18 @@ class Plan:
         self.inc = np.array([int(round(promote * c * self.UNIT)) for c in cw.tolist()], dtype=np.int64)
         self.cwi = np.array([int(round(c * self.UNIT)) for c in cw.tolist()], dtype=np.int64)
         start = np.asarray(start, dtype=bool)
-        assert start.shape == (2, n, E)
-        self.owned = np.stack([owners.owned(0), owners.owned(1)])
+        assert start.shape == (U, n, E)
+        self.owned = np.stack([owners.owned(u) for u in range(U)])
         if (start & ~self.owned).any():
             raise ValueError("Plan: a start set holds an expert its universe does not own")
         self.members = start.copy()
         self.coming = np.zeros_like(start)
         self.leaving = np.zeros_like(start)
-        self.credit = np.zeros((2, n), dtype=np.int64)
+        self.credit = np.zeros((U, n), dtype=np.int64)
         self.pending = []
         self.t = 0
         self.tok = 0
-        self.n_decided = [0, 0]
+        self.n_decided = [0] * U
         self.on_decide = None                            # (tests) called before a decision tick's decisions
         self.last_hash = self.hash()
 
@@ -291,7 +459,7 @@ class Plan:
                 self.on_decide(self, sc)
             cap, rounds, lead = (self.prompt[1], self.prompt[2], self.prompt[3]) if pbig else \
                 (self.max_pending, self.rounds, self.D)
-            for u in (0, 1):
+            for u in range(self.n_ranks):
                 decided += self._decide(u, sc, self.tok, rounds, cap, lead)
             self.n_prompt += int(pbig)
             self.tok = 0
@@ -350,8 +518,8 @@ class Plan:
 
     def hash(self) -> int:
         """64-bit FNV-1a over the tick, the epoch, the session's constants (period, lead, pending cap, rounds, the credit
-        rates and weights: two stations configured apart differ from the first forward), both universes' members and
-        coming sets (bit-packed), the credits and the pending list: what the trailer carries."""
+        rates and weights: stations configured apart differ from the first forward), all universes' members and coming
+        sets (bit-packed), the credits and the pending list: what the trailer carries."""
         pend = np.array(self.pending, dtype=np.int64).reshape(-1, 5)
         const = np.array([self.P, self.D, self.max_pending, self.rounds] + list(self.prompt or ()) +
                          ([1] if getattr(self, "now", False) else []), dtype="<i8")
@@ -360,12 +528,13 @@ class Plan:
 
 
 def plan_start(owners: Owners, order, slots) -> np.ndarray:
-    """bool [2, layers, 896]: each universe's start set, the first slots[j] experts of the shared rank order of layer j
-    (order[j]: experts, best first) that the universe owns. One rank file defines both start sets."""
+    """bool [n_ranks, layers, 896]: each universe's start set, the first slots[j] experts of the shared rank order of
+    layer j (order[j]: experts, best first) that the universe owns. One rank file defines all start sets."""
+    U = owners.n_ranks
     n = len(owners.layers)
-    out = np.zeros((2, n, E), dtype=bool)
+    out = np.zeros((U, n, E), dtype=bool)
     for j in range(n):
-        for u in (0, 1):
+        for u in range(U):
             mine = [int(e) for e in order[j] if owners.table[j, int(e)] == u][:int(slots[j])]
             out[u, j, mine] = True
     return out

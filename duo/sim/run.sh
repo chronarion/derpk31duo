@@ -17,6 +17,6 @@ LC=$(readlink -f "$(ldconfig -p | awk '/libcuda\.so\.1 / {print $NF; exit}')")
 [ -f "$LC" ] || { echo "no libcuda.so.1 on this host"; exit 1; }
 rm -f "$OUT"/*.log "$OUT"/kill "$OUT"/kill.front "$OUT"/*.json
 exec docker run --rm --name ${NAME:-k31duo-sim} --network none --ulimit core=0 ${CPUS:+--cpuset-cpus $CPUS} --cpu-shares 64 \
-  --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONUNBUFFERED=1 ${SIM_ENV:-} ${SIM_CMD:+-e SIM_CMD} -v "$LC:/usr/lib/aarch64-linux-gnu/libcuda.so.1:ro" \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONUNBUFFERED=1 ${SIM_RANKS:+-e SIM_RANKS} ${SIM_ENV:-} ${SIM_CMD:+-e SIM_CMD} -v "$LC:/usr/lib/aarch64-linux-gnu/libcuda.so.1:ro" \
   -v "$REPO:/r:ro" -v "$OUT:/out" -v "$(readlink -f "$MODEL"):/model:ro" -v "$(readlink -f "$DRAFT"):/draft:ro" \
   --entrypoint nice $IMG -n 19 python3 -I /r/duo/sim/sim.py ${1:-all}

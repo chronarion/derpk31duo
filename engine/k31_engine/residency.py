@@ -1071,9 +1071,17 @@ class Residency:
                                f"(layer {self.idx[j]}: {int((start[me][j] & ~self.resident[j]).sum())} start experts "
                                f"without a row, {int((self.resident[j] & ~start[me][j]).sum())} rows outside it); its "
                                f"rank file must list its universe's experts in {PLAN_RANK}'s order first")
-        self.plan_args = (owners, start, int(me), int(owner_cks))
+        me = int(me)
+        if not 0 <= me < owners.n_ranks:
+            raise RuntimeError(f"K31_RES_PLAN: rank {me} out of range 0..{owners.n_ranks - 1}")
+        self.plan_args = (owners, start, me, int(owner_cks))
+        if owners.n_ranks == 2:
+            peers = f"the peer {int(start[1 - me].sum())}"
+        else:
+            peers = "peers " + ", ".join(f"{_ow.rank_name(u)} {int(start[u].sum())}" for u in range(owners.n_ranks)
+                                         if u != me)
         _LOG(f"K31_RES_PLAN: start sets from {PLAN_RANK} cut by the owner table {owner_cks:016x}: this station "
-             f"(universe {'AB'[me]}) {int(start[me].sum())} rows, the peer {int(start[1 - me].sum())}")
+             f"(universe {_ow.rank_name(me)}) {int(start[me].sum())} rows, {peers}")
 
     def _plan_build(self) -> None:
         from . import owner as _ow
@@ -2147,8 +2155,10 @@ class Residency:
             if self.own_drain:
                 msg += f", in its bank: {int(((self.bank_slot >= 0) & self.skip).sum())} (K31_DUO_OWN_DRAIN)"
         if self.plan is not None:
+            from . import owner as _ow
             pl = self.plan
-            msg += (f", plan tick {pl.t}: decided {pl.n_decided[0]} for A, {pl.n_decided[1]} for B; this station's "
+            dec_s = ", ".join(f"{n} for {_ow.rank_name(u)}" for u, n in enumerate(pl.n_decided))
+            msg += (f", plan tick {pl.t}: decided {dec_s}; this station's "
                     f"late landings {self.n_late[0]} promotions ({self.ticks_late[0]} ticks), {self.n_late[1]} refills "
                     f"({self.ticks_late[1]} ticks), {self.n_late[2]} band entries ({self.ticks_late[2]} ticks), "
                     f"{len(self.plan_wait)} waiting for a victim's row or a buffer "

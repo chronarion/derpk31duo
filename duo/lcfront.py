@@ -78,8 +78,9 @@ def lockstep(phase: str, must: bool = True) -> None:
     c = h["counters"]
     st = {s: (e.get("status") or [0] * 16)[:5] for s, e in h["engines"].items()}
     adm = {s: (e.get("admit") or {}).get("counts") for s, e in h["engines"].items()}
+    st_s = " ".join(f"{s} {st.get(s)}" for s in sorted(st)) if st else f"A {st.get('A')} B {st.get('B')}"
     say(f"lockstep after {phase}: {h['state']}, epoch {h['epoch']}, left {c['left_lockstep']} times; answers alike "
-        f"{c['same']}, unlike {c['differ']}; [timeouts, inputs, owners, sends, waits] A {st.get('A')} B {st.get('B')}; "
+        f"{c['same']}, unlike {c['differ']}; [timeouts, inputs, owners, sends, waits] {st_s}; "
         f"steps A {adm.get('A')}")
     RES[f"health after {phase}"] = h
     if must and (h["state"] != "LOCK" or c["left_lockstep"] or c["differ"] or any(sum(x[:4]) for x in st.values())):

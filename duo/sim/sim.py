@@ -1,4 +1,4 @@
-"""Inside duo/sim/run.sh's container: the two simulated engines, the front, then the checks (run.sh's comment)."""
+"""Inside duo/sim/run.sh's container: the N >= 2 simulated engines (SIM_RANKS, default 2), the front, then the checks."""
 import functools
 import json
 import os
@@ -9,9 +9,12 @@ import threading
 import time
 import urllib.request
 
-PORT = {"A": 28114, "B": 28181}
-CTL = {"A": 28861, "B": 28862}
-UDP = {"A": 28830, "B": 28831}
+N_RANKS = int(os.environ.get("SIM_RANKS", "2") or 2)
+ROLES = [chr(65 + i) for i in range(N_RANKS)]
+PORT = {s: (28114 if i == 0 else 28180 + i) for i, s in enumerate(ROLES)}
+CTL = {s: 28861 + i for i, s in enumerate(ROLES)}
+UDP = {s: 28830 + i for i, s in enumerate(ROLES)}
+JITTER_DEFAULT = ("2", "5", "3", "4")
 FRONT = 28150
 OUT = "/out"
 procs: dict = {}
@@ -32,10 +35,14 @@ def up(url: str) -> bool:
 
 
 def engine(s: str) -> None:
+    peers = [p for p in ROLES if p != s]
     env = dict(os.environ, K31_SIM="1", VLLM_USE_V2_MODEL_RUNNER="1", PYTHONPATH="/r/duo/sim/site:/r/engine", HF_HUB_OFFLINE="1", K31_DUO_MODES="1",
-               K31_LS_ADMIT="1", K31_DUO_CTL=f"127.0.0.1:{CTL[s]}",
-               K31_DUO_WARM_MS="60000", SIM_ROLE=s, SIM_PORT=str(UDP[s]), SIM_PEER=f"127.0.0.1:{UDP['B' if s == 'A' else 'A']}")
-    env.setdefault("SIM_JITTER_MS", "2" if s == "A" else "5")
+               K31_LS_ADMIT="1", K31_LS_RANKS=str(N_RANKS), K31_DUO_CTL=f"127.0.0.1:{CTL[s]}",
+               K31_DUO_WARM_MS="60000", SIM_ROLE=s, SIM_PORT=str(UDP[s]),
+               SIM_PEER=f"127.0.0.1:{UDP[peers[0]]}",
+               SIM_PEERS=",".join(f"127.0.0.1:{UDP[p]}" for p in peers),
+               SIM_PEER_ROLES=",".join(peers))
+    env.setdefault("SIM_JITTER_MS", JITTER_DEFAULT[ROLES.index(s) % len(JITTER_DEFAULT)])
     env.setdefault("SIM_LS_MS", "1000")
     env.setdefault("SIM_EAGER_MS", "5000")
     spec = {"model": "/draft", "num_speculative_tokens": 4, "method": "dspark", "draft_sample_method": "probabilistic",
@@ -71,11 +78,18 @@ def killer() -> None:
 
 
 def front() -> None:
+    homes = os.environ.get("SIM_HOMES", "".join(ROLES))
+    if N_RANKS == 2:
+        cmd = ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(FRONT), "--a",
+               f"http://127.0.0.1:{PORT['A']}", "--b", f"http://127.0.0.1:{PORT['B']}", "--a-ctl", f"http://127.0.0.1:{CTL['A']}",
+               "--b-ctl", f"http://127.0.0.1:{CTL['B']}", "--max", "8", "--homes", homes, "--warm"]
+    else:
+        cmd = ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(FRONT),
+               "--engines", ",".join(f"http://127.0.0.1:{PORT[s]}" for s in ROLES),
+               "--ctls", ",".join(f"http://127.0.0.1:{CTL[s]}" for s in ROLES),
+               "--roles", ",".join(ROLES), "--max", "8", "--homes", homes, "--warm"]
     procs["front"] = subprocess.Popen(
-        ["python3", "-I", "/r/duo/front.py", "--host", "127.0.0.1", "--port", str(FRONT), "--a",
-         f"http://127.0.0.1:{PORT['A']}", "--b", f"http://127.0.0.1:{PORT['B']}", "--a-ctl", f"http://127.0.0.1:{CTL['A']}",
-         "--b-ctl", f"http://127.0.0.1:{CTL['B']}", "--max", "8", "--homes", os.environ.get("SIM_HOMES", "AB"), "--warm"]
-        + (["--test-hooks"] if os.environ.get("SIM_TEST_HOOKS") == "1" else []),
+        cmd + (["--test-hooks"] if os.environ.get("SIM_TEST_HOOKS") == "1" else []),
         stdout=open(f"{OUT}/front.log", "a"), stderr=subprocess.STDOUT)
 
 
@@ -96,14 +110,14 @@ def restart_front() -> None:
 def main() -> int:
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
     t0 = time.time()
-    for s in "AB":
+    for s in ROLES:
         engine(s)
     while not all(up(f"http://127.0.0.1:{p}/health") for p in PORT.values()):
         time.sleep(1)
         if any(p.poll() is not None for p in procs.values()) or time.time() - t0 > 240:
             print("SIM: FAILED: an engine did not start")
             return 1
-    print(f"SIM: both engines up in {time.time() - t0:.0f} s")
+    print(f"SIM: {'both' if N_RANKS == 2 else f'all {N_RANKS}'} engines up in {time.time() - t0:.0f} s")
     front()
     url = f"http://127.0.0.1:{FRONT}"
     t1 = time.time()
