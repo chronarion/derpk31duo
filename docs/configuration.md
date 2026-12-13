@@ -148,6 +148,20 @@ Each was kept because it made a step of one conversation faster without moving t
 
 </details>
 
+## Long conversations: `CONTEXT` (262,144 by default)
+
+`CONTEXT=1M` in `pair.env` (or the environment of `./duo.sh up`) lets conversations reach 1,048,576 tokens, the model's
+own limit; both engines get the same setting. The README's [long conversations](../README.md#long-conversations-up-to-1m-tokens)
+says what it costs, as measured.
+
+| variable | default | meaning |
+|---|---|---|
+| `CONTEXT` | unset: 262,144 tokens | `1M`: up to 1,048,576 tokens. Sets `MAXLEN` and `K31_DRAFT_KV_HOST=1`; the engine's limit on each station's host memory grows by 25 GiB (27 GiB with `KV_FORMAT=fp8i4`) |
+| `K31_DRAFT_KV_HOST` | 0 (1 with `CONTEXT=1M`) | the keys and values of the small model that guesses words ahead in host memory, read in place: the GPU's KV memory then holds 2.2 times the tokens |
+| `KV_FORMAT` | `fp8` | how the sparse attention's keys are kept: `fp8` (the latent and the index key in 8-bit, as before) or `fp8i4` (the index keys in 4-bit MXFP4: 9% more tokens a GiB) |
+| `KV_DRAFT` | `bf16` | `fp8`: the keys and values of the small model that guesses words ahead in 8-bit (half their memory); the answers' distribution cannot change, how many guesses are taken can. Measured at the same speed (2026-12-12: 57.3 steps a second with one conversation against 57.5, 238.4 with eight against 238.9) |
+| `K31_DUO_FAILOVER_KEEP` | 0 | N > 0: a station that goes on alone after losing the other reads the conversations under way again from its cache, less each one's last N blocks of 16,384 tokens, instead of from their first token |
+
 ## Images: `VISION` (on by default)
 
 Kimi K3.1 Pro reads images, with a vision tower whose weights (0.83 GiB) come with the stripped checkpoint. The engines

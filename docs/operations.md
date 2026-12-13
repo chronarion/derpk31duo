@@ -150,6 +150,18 @@ free, 8 large images (4000x3000, about 15,500 tokens each) at once peaked within
 length, and 8 small images left 6.9 GiB free. With `VISION=0` the keys and values get their 2 GiB back and the vision
 tower's 0.83 GiB is not loaded, so about 1.2 GiB less stays free (from the start's memory; not measured at the peak).
 
+## Long conversations
+
+With `CONTEXT=1M` each engine keeps the keys and values of the small model that guesses words ahead in pinned CPU
+memory: 24 GiB a station (26 GiB with `KV_FORMAT=fp8i4`), set aside in about a second at the start, and the engine's
+memory limit grows by 25 GiB (27). On 2026-12-12 each station still had 72 to 74 GiB of CPU memory available after the
+start, and a start took 12 minutes (11 without). GPU memory: 9.4 GiB free at rest, at least 3.6 GiB while a prompt of a
+million tokens is read.
+
+A station that goes on alone reads the conversations under way again. For a long one that takes minutes:
+`K31_DUO_FAILOVER_KEEP=N` (N > 0) has it start from its own cache, less each conversation's last N blocks of 16,384
+tokens. At 512K tokens with N = 3 the answer under way paused for 108 s and then finished on the remaining station.
+
 ## Starting and stopping
 
 | command | what it does |

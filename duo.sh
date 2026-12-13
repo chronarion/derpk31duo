@@ -18,7 +18,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$REPO" || exit 1
 PROFILE=${PROFILE:-duo}
 # (the environment wins over pair.env)
-_env=$(export -p | grep -E '^declare -x (OTHER|OTHER_DIR|LINK_HERE|LINK_OTHER|LINK2_HERE|LINK2_OTHER|ROLE|SERVE_HOST|SERVE_PORT|ALONE|ENGINE_PORT|SSH|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|DUO_TEST_SKEW|DUO_IMAGE_MAX_MB|DUO_IMAGE_FETCH_S)=' || true)
+_env=$(export -p | grep -E '^declare -x (OTHER|OTHER_DIR|LINK_HERE|LINK_OTHER|LINK2_HERE|LINK2_OTHER|ROLE|SERVE_HOST|SERVE_PORT|ALONE|ENGINE_PORT|SSH|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT|DUO_TEST_SKEW|DUO_IMAGE_MAX_MB|DUO_IMAGE_FETCH_S)=' || true)
 [ -f pair.env ] && . ./pair.env
 eval "$_env"
 OTHER=${OTHER:-} OTHER_DIR=${OTHER_DIR:-derpk31duo}
@@ -31,8 +31,9 @@ ALONE=${ALONE:-both}                           # which stations may serve alone:
 ENGINE_PORT=${ENGINE_PORT:-18114}              # and the three above it: the engines' control port, two for meeting
 CTL_PORT=$((ENGINE_PORT + 1)) MEET_PORT=$((ENGINE_PORT + 2))
 NAME=derpk31duo
-# images (VISION=1 in pair.env or the environment; docs/configuration.md, "Images"): both engines get the same setting
-for _v in VISION VISION_GB VISION_IMAGES VISION_PATCHES; do [ -n "${!_v:-}" ] && export "${_v?}"; done
+# images (VISION=1 in pair.env or the environment; docs/configuration.md, "Images"), the context (CONTEXT=1M) and the
+# KV cache's formats (KV_FORMAT, KV_DRAFT; docs/long-context.md): both engines get the same settings
+for _v in VISION VISION_GB VISION_IMAGES VISION_PATCHES CONTEXT KV_FORMAT KV_DRAFT; do [ -n "${!_v:-}" ] && export "${_v?}"; done
 IMG=${IMG:-vllm/vllm-openai:kimi-k31}
 SSH=${SSH:-ssh -o BatchMode=yes -o ConnectTimeout=8}
 STATE=$REPO/state
@@ -91,6 +92,9 @@ station() {     # station LINK-ADDRESS PEER-ADDRESS [SECOND-CABLE'S TWO]: checks
   is_built && echo "ok built" || echo "note not built yet (or the code changed): up builds it"
   echo "fact role $ROLE"
   echo "fact vision $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${VISION:-1}"' 2> /dev/null)"
+  echo "fact context $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${CONTEXT:-256K}"' 2> /dev/null)"
+  echo "fact kv_format $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${KV_FORMAT:-fp8}"' 2> /dev/null)"
+  echo "fact kv_draft $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${KV_DRAFT:-bf16}"' 2> /dev/null)"
   echo "code $(code_hash)"
   echo "image $(docker image inspect -f '{{.Id}}' "$IMG" 2> /dev/null | cut -c8-19)"
 }
@@ -159,6 +163,13 @@ check() {       # every check, on both stations at once, then the two compared; 
   if [ -z "${VISION:-}" ] && [ -n "$fa" ] && [ -n "$fb" ] && [ "$fa" != "$fb" ]; then
     echo "  PROBLEM VISION differs between the stations' config.env ($fa here, $fb there): both engines must run the same. Set VISION in pair.env instead (duo.sh gives both the same)"; bad=1
   fi
+  for _v in context:CONTEXT kv_format:KV_FORMAT kv_draft:KV_DRAFT; do
+    fa=$(fact_of "$a" ${_v%%:*}) fb=$(fact_of "$b" ${_v%%:*})
+    _n=${_v#*:}
+    if [ -z "${!_n:-}" ] && [ -n "$fa" ] && [ -n "$fb" ] && [ "$fa" != "$fb" ]; then
+      echo "  PROBLEM $_n differs between the stations' config.env ($fa here, $fb there): both engines must run the same. Set $_n in pair.env instead (duo.sh gives both the same)"; bad=1
+    fi
+  done
   fa=$(fact_of "$a" cable_mtu) fb=$(fact_of "$b" cable_mtu)
   [ -n "$fa" ] && [ -n "$fb" ] && [ "$fa" != "$fb" ] && echo "  warn the cable's two ends have different MTUs ($fa here, $fb there): set 9000 on both"
   # (a station whose record store holds only part of the experts must not serve alone; ALONE says which may)
@@ -345,7 +356,7 @@ up() {
     local fwd="" kv
     while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(K31_[A-Z0-9_]+|PROFILE|CPUS|MAX_SEQS|MAXLEN|DRAFTS|KV_BYTES)=' \
       | grep -vE '^K31_(DUO_DEV|DUO_GID|LS_DEV2|LS_GID2|LS_VSPLIT_DEV)=')     # (each station's own RDMA port: found there)
-    while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES)=')
+    while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=')
     # (braces: in "cd DIR && CMD &" the shell forks for the whole list, and that fork keeps the ssh session's output
     #  open until the engine's start ends; the other station's start then waited for this one, which waited for ssh)
     there "{ nohup setsid env$fwd ./duo.sh _engine up $(other_role) $LINK_OTHER $LINK_HERE $LINK2_OTHER > /dev/null 2>&1 < /dev/null & } ; sleep 1; echo started" \

@@ -39,7 +39,34 @@ CTL = os.environ.get("K31_DUO_CTL", "")
 GRACE_MS = int(os.environ.get("K31_DUO_GRACE_MS", "5000") or 0)
 WARM_MS = int(os.environ.get("K31_DUO_WARM_MS", "0") or 0)
 LOCK, HOME = "LOCK", "HOME"
+# K31_DUO_FAILOVER_KEEP=N (docs/long-context.md, "Failover"; 0 = off, as before): when the other station is gone (its part
+# of a step did not come in time, or the front says so), the running requests are read again from what the prefix cache
+# kept, not from their first token: the hashes of each running request's last N blocks (every group's: what the forwards
+# still in flight can have written; 3 cover two forwards of up to 8,192 tokens and the tail) leave the cache, the rest
+# stays, and the requests are preempted as vLLM's reset would do. A 512K conversation then reads at most N blocks
+# (16,384 tokens each) and its answer so far again, not 512K tokens. When the stations' inputs differed (or the
+# sampling head's exchange failed), the whole cache is reset as before. Kept blocks are only ever read in HOME, by this
+# station: a new lockstep epoch starts from an empty cache on both stations (watch).
+KEEP = int(os.environ.get("K31_DUO_FAILOVER_KEEP", "0") or 0)
+GONE = ("the other station's part of a step did not come in time", "the other station is gone")
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
+
+
+def keep_tail(sched, tail: int) -> tuple:
+    """Preempt every running request (as reset_prefix_cache(reset_running_requests=True) does) but keep the prefix
+    cache, less the hashes of each running request's last `tail` blocks in every group. -> (requests, blocks dropped)"""
+    km = sched.kv_cache_manager
+    drop = set()
+    for req in list(sched.running):
+        for ids in km.get_block_ids(req.request_id):
+            drop.update(i for i in ids[-tail:] if i)            # (0: the null block)
+    km.evict_blocks(drop)
+    n, ts = 0, time.monotonic()
+    while sched.running:                                        # (reverse order: they come back in FIFO order)
+        sched._preempt_request(sched.running.pop(), ts, drop_stale_output=True)
+        n += 1
+    sched.prev_step_scheduled_req_ids.clear()
+    return n, len(drop)
 
 
 class Machine:
@@ -303,6 +330,15 @@ class Duo:
         self._roll("after_leaving")
         self.ends.clear()
         self._set(HOME)
+        if n and KEEP > 0 and why in GONE:
+            try:
+                k, d = keep_tail(sched, KEEP)
+                _LOG(f"K31_DUO_MODES: HOME after lockstep forward {m.seq}: {why}; {k} running requests are read again "
+                     f"from the prefix cache (K31_DUO_FAILOVER_KEEP={KEEP}: {d} blocks of their tails dropped)")
+                return
+            except Exception as ex:                          # noqa: BLE001  (anything odd: the full reset below)
+                _LOG(f"K31_DUO_MODES: K31_DUO_FAILOVER_KEEP failed ({type(ex).__name__}: {ex}): the whole prefix cache "
+                     "is reset instead")
         _LOG(f"K31_DUO_MODES: HOME after lockstep forward {m.seq}: {why}; {n} running requests are read again")
         if n:
             try:

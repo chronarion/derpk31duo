@@ -62,6 +62,7 @@ import triton.language as tl
 
 from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (_FP8_DTYPE, _FP8_MAX, _USE_FNUZ, _fill_topk, _index_k_insert,
                                                          _ue8m0_scale)
+from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import _mxfp4_k_insert, _mxfp4_quant
 
 from . import dsachain
 
@@ -153,6 +154,87 @@ def _prologue_kernel(k_ptr, k_stride, kn_w_ptr, kn_b_ptr, kn_eps, islot_ptr, num
 
 
 @triton.jit
+def _prologue_fp4_kernel(k_ptr, k_stride, kn_w_ptr, kn_b_ptr, kn_eps, islot_ptr, num_islots, icache_ptr, iblock_size,
+                         iblock_stride, topk_ptr, topk_stride, q_ptr, q_stride0, q_stride1, w_ptr, w_stride, qf_ptr,
+                         qf_stride0, wo_ptr, wo_stride, weight_scale,
+                         kvc_ptr, kvc_stride, kpe_ptr, kpe_stride, mslot_ptr, num_mslots, mcache_ptr, mblock_size,
+                         mblock_stride, mentry_stride,
+                         HEAD_DIM: tl.constexpr, HEADS: tl.constexpr, TOPK: tl.constexpr, TOPK_BLOCK: tl.constexpr,
+                         KV_DIM: tl.constexpr, PE_DIM: tl.constexpr, MLA: tl.constexpr, QUERY: tl.constexpr):
+    """KV_FORMAT=fp8i4 (an MXFP4 indexer cache, vLLM's indexer_kv_dtype mxfp4): _prologue_kernel's grid and jobs, with
+    vLLM's MXFP4 writers (ops/dsa_indexer_mxfp4.py): (t, 0) the key's LayerNorm and MXFP4 insert (_mxfp4_k_insert);
+    (t, 1) and (t, 2) as _prologue_kernel. With QUERY (the grid then has 3 + H columns), (t, 3 + h) head h's query in
+    MXFP4 (_mxfp4_quant: a head's four 32-value blocks are quantized as alone, so the bytes are those of
+    _mxfp4_q_quant_kernel) where the fused decode indexer reads it: in the FP8 query's row of the token, E2M1 bytes of
+    head h at 64 h, its four UE8M0 bytes at 2,048 + 4 h (cutedsl/dsa/index.py fp4_query_views); the head weight takes
+    the weight scale only (the MX scales stay in the scores' MMA). Without QUERY vLLM's own mxfp4_q_quant makes it."""
+    tok = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(1)
+    if pid == 0:
+        _mxfp4_k_insert(tok, k_ptr + tok * k_stride, kn_w_ptr, kn_b_ptr, kn_eps, islot_ptr, num_islots, icache_ptr,
+                        iblock_size, iblock_stride, HEAD_DIM)
+    elif pid == 1:
+        _fill_topk(topk_ptr + tok * topk_stride, TOPK, TOPK_BLOCK)
+    elif pid == 2:
+        if MLA:
+            slot = tl.load(mslot_ptr + tok, mask=tok < num_mslots, other=-1)
+            if slot >= 0:
+                base = (slot // mblock_size) * mblock_stride + (slot % mblock_size) * mentry_stride
+                c = tl.arange(0, KV_DIM)
+                x = tl.load(kvc_ptr + tok * kvc_stride + c).to(tl.float32)
+                tl.store(mcache_ptr + base + c, x.to(tl.float8e4nv))
+                p = tl.arange(0, PE_DIM)
+                y = tl.load(kpe_ptr + tok * kpe_stride + p).to(tl.float32)
+                tl.store(mcache_ptr + base + KV_DIM + p, y.to(tl.float8e4nv))
+    elif QUERY:
+        head = pid - 3
+        offs = tl.arange(0, HEAD_DIM)
+        q = tl.load(q_ptr + tok * q_stride0 + head * q_stride1 + offs).to(tl.float32)
+        packed, ue8m0 = _mxfp4_quant(q, HEAD_DIM)
+        row = qf_ptr + tok * qf_stride0
+        tl.store(row + head * (HEAD_DIM // 2) + tl.arange(0, HEAD_DIM // 2), packed)
+        tl.store(row + HEADS * (HEAD_DIM // 2) + head * (HEAD_DIM // 32) + tl.arange(0, HEAD_DIM // 32), ue8m0)
+        w = tl.load(w_ptr + tok * w_stride + head).to(tl.float32)
+        tl.store(wo_ptr + tok * wo_stride + head, (w * weight_scale).to(tl.bfloat16))
+
+
+def is_fp4(icache) -> bool:
+    """An MXFP4 indexer cache (68 B a token: KV_FORMAT=fp8i4)."""
+    return icache.shape[-1] == 68
+
+
+def _prologue_fp4(index_k, kn_weight, kn_bias, kn_eps, islot, icache, topk_buf, index_q, index_weights, weight_scale,
+                  padded_heads, kv_c_normed=None, k_pe=None, mslot=None, mcache=None, query=True):
+    """prologue() for an MXFP4 indexer cache. query: (the query buffer [T, P, D] uint8 viewed as FP8 with the MXFP4
+    query in its rows, the head weights bf16 [T, P]), read by the fused decode indexer as fp4_query_views does; without
+    query (None, None): the key, the top-k fill and the MLA insert only, vLLM's score() makes the MXFP4 query itself."""
+    T, H, D = index_q.shape
+    assert D == 128 and H == 32 and padded_heads == H, "the MXFP4 query rows hold 32 heads of 128"
+    q_buf = torch.zeros((T, padded_heads, D), dtype=torch.uint8, device=index_q.device) if query else None
+    w_out = torch.empty((T, padded_heads), dtype=torch.bfloat16, device=index_q.device) if query else None
+    u8 = icache.view(torch.uint8)
+    topk = topk_buf.shape[-1]
+    mla = mcache is not None
+    if mla:
+        mc = mcache.view(_FP8_DTYPE)
+        mslot = mslot.flatten()
+        kv_dim, pe_dim = kv_c_normed.shape[1], k_pe.shape[1]
+        margs = (kv_c_normed, kv_c_normed.stride(0), k_pe, k_pe.stride(0), mslot, mslot.shape[0], mc, mc.shape[1],
+                 mc.stride(0), mc.stride(1))
+    else:
+        kv_dim, pe_dim = 16, 16
+        margs = (index_k, 0, index_k, 0, islot, 0, u8.view(_FP8_DTYPE), 1, 0, 0)
+    qa = (q_buf, q_buf.stride(0), w_out, w_out.stride(0)) if query else (u8, 0, index_weights, 0)
+    _prologue_fp4_kernel[(T, 3 + (H if query else 0))](
+        index_k, index_k.stride(0), kn_weight, kn_bias, kn_eps, islot, islot.shape[0], u8, u8.shape[1], u8.stride(0),
+        topk_buf, topk_buf.stride(0), index_q, index_q.stride(0), index_q.stride(1), index_weights,
+        index_weights.stride(0), *qa, weight_scale, *margs,
+        HEAD_DIM=D, HEADS=H, TOPK=topk, TOPK_BLOCK=min(1024, triton.next_power_of_2(topk)), KV_DIM=kv_dim,
+        PE_DIM=pe_dim, MLA=mla, QUERY=query, num_warps=1)
+    return (q_buf.view(_FP8_DTYPE), w_out) if query else (None, None)
+
+
+@triton.jit
 def _qpad_kernel(cat_ptr, cat_s0, cat_s1, pe_ptr, pe_s0, pe_s1, out_ptr, out_s0, out_s1, NH,
                  L: tl.constexpr, R: tl.constexpr, FP8_MAX: tl.constexpr):
     """Grid (T, padded heads): head h < NH = FP8 of [mqa_q_cat[t, h, :L] | q_pe[t, h, :R]] (scale 1, vLLM's clamp
@@ -206,6 +288,9 @@ def prologue(index_k, kn_weight, kn_bias, kn_eps, islot, icache, topk_buf, index
     T, H, D = index_q.shape
     assert index_k.shape == (T, D) and index_weights.shape == (T, H) and T > 0
     assert index_k.stride(-1) == 1 and index_q.stride(-1) == 1 and triton.next_power_of_2(D) == D
+    if is_fp4(icache):                                     # KV_FORMAT=fp8i4
+        return _prologue_fp4(index_k, kn_weight, kn_bias, kn_eps, islot, icache, topk_buf, index_q, index_weights,
+                             weight_scale, padded_heads, kv_c_normed, k_pe, mslot, mcache, query=True)
     assert icache.dim() == 3 and icache.shape[-1] == D + 4
     alloc = torch.empty if padded_heads == H else torch.zeros
     q_fp8 = alloc((T, padded_heads, D), dtype=_FP8_DTYPE, device=index_q.device)
@@ -288,10 +373,11 @@ def _why_not(attn) -> str | None:
         (ix is not None and w.is_sparse and not getattr(w, "skip_topk", False), "no indexer"),
         (not getattr(w, "dcp_q_replicate", False), "DCP query replication"),
         (w.g_proj is not None, "no output gate"),
-        (ix is not None and ix.use_fused_k_insert and not ix.use_fp4_cache and not ix.use_pcp
+        (ix is not None and ix.use_fused_k_insert and not ix.use_pcp
          and ix.dcp_world_size == 1 and not ix.shardq_layer_name and ix.index_rope_dim == 0
-         and isinstance(ix.k_index_norm, KimiK3DSAIndexerKNorm) and ix.topk_indices_buffer is not None,
-         "indexer variant (FP4 keys, PCP, DCP, ShardQ or rope)"),
+         and isinstance(ix.k_index_norm, KimiK3DSAIndexerKNorm) and ix.topk_indices_buffer is not None
+         and (not ix.use_fp4_cache or (ix.index_head_dim == 128 and ix.index_num_heads == 32)),
+         "indexer variant (PCP, DCP, ShardQ, rope, or MXFP4 keys of another shape)"),
         (mqa_logits_use_mx_scales(), "not SM100 (fp32 MQA weights)"),
         (L is not None and L.kv_cache_dtype == "fp8", "KV cache dtype not fp8"),
         (L is not None and float(L._k_scale_float) == 1.0 and float(L._q_scale_float) == 1.0
@@ -787,7 +873,8 @@ def _snapshot(w, T, imeta, mslot):
             if kind == "i":
                 blk = u8[s // bs].reshape(-1)
                 o = s % bs
-                out.append(torch.cat([blk[o * D:(o + 1) * D], blk[bs * D + o * 4:bs * D + o * 4 + 4]]).clone())
+                d = D // 2 if is_fp4(u8) else D                # (MXFP4: E2M1 bytes, then 4 UE8M0 bytes a token)
+                out.append(torch.cat([blk[o * d:(o + 1) * d], blk[bs * d + o * 4:bs * d + o * 4 + 4]]).clone())
             else:
                 out.append(mc[s // mc.shape[1], s % mc.shape[1]].clone())
     return out

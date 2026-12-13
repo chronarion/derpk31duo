@@ -131,8 +131,9 @@ class Chain:
         self.g8 = g8[0] if g8 is not None and g8[0].N == HEADS * V and g8[0].spw == 4 else None
         self.g_parts: dict = {}
         self.wa, self.wg = None, {}                        # part W: qkv_a's rows, g_proj's by (first head, heads)
-        self.wq8 = None                                    # part X: wq's
-        if "X" in PARTS and wq is not None:
+        self.wq8 = None                                    # part X: wq's (not with MXFP4 index keys, KV_FORMAT=fp8i4:
+        # csrc/dsaq.cu writes the FP8 key and query; dsa_fused.prologue writes the MXFP4 ones)
+        if "X" in PARTS and wq is not None and not getattr(ix, "use_fp4_cache", False):
             from . import w8i
             self.wq8 = w8i.I8W(wq, 4)
             ix.wq_index._k31_bf16 = None                   # (its BF16 copy has done its work)
@@ -410,7 +411,7 @@ def warm(c: Chain, shapes) -> None:
                   torch.ones((T, HEADS * V), dtype=torch.bfloat16, device=dev))
         if "Q" in PARTS and few:
             query(c, p, none)
-        if "X" in PARTS and few:
+        if "X" in PARTS and few and c.wq8 is not None:
             dsaq.index(c.wq8, p, kk, c.w.q_a_layernorm.weight, c.nw, c.nb, c.ik8, none, c.eps_q, c.eps_k)
         nd = c.prepare_node(T) if "R" in PARTS and few else None
         if nd is not None:

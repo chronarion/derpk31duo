@@ -190,5 +190,72 @@ t = d.state()["tally"]
 check("... and the next epoch's add to the lockstep's", t == {"lockstep": [1, 0, 0, 0, 3],
                                                               "after_leaving": [2, 0, 93, 0, 0]}, f"({t})")
 
+# K31_DUO_FAILOVER_KEEP=N: a lost station keeps the prefix cache less each running request's last N blocks per group;
+# inputs that differ (and the sampling head's failure) still reset everything; anything odd falls back to the reset
+class Km:
+    def __init__(self, blocks):
+        self.blocks, self.evicted = blocks, []
+
+    def get_block_ids(self, rid):
+        return self.blocks[rid]
+
+    def evict_blocks(self, ids):
+        self.evicted.append(set(ids))
+
+
+class KSched(Sched):
+    def __init__(self, running, blocks):
+        super().__init__([type("R", (), {"request_id": r})() for r in running])
+        self.kv_cache_manager, self.preempted, self.prev_step_scheduled_req_ids = Km(blocks), [], {"x"}
+
+    def _preempt_request(self, req, ts, drop_stale_output=False):
+        self.preempted.append((req.request_id, drop_stale_output))
+
+
+blocks = {"a": ([1, 2, 3, 4, 5], [0, 0, 0, 6, 7, 8]), "b": ([9, 10], [0, 11])}
+for name, word, keep in (("a receive that gave up", 0, True), ("a send that gave up", 3, True),
+                         ("inputs that differ", 1, False)):
+    duomode.KEEP = 3
+    d, ls, vs = engine()
+    s = KSched(["a", "b"], blocks)
+    d.epoch(1, 10)
+    run(d, 5)
+    ls.status[word] += 1
+    d.watch(s)
+    if keep:
+        check(f"K31_DUO_FAILOVER_KEEP=3, {name}: HOME, the cache kept less the last 3 blocks of each running request in "
+              "every group, both preempted (newest first, stale output dropped), no reset",
+              d.m.mode == duomode.HOME and s.resets == [] and s.kv_cache_manager.evicted == [{3, 4, 5, 6, 7, 8, 9, 10, 11}]
+              and s.preempted == [("b", True), ("a", True)] and s.running == [] and not s.prev_step_scheduled_req_ids,
+              f"({s.kv_cache_manager.evicted}, {s.preempted}, {s.resets})")
+    else:
+        check(f"K31_DUO_FAILOVER_KEEP=3, {name}: the whole cache reset as before", d.m.mode == duomode.HOME
+              and s.resets == [True] and s.kv_cache_manager.evicted == [] and s.preempted == [], f"({s.resets})")
+d, ls, vs = engine()
+s = KSched(["a"], blocks)
+d.epoch(1, 10)
+run(d, 2)
+d.m.want_home = True
+d.watch(s)
+check("K31_DUO_FAILOVER_KEEP=3, the front's word that the other station is gone: kept", s.resets == []
+      and s.preempted == [("a", True)])
+d, ls, vs = engine()
+s = KSched(["a"], blocks)
+s.kv_cache_manager.get_block_ids = None                   # (something odd: the full reset)
+d.epoch(1, 10)
+run(d, 2)
+ls.status[0] += 1
+d.watch(s)
+check("K31_DUO_FAILOVER_KEEP=3 that fails: the whole cache reset instead", s.resets == [True] and d.m.mode == duomode.HOME)
+d, ls, vs = engine()
+s = KSched(["a"], blocks)
+d.epoch(1, 10)
+run(d, 2)
+d.m.want_epoch = (2, 50)
+d.watch(s)
+check("K31_DUO_FAILOVER_KEEP=3, a new epoch asked inside the lockstep: the whole cache reset (not a lost station)",
+      s.resets == [True])
+duomode.KEEP = 0
+
 print("DUOMODE: ALL PASS" if not fails else f"DUOMODE: {fails} FAILED")
 sys.exit(1 if fails else 0)

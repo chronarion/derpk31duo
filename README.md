@@ -31,15 +31,18 @@ than 1.1's 6,251 / 6,128. The experts being read in take 0.7 GiB more of each st
 GiB stay free at rest, against 11.5); the room for keys and values is unchanged. With eight long prompts read at once,
 at least 4.6 GiB stayed free.
 
-The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README). Both KLD columns come from
-derpk31pro's KLD harness with the same texts and prompts, on 2026-12-12: one of the two stations alone with derpk31pro
-1.9, and both stations with derpk31duo 1.2. The two-station numbers are 1.2's release panel's, of 2026-12-12, with
-images on: lil-bench through the service (30-second cells at temperature 1, the mean of two runs; prompts timed to
-their first token, read right after the start), GPQA Diamond at the model card's settings with 8 questions at a time.
-Failover capacity, from 1.0's panel (2026-12-11): after one station's engine was stopped, the other one alone answered
-at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the
-experts from its drive as they were needed; this is not a one-station comparison, and the KLD was not measured while
-alone.
+These are 1.2's numbers: 1.3 keeps 1.2's default and adds options for [long
+conversations](#long-conversations-up-to-1m-tokens). 1.3's release panel (2026-12-12) found the default as 1.2's: KLD
+0.0337 while writing answers and 0.0385 over the six long texts, 145 tokens per second for one conversation and 518 for
+eight at once. The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README). Both KLD
+columns come from derpk31pro's KLD harness with the same texts and prompts, on
+2026-12-12: one of the two stations alone with derpk31pro 1.9, and both stations with derpk31duo 1.2. The two-station
+numbers are 1.2's release panel's, of 2026-12-12, with images on: lil-bench through the service (30-second cells at
+temperature 1, the mean of two runs; prompts timed to their first token, read right after the start), GPQA Diamond at
+the model card's settings with 8 questions at a time. Failover capacity, from 1.0's panel (2026-12-11): after one
+station's engine was stopped, the other one alone answered at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 /
+8 conversations, reading the stopped station's half of the experts from its drive as they were needed; this is not a
+one-station comparison, and the KLD was not measured while alone.
 
 Older one-station KLD readings, from other trees: 0.0452 for `default` and 0.0896 for `fast` in derpk31pro 1.8's README
 (its own harness, 2026-11-21); 0.041 and 0.071-0.073 with this harness on 2026-12-09.
@@ -116,6 +119,39 @@ come as fast with images on as without (on 2026-12-11 the same three answers too
 vision tower and the images waiting for their step used 1.32 GiB a station, out of 2 GiB set aside from the room for
 keys and values (469,099 tokens of room instead of 524,288). `VISION=0` in `pair.env` turns images off and gives that room back
 ([the settings](docs/configuration.md#images-vision-on-by-default)).
+
+## Long conversations (up to 1M tokens)
+
+By default a conversation can hold up to 262,144 tokens. `CONTEXT=1M` in `pair.env` raises that to 1,048,576, the
+model's own limit. The keys and values of the small model that guesses words ahead then stay in each station's CPU
+memory, where the GPU reads them in place: the engine takes 25 GiB more of each station's CPU memory, and GPU memory
+has room for one conversation of a million tokens beside shorter ones. Nothing else changes, and without `CONTEXT=1M`
+everything is as in 1.2.
+
+| with `CONTEXT=1M`, one conversation | 256K tokens | 512K tokens | 1M tokens |
+|---|---|---|---|
+| codes hidden at 10%, 50% and 90% of the prompt, found | 3 of 3 | 3 of 3 | 3 of 3 |
+| reading the prompt, tokens per second (time to the first token) | 5,690 (43 s) | 5,134 (101 s) | 3,639 (284 s) |
+| answering, against a short conversation | 94% | 88% | 78% |
+
+On ordinary text that is about 133 / 125 / 110 tokens per second (141 short); the needle test's own text answered
+faster because its filler is easy to guess ahead. The distance from the official model does not change with it: KLD
+0.0342 while writing answers and 0.0377 over the six long texts, against 0.0346 and 0.0377 without it. GPU memory: 9.4
+GiB stay free at rest (10.8 without), and at least 3.6 GiB while a prompt of a million tokens is read. If a station
+fails in the middle of a long answer, the other one finishes it after reading the conversation again: at 512K tokens,
+with `K31_DUO_FAILOVER_KEEP=3` (which keeps most of the conversation in its cache for that), the answer paused for 108
+s.
+
+Two more options trade a little for room in GPU memory. `KV_FORMAT=fp8i4` keeps the keys that choose what the attention
+reads in 4 bits: 9% more room for keys and values, KLD 0.0343 and 0.0386, answers about 3% slower at short context and
+about 4% faster at a million tokens (46.2 against 44.5 steps a second, the same text), where that prompt was read in
+263 s. `KV_DRAFT=fp8` keeps the keys and values of the small model that guesses words ahead in 8 bits: room for 2.18
+conversations of 262,144 tokens instead of 1.79, at the same speed (one conversation and eight). Keeping the
+attention's own keys and values in 4 bits is not offered.
+
+Measured on 2026-12-12 on both stations with derpk31duo 1.3's engine, images on: a needle test and answers of 1,024
+tokens through the service (the answering row compares steps a second with a short conversation's 57.4), lil-bench at
+short context, and the KLD with derpk31pro's harness, as for the tables above.
 
 ## How it works
 
@@ -194,6 +230,10 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_LS_DECODE_BETWEEN` | 16 | steps of answers between two pieces of a prompt |
 | `MAX_SEQS` | 8 | conversations at once |
 | `VISION` | 1 | images in requests; `0`: text only, with 524,288 tokens of room for keys and values instead of 469,099 |
+| `CONTEXT` | unset: 262,144 | `1M`: conversations of up to 1,048,576 tokens; 25 GiB more of each station's CPU memory |
+| `KV_FORMAT` | `fp8` | `fp8i4`: the keys that choose what the attention reads in 4 bits, 9% more room for keys and values |
+| `KV_DRAFT` | `bf16` | `fp8`: the keys and values of the small model that guesses words ahead in 8 bits, half their room; at the same speed (2026-12-12: 57.3 steps a second with one conversation against 57.5, 238.4 with eight against 238.9) |
+| `K31_DUO_FAILOVER_KEEP` | 0 | N > 0: a station going on alone reads the conversations under way again from its cache, less each one's last N blocks of 16,384 tokens |
 
 </details>
 

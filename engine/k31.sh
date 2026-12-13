@@ -13,7 +13,7 @@ REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile for the variables in this list (snapshot
 # before sourcing, re-applied after); any other variable that config.env or the profile sets beats the environment
 # (`k31.sh port` prints where a server would listen)
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 [ -f "$REPO/config.local.env" ] && . "$REPO/config.local.env"     # (one station's own settings, after the shared ones)
 PROFILE=${2:-default}
@@ -110,6 +110,68 @@ NAME=${NAME:-derpk31pro}
 # where this script itself reaches the server: HOST, unless it listens everywhere
 case "${HOST:-}" in ""|0.0.0.0|127.0.0.1) HERE=127.0.0.1;; *) HERE=$HOST;; esac
 MAXLEN=${MAXLEN:-65536}
+# CONTEXT (docs/long-context.md): the longest conversation. Unset or 256K: MAXLEN as the profile has it (262,144). 1M:
+# MAXLEN 1,048,576 (the model's own limit; a MAXLEN given in the environment still wins) and the drafter's keys and
+# values in host memory (K31_DRAFT_KV_HOST=1, k31_engine/draftkv.py): a KV block on the GPU then holds the DSA layers'
+# pages only (16,992 of a token's 37,472 bytes), so one such conversation fits in the KV memory the profiles give.
+# KV_FORMAT: how the DSA layers' keys are kept. fp8 (the default, as before): the latent with its rope part in FP8
+# (576 B a token and layer) and the index key in FP8 with a scale (132 B).
+case "${CONTEXT:-}" in
+  ""|256K|256k) ;;
+  1M|1m)
+    [[ "$_caller" == *"declare -x MAXLEN="* ]] || MAXLEN=1048576
+    export K31_DRAFT_KV_HOST=${K31_DRAFT_KV_HOST:-1} ;;
+  *) echo "CONTEXT=$CONTEXT: 256K (the default) or 1M"; exit 1 ;;
+esac
+# fp8i4: the index keys in MXFP4 (68 B a token and layer: vLLM's indexer_kv_dtype mxfp4; the engine's own prologue
+# writes them, k31_engine/dsa_fused.py), the latent as fp8.
+KV_FORMAT=${KV_FORMAT:-fp8}
+ATTN_ARGS=()
+case "$KV_FORMAT" in
+  fp8) ;;
+  fp8i4) ATTN_ARGS=(--attention-config '{"indexer_kv_dtype":"mxfp4"}') ;;
+  fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not offered; fp8 (the default) and fp8i4 are"; exit 1 ;;
+  *) echo "KV_FORMAT=$KV_FORMAT: fp8 (the default) or fp8i4"; exit 1 ;;
+esac
+# KV_DRAFT (docs/long-context.md, "The drafter's keys and values"): the DSpark drafter's keys and values. bf16 (the
+# default, as before: vLLM's choice for a GQA drafter beside this model's sparse attention); fp8: in FP8 (per-tensor
+# scale 1, the speculative config's kv_cache_dtype), half the bytes (5 layers x 2,048 B a token). The drafter only
+# proposes tokens that the model then checks, so the answers' distribution cannot change; how often its guesses are
+# taken can.
+KV_DRAFT=${KV_DRAFT:-bf16}
+case "$KV_DRAFT" in
+  bf16|fp8) ;;
+  *) echo "KV_DRAFT=$KV_DRAFT: bf16 (the default) or fp8"; exit 1 ;;
+esac
+# kv_layout BYTES: the KV cache's layout in BYTES of GPU memory, as vLLM plans it (k31_engine/draftkv.py's docstring;
+# the drafter's pages by KV_DRAFT):
+# "BLOCK_TOKENS ROW_BYTES BLOCKS KDA_BLOCKS FIT_TOKENS DRAFT_HOST_BYTES". A block of BLOCK_TOKENS tokens (16,384; 8,192
+# with BF16 latents) holds the 24 DSA layers' pages (latent and index key) and, unless K31_DRAFT_KV_HOST=1, the
+# drafter's (5 layers x 4,096 B); a conversation's KDA states (69 x 6,807,552 B) take 3 blocks a group, the groups as
+# few as fit in a block (vLLM's own grouping where the drafter's pages are in the block: one group). FIT_TOKENS: the
+# longest request that fits beside the block vLLM keeps back, in whole blocks; DRAFT_HOST_BYTES: the host memory the
+# drafter's pages take with K31_DRAFT_KV_HOST=1 (0 otherwise)
+kv_layout() {
+  python3 -I - "$1" "$KV_FORMAT" "${K31_DRAFT_KV_HOST:-0}" "$([ -n "${DRAFTS:-}" ] && [ -n "${DRAFT:-}" ] && echo 1)" "$KV_DRAFT" <<'PYEOF'
+import math, sys
+b, fmt, host, draft = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
+dbytes = 2048 if sys.argv[5] == "fp8" else 4096   # (a drafter layer's keys and values a token: 16 heads x 64 x 2)
+mla, idx = {"fp8": (576, 132), "fp8i4": (576, 68), "fp4": (352, 68), "bf16": (1152, 132)}[fmt]
+dsa = 24 * (mla + idx)
+states = 23 * 6807552                       # (vLLM's packed_dsa_block_size: a block row fits 23 KDA states)
+bt = 64 * (1 << (math.ceil(states / (64 * dsa)) - 1).bit_length())
+dr = 5 * dbytes if draft else 0
+row = bt * (dsa + (0 if host else dr))
+# the KDA states in as few groups as fit in a block (vLLM's count where the drafter shares the block; draftkv's with
+# K31_DRAFT_KV_HOST=1); without a drafter vLLM splits them by the 24-layer pattern (at least 3 groups)
+groups = math.ceil(69 / max(row // 6807552, 1))
+if not host and not draft:
+    groups = max(groups, 3)
+blocks = int(b // (row * 1.001))           # (vLLM rounds a block up to its pages' alignment: 0.03% today)
+fit = max(blocks - 1 - 3 * groups, 0) * bt
+print(bt, row, blocks, 3 * groups, fit, blocks * bt * dr if host else 0)
+PYEOF
+}
 # VISION=1 (off by default here; profiles/duo.env turns it on; docs/configuration.md "Images"): images in prompts. The vision tower and its projector (168
 # tensors, 0.83 GiB, already in the stripped checkpoint) are loaded and vLLM's own image path runs: the API server
 # reads and resizes each image, the encoder runs on the GB300 before the step that reads the image's tokens, and every
@@ -130,9 +192,14 @@ case "$VISION" in
       KV_BYTES=$(( KV_BYTES - (VISION_GB << 30) ))
       [ "$KV_BYTES" -ge $((4 << 30)) ] || { echo "VISION_GB=$VISION_GB leaves $((KV_BYTES >> 20)) MiB of KV_BYTES: too little"; exit 1; }
       # one request of MAXLEN tokens must still fit (16 GiB hold 262,144 tokens with the profiles' drafter): MAXLEN
-      # shrinks to what the rest holds, in whole 16,384-token blocks
-      _fit=$(( (KV_BYTES >> 20) * 16 / 16384 * 16384 ))
-      [ "$MAXLEN" -gt "$_fit" ] && MAXLEN=$_fit
+      # shrinks to what the rest holds, in whole 16,384-token blocks (CONTEXT=1M or another KV_FORMAT: by the layout,
+      # kv_layout; CONTEXT=1M then stops below instead, with the KV_BYTES it needs)
+      if [ "${K31_DRAFT_KV_HOST:-0}" = 1 ] || [ "$KV_FORMAT" != fp8 ]; then
+        _fit=$(kv_layout "$KV_BYTES" | cut -d' ' -f5)
+      else
+        _fit=$(( (KV_BYTES >> 20) * 16 / 16384 * 16384 ))
+      fi
+      [ "$MAXLEN" -gt "$_fit" ] && [ "${CONTEXT:-}" != 1M ] && [ "${CONTEXT:-}" != 1m ] && MAXLEN=$_fit
     fi
     VISION_ARGS=(--limit-mm-per-prompt "{\"image\":$VISION_IMAGES}")
     # the vision tower and its projector stay in BF16, as the checkpoint has them: the online FP8 of the other linear
@@ -147,7 +214,25 @@ print(json.dumps(c, separators=(",", ":")))' "${QUANT_CONFIG:-}") || { echo "QUA
     fi ;;
   *) echo "VISION=$VISION: 1 (images in prompts) or 0 (text only, the default)"; exit 1 ;;
 esac
+# CONTEXT=1M: one request of MAXLEN tokens must fit in KV_BYTES (what images leave of it) under this layout; else stop
+# and say how much it needs (MAXLEN does not shrink: that would not be the context asked for)
+if [ -n "${KV_BYTES:-}" ] && { [ "${CONTEXT:-}" = 1M ] || [ "${CONTEXT:-}" = 1m ]; }; then
+  read -r _bt _row _nb _kda _fit _dh <<< "$(kv_layout "$KV_BYTES")"
+  if [ "$_fit" -lt "$MAXLEN" ]; then
+    _vgb=0; [ "$VISION" = 1 ] && _vgb=$VISION_GB
+    _need=$(( ((MAXLEN + _bt - 1) / _bt + _kda + 2) * _row ))
+    _gib=$(( (_need + (1 << 30) - 1) >> 30 ))
+    if [[ "$_caller" == *"declare -x KV_BYTES="* ]]; then     # (KV_BYTES given: refused, with the size that fits)
+      echo "CONTEXT=1M: a request of $MAXLEN tokens needs $_need bytes of KV memory with KV_FORMAT=$KV_FORMAT ($(( (MAXLEN + _bt - 1) / _bt )) blocks of $_bt tokens, $_kda for its KDA states, 2 kept back; $_row B a block), and KV_BYTES leaves $KV_BYTES$([ "$_vgb" -gt 0 ] && echo " beside the images' $_vgb GiB"): set KV_BYTES=$(((_gib + _vgb) << 30)) ($((_gib + _vgb)) GiB), or a smaller KV_FORMAT"
+      exit 1
+    fi
+    # (the profile's KV_BYTES: raised to what one such request needs; the GPU memory comes from the headroom)
+    _was=$(( KV_BYTES >> 30 )); KV_BYTES=$(( _gib << 30 ))
+    CONTEXT_NOTE="CONTEXT=1M: KV_BYTES raised from the profile's $((_was + _vgb)) GiB to $((_gib + _vgb)) GiB$([ "$_vgb" -gt 0 ] && echo " ($_gib GiB beside the images' $_vgb)"), what one request of $MAXLEN tokens needs with KV_FORMAT=$KV_FORMAT; that much less GPU memory stays free"
+  fi
+fi
 log() { echo "[k31 $(date +%T)] $*"; }
+[ -n "${CONTEXT_NOTE:-}" ] && [ "${1:-}" = up ] && log "$CONTEXT_NOTE"
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
 # read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
@@ -257,6 +342,7 @@ up() {
     [ $_n -lt $_m ] && _by="${_by%\[*}[$_n,$_m,$_k]"
     SPEC_EXTRA="${SPEC_EXTRA:+$SPEC_EXTRA,}\"num_speculative_tokens_per_batch_size\":[$_by]"
   fi
+  [ "$KV_DRAFT" = fp8 ] && SPEC_EXTRA="${SPEC_EXTRA:+$SPEC_EXTRA,}\"kv_cache_dtype\":\"fp8\""
   [ -n "${DRAFTS:-}" ] && SPEC_ARGS=(--speculative-config "{\"model\":\"/draft\",\"num_speculative_tokens\":$DRAFTS,\"method\":\"dspark\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\"${DRAFT_REJECT:+,\"rejection_sample_method\":\"$DRAFT_REJECT\"}${SPEC_EXTRA:+,$SPEC_EXTRA}}")
   # KDA_RECOVER (since 1.7 on by default): vLLM's RecoverSSM path for the linear-attention (KDA) layers
   # (--use-replayssm). A running conversation keeps one saved state instead of one per draft position: each decode
@@ -349,6 +435,25 @@ up() {
   if [ -n "${MEM_LIMIT:-}" ]; then
     _lim=$(mem_bytes "$MEM_LIMIT") || { log "MEM_LIMIT=$MEM_LIMIT: not a memory size (420g, 430000m, ...)"; return 1; }
   fi
+  # K31_DRAFT_KV_HOST=1 (CONTEXT=1M): the drafter's pages in pinned host memory (kv_layout's last number). The engine's
+  # memory limit grows by that much before the KV store in host memory is sized (an automatic store then gets less), and
+  # the host must keep 20 GiB beside the limit without the store
+  if [ "${K31_DRAFT_KV_HOST:-0}" = 1 ] && [ -n "${KV_BYTES:-}" ]; then
+    _dh=$(kv_layout "$KV_BYTES" | cut -d' ' -f6)
+    if [ "${_dh:-0}" -gt 0 ]; then
+      _dg=$(( (_dh + (1 << 30) - 1) >> 30 ))
+      if [ $_lim -gt 0 ]; then
+        _lim=$(( _lim + (_dg << 30) ))
+        if [ $_total -gt 0 ] && [ $(( _lim + (20 << 30) )) -gt $_total ]; then
+          log "K31_DRAFT_KV_HOST=1: the drafter's keys and values need $_dg GiB of host memory beside the engine's limit (MEM_LIMIT $MEM_LIMIT), more than this host's $((_total >> 30)) GiB leave with 20 GiB to spare: lower MEM_LIMIT or KV_BYTES"
+          return 1
+        fi
+        if [ $((_lim % (1 << 30))) = 0 ]; then MEM_LIMIT=$((_lim >> 30))g; else MEM_LIMIT=$_lim; fi
+        ENGINE_MEM=$MEM_LIMIT
+      fi
+      log "the drafter's keys and values in host memory (K31_DRAFT_KV_HOST=1): $_dg GiB pinned$([ -n "$ENGINE_MEM" ] && echo "; the engine's memory limit $ENGINE_MEM before the KV store")"
+    fi
+  fi
   unset K31_KV_HOST K31_KV_HOST_GB K31_KV_HOST_AUTO
   _kv=${KV_HOST_GB-auto}
   case "$_kv" in
@@ -436,7 +541,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     --max-model-len $MAXLEN --max-num-seqs ${MAX_SEQS:-4} --max-num-batched-tokens ${MAX_BATCHED:-2048} \
     --disable-flashinfer-autotune ${EAGER:+--enforce-eager} ${K31_LOAD_STRATEGY:+--safetensors-load-strategy $K31_LOAD_STRATEGY} "${SPEC_ARGS[@]}" "${RECOVER_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
     ${CAPTURE_SIZES:+--cudagraph-capture-sizes ${CAPTURE_SIZES//,/ }} \
-    "${KV_ARGS[@]}" \
+    "${KV_ARGS[@]}" "${ATTN_ARGS[@]}" \
     "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
     --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \
     --host ${HOST:-127.0.0.1} --port $PORT ${SERVE_EXTRA:+"$SERVE_EXTRA_FLAG"} ${SERVE_EXTRA:+"$SERVE_EXTRA"} >/dev/null || return 1

@@ -111,7 +111,9 @@ def _static(ctx):
                    f"heads, up to {a.q} tokens, {blocks} blocks)")
     else:
         _say("off:" + why, f"vLLM's kernels ({why})")
-    _S["static"] = {key: (ctx, a)}
+    # (one entry per context, kept: each group of KDA layers has its own context, and a CUDA graph that captured a commit
+    # reads its arguments' tensors at every replay; K31_DRAFT_KV_HOST puts the 69 KDA layers in 2 groups)
+    _S["static"][key] = (ctx, a)
     return a
 
 

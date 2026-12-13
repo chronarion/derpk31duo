@@ -4291,6 +4291,17 @@ if os.environ.get("K31_KV_HOST", "0") == "1":
     for _name, _fn in _kvtier.patches().items():
         _prev = PATCHES.get(_name)
         PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
+# K31_DRAFT_KV_HOST=1 (draftkv.py; k31.sh's CONTEXT=1M turns it on): the drafter's keys and values in pinned host memory,
+# read in place over C2C; a KV block on the GPU then holds the DSA layers' pages only. Needs K31_DRAFT_FULL_KV=1 (the
+# drafter's layers share the MLA layers' block table). Its patches run after an existing entry.
+if os.environ.get("K31_DRAFT_KV_HOST", "0") == "1":
+    if not DRAFT_FULL_KV:
+        raise RuntimeError("K31_DRAFT_KV_HOST=1 needs K31_DRAFT_FULL_KV=1 (the profiles' setting): the drafter's layers "
+                           "share the MLA layers' blocks, and only their pages move to host memory")
+    from . import draftkv as _draftkv
+    for _name, _fn in _draftkv.patches().items():
+        _prev = PATCHES.get(_name)
+        PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
 # K31_SSM_CHECK=1 (test servers only, ssmcheck.py): with --use-replayssm, the KDA states the commit writes are checked
 # against per-row slots from vLLM's native kernel for a few layers. Its patches run after an existing entry.
 if os.environ.get("K31_SSM_CHECK", "0") == "1":
