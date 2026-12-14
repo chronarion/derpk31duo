@@ -38,6 +38,17 @@ class XRecvNArgs(ctypes.Structure):
                 ("stamp_mask", U32), ("seq_col", I32), ("n_ranks", I32), ("me", I32)]
 
 
+class GatherArgsN(ctypes.Structure):
+    """duo/duok.cu GatherArgsN (200 bytes): multi-peer variable-width BF16 column gather."""
+    _fields_ = [("peers", V * DUO_MAX_PEERS), ("own", V), ("owner_p", V), ("out", V), ("status", V), ("seq_ctr", V),
+                ("seq", U64), ("my_owner", U64), ("timeout_ns", U64),
+                ("col0", I32 * (DUO_MAX_PEERS + 1)), ("cols", I32 * (DUO_MAX_PEERS + 1)),
+                ("T", I32), ("H_total", I32), ("n_ranks", I32), ("me", I32)]
+
+
+assert ctypes.sizeof(GatherArgsN) == 200, "duok.cu GatherArgsN is 200 bytes"
+
+
 def make_chan2(dests: list, bell: int, ring: int = 0, part: int = 0) -> Chan2:
     """Build a Chan2 from 1..DUO_MAX_PEERS Dest objects."""
     if not 1 <= len(dests) <= DUO_MAX_PEERS:
@@ -189,6 +200,14 @@ def _load(dirname: str):
                                f"{ctypes.sizeof(XRecvNArgs)} here: rebuild duo/build.sh")
         dk.duok_x_recv_n.argtypes = [V, ctypes.POINTER(XRecvNArgs)]
         dk.duok_x_recv_n.restype = I32
+    if hasattr(dk, "duok_x_gather_n"):
+        dk.duok_gather_args_n_size.argtypes = []
+        dk.duok_gather_args_n_size.restype = I32
+        if dk.duok_gather_args_n_size() != ctypes.sizeof(GatherArgsN):
+            raise RuntimeError(f"{dirname}/libduok.so: GatherArgsN takes {dk.duok_gather_args_n_size()} bytes there, "
+                               f"{ctypes.sizeof(GatherArgsN)} here: rebuild duo/build.sh")
+        dk.duok_x_gather_n.argtypes = [V, ctypes.POINTER(GatherArgsN)]
+        dk.duok_x_gather_n.restype = I32
     return lk, dk
 
 

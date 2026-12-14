@@ -304,12 +304,12 @@ def check_nway_guards(n_ranks: int, env=None) -> None:
         return
     src = os.environ if env is None else env
     bad = []
-    if src.get("K31_LS_KDA_HEADS", "0") == "1" or (env is None and KDA_HEADS):
-        bad.append("K31_LS_KDA_HEADS=1")
-    if src.get("K31_DSA_CHAIN_HEADS", "0") == "1":
-        bad.append("K31_DSA_CHAIN_HEADS=1")
     if src.get("K31_LS_VSPLIT", "0") == "1":
         bad.append("K31_LS_VSPLIT=1")
+    if src.get("K31_LS_MLP0", "0") == "1":
+        bad.append("K31_LS_MLP0=1")
+    if src.get("K31_LS_DRAFT_MLP", "0") == "1":
+        bad.append("K31_LS_DRAFT_MLP=1")
     prs = (src.get("K31_PROMPT_ROWS_SPLIT", "0") or "0").strip().lower()
     if prs not in ("", "0", "false", "off", "none"):
         bad.append(f"K31_PROMPT_ROWS_SPLIT={src.get('K31_PROMPT_ROWS_SPLIT')}")
@@ -492,6 +492,8 @@ class LockStep:
         self.dk = lnk.dk
         if self.n_ranks > 2 and not hasattr(self.dk, "duok_x_recv_n"):
             raise RuntimeError("libduok.so lacks duok_x_recv_n: rebuild duo/build.sh for N > 2")
+        if self.n_ranks > 2 and KDA_HEADS and not hasattr(self.dk, "duok_x_gather_n"):
+            raise RuntimeError("libduok.so lacks duok_x_gather_n: rebuild duo/build.sh for N > 2")
         self.layers = sorted(int(L) for L in layers)
         self.j = {L: i for i, L in enumerate(self.layers)}
         self.own = build_owners(self.layers, split=self.split, n_ranks=self.n_ranks)
@@ -514,6 +516,13 @@ class LockStep:
             (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0)
         t0 = time.time()
         self.rows = None
+        from . import kdaheads as _kdaheads
+        self.kda_ranges = [_kdaheads.head_range(r, self.n_ranks) for r in range(self.n_ranks)]
+        self.kda_h0, self.kda_nh = self.kda_ranges[self.me]
+        self.kda_kh = self.kda_nh * 128
+        self.kda_msgs = self.kda_nh // 8
+        self.kda_max_msgs = max(nh // 8 for _, nh in self.kda_ranges)
+        self.kda_max_kh = self.kda_max_msgs * KDA_COLS
         if self.n_ranks == 2:
             # N = 2: keep exact wire-compatible LSK3 handshake, 2-region arena, and duo_proxy_start path
             sp0 = self.peer_specs[0]
@@ -727,6 +736,34 @@ class LockStep:
                 chans2.append(duolink.make_chan2(dests_xs, self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
                 self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
                 self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
+            if KDA_HEADS:
+                self.kda_slot = (self.kda_max_msgs * (KDA_ROWS * KDA_COLS * 2 + 64) + 255) // 256 * 256
+                self.kda_big = KDA_SLOTS * self.kda_slot
+                self.kda_big_slot = int(self.dk.duok_x_slot(KDA_BIG, self.kda_max_kh, 1, 0))
+                self.kda_region = (self.kda_big + 2 * self.kda_big_slot + (1 << 16) - 1) >> 16 << 16
+                self.kda = lnk.device_alloc((1 + self.n_peers) * self.kda_region)
+                self.kda_mrs = {key: lnk.reg_gpu(d, self.kda, (1 + self.n_peers) * self.kda_region)
+                                for key, d in self.devs.items()}
+                self.kda_mr = self.kda_mrs[self.peer_dev_keys[0]]
+                kda_mines = [struct.pack("<QI", self.kda + (1 + p) * self.kda_region,
+                                         self.kda_mrs[self.peer_dev_keys[p]].rkey) for p in range(self.n_peers)]
+                kda_theirs = self._swap_all(kda_mines)
+                self.kda_rems = []
+                for raw in kda_theirs:
+                    rem_k = duolink.Remote()
+                    rem_k.addr, rem_k.rkey = struct.unpack("<QI", raw)
+                    self.kda_rems.append(rem_k)
+                self.kda_rem = self.kda_rems[0]
+                kda_mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.kda_mrs.items()}
+                self._kda_mr_ptrs = kda_mr_ptrs
+                dests_kda = [duolink.Dest(self.qs[p], kda_mr_ptrs[self.peer_dev_keys[p]], self.kda_rems[p].addr,
+                                          self.kda_rems[p].rkey) for p in range(self.n_peers)]
+                chans2 += [duolink.make_chan2(dests_kda, self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
+                           for k in range(self.kda_max_msgs + 1)]
+                self.ringst_kda = torch.zeros((self.kda_max_msgs + 1, 2), dtype=torch.int64, device=dev)
+                self.cnt_kda = torch.zeros(self.kda_max_msgs + 2, dtype=torch.int32, device=dev)
+                self.kda_sent = self.kda_bigs = 0
+                self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
             self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
             self.proxy = lnk.proxy_fanout(chans2, core)
             ready = [struct.unpack("<i", raw)[0] for raw in self._swap_all([struct.pack("<i", 1)] * self.n_peers)]
@@ -1512,7 +1549,8 @@ class LockStep:
         f = dict(
             bell=self.bells_d + (self.nch + 2) * self.bell_stride, ringst=self.ringst_kda.data_ptr(),
             cnt=self.cnt_kda.data_ptr(), plan=self.plan_word.data_ptr(), seq_ctr=self.seq.data_ptr(), tag=idx + 1,
-            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_K, payload=T * KH * 2,
+            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_K,
+            payload=T * self.kda_kh * 2,
             stamp_mask=STAMP_MASK, rstamp=self.stamps_k[idx, 6:].data_ptr() if self.stamps_k is not None else None)
         if not whole:
             f.update(payload=T * KDA_COLS * 2, bell_stride=self.bell_stride, out_g=T * KDA_COLS + 32, f16=1)
@@ -1532,25 +1570,71 @@ class LockStep:
                           tag=idx + 1, timeout_ns=_bound(), status=self.status_d, stamp_mask=STAMP_MASK,
                           stamps=self.stamps_k[idx].data_ptr() if self.stamps_k is not None else None)
 
+    def kda_recv_n(self, idx: int, T: int, whole: bool = False):
+        """Multi-peer KDA/DSA o_proj inputs in canonical global rank order 0..n_ranks-1:
+        (xs, trailers, rb0, nrb, ldx, meta) for i8rows.linear_n."""
+        off = (idx % KDA_SLOTS) * self.kda_slot
+        xs, trailers, rb0, nrb, ldx = [], [], [], [], []
+        for r, (h0, nh) in enumerate(self.kda_ranges):
+            kh = nh * 128
+            rb0.append(h0 // 8)
+            nrb.append(nh // 8)
+            ldx.append(kh if whole else KDA_COLS)
+            if r == self.me:
+                xs.append(self.kda + off)
+                trailers.append(0)
+            else:
+                p = r if r < self.me else r - 1
+                land = self.kda + (1 + p) * self.kda_region + off
+                xs.append(land)
+                trailers.append(land + T * (kh if whole else KDA_COLS) * 2)
+        if whole:
+            rows = dict(xg=KDA_COLS, tg=0, f16=0)
+        else:
+            g = T * KDA_COLS + 32
+            rows = dict(xg=g, tg=2 * g, f16=1)
+        meta = dict(rows, seq_ctr=self.seq.data_ptr(), plan=self.plan_word.data_ptr(),
+                    tag=idx + 1, timeout_ns=_bound(), status=self.status_d, stamp_mask=STAMP_MASK,
+                    stamps=self.stamps_k[idx].data_ptr() if self.stamps_k is not None else None)
+        return xs, trailers, rb0, nrb, ldx, meta
+
     def kda_exchange(self, idx: int, own: torch.Tensor) -> torch.Tensor:
-        """The peer's rows [T, KH] for this station's rows `own` [T, KH] BF16 of the KDA layer idx (calls the messages
-        do not take: more rows than KDA_ROWS, steps that mix prompt rows in), through two alternating slots."""
+        """For N = 2: the peer's rows [T, KH] for this station's rows `own` [T, KH] BF16.
+        For N > 2: the gathered full rows [T, 96 * 128] BF16 across all ranks for this station's `own` [T, kda_kh]."""
         T = own.shape[0]
         if T > KDA_BIG:
             raise RuntimeError(f"K31_LS_KDA_HEADS: {T} decode rows in one forward (K31_LS_KDA_BIG={KDA_BIG})")
         off = self.kda_big + (idx % 2) * self.kda_big_slot
         st = torch.cuda.current_stream().cuda_stream
         c = own.contiguous()
-        out = torch.empty_like(c)
-        zero = torch.zeros_like(c)
-        rc = self.dk.duok_x_send3(st, c.data_ptr(), T, KH, 1, 0, self.kda + off, off,
-                                  self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_K,
-                                  self.ringst_kda[KDA_MSGS].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
-                                  None, self.seq.data_ptr(), off, self.cnt_kda[KDA_MSGS:].data_ptr(), _bound(),
-                                  self.status_d, 0, -1)
-        rc |= self.dk.duok_x_recv3(st, self.kda + self.kda_region + off, T, KH, 1, 0, zero.data_ptr(), 128 + idx + 1,
-                                   None, self.plan_word.data_ptr(), out.data_ptr(), None, _bound(), self.status_d,
-                                   self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        if self.n_ranks == 2:
+            out = torch.empty_like(c)
+            zero = torch.zeros_like(c)
+            rc = self.dk.duok_x_send3(st, c.data_ptr(), T, KH, 1, 0, self.kda + off, off,
+                                      self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_K,
+                                      self.ringst_kda[KDA_MSGS].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
+                                      None, self.seq.data_ptr(), off, self.cnt_kda[KDA_MSGS:].data_ptr(), _bound(),
+                                      self.status_d, 0, -1)
+            rc |= self.dk.duok_x_recv3(st, self.kda + self.kda_region + off, T, KH, 1, 0, zero.data_ptr(), 128 + idx + 1,
+                                       None, self.plan_word.data_ptr(), out.data_ptr(), None, _bound(), self.status_d,
+                                       self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        else:
+            big_k = self.kda_max_msgs
+            rc = self.dk.duok_x_send3(st, c.data_ptr(), T, self.kda_kh, 1, 0, self.kda + off, off,
+                                      self.bells_d + (self.nch + 2 + big_k) * self.bell_stride, self.bell_stride, RING_K,
+                                      self.ringst_kda[big_k].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
+                                      None, self.seq.data_ptr(), off, self.cnt_kda[big_k:].data_ptr(), _bound(),
+                                      self.status_d, 0, -1)
+            out = torch.empty((T, 96 * 128), dtype=torch.bfloat16, device=c.device)
+            pb = [self.kda + (1 + p) * self.kda_region + off for p in range(self.n_peers)]
+            ps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in pb])
+            col0 = (ctypes.c_int * MAX_RANKS)(*[h0 * 128 for h0, _ in self.kda_ranges])
+            cols = (ctypes.c_int * MAX_RANKS)(*[nh * 128 for _, nh in self.kda_ranges])
+            ga = self.duolink.GatherArgsN(
+                peers=ps, own=c.data_ptr(), owner_p=self.plan_word.data_ptr(), out=out.data_ptr(),
+                status=self.status_d, seq_ctr=self.seq.data_ptr(), seq=128 + idx + 1, my_owner=0,
+                timeout_ns=_bound(), col0=col0, cols=cols, T=T, H_total=96 * 128, n_ranks=self.n_ranks, me=self.me)
+            rc |= int(self.dk.duok_x_gather_n(st, ctypes.byref(ga)))
         if rc:
             raise RuntimeError(f"K31_LS_KDA_HEADS: the rows' exchange failed to launch ({rc})")
         self.kda_bigs += 1

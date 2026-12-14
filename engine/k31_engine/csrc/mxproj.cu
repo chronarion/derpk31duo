@@ -34,8 +34,20 @@ struct Args {                                // k31_engine/mxproj.py _Args has t
   int trig;                                  // 1: the next kernel may launch as soon as this one has started
 };
 
+struct HeadsArgs {                           // k31_engine/mxproj.py _HeadsArgs (72 bytes): arbitrary (h0, nh) with 2*nh+1 <= NP
+  const uint8_t *x;
+  const uint32_t *xs;
+  uint16_t *out;
+  unsigned long long *stamps;
+  long long ldx, xs_row, ld;
+  int T, h0, nh, trig;
+};
+static_assert(sizeof(HeadsArgs) == 72, "HeadsArgs: mxproj.py _HeadsArgs has the same 72 bytes");
+
 // row tile (128 rows) i of the station's 194: q, k, v, gate of its 48 heads, then f_a and beta
 DEV int row_tile(int station, int i) { return i < 192 ? (i / 48) * 96 + station * 48 + i % 48 : 384 + i - 192; }
+// row tile (128 rows) i of 4 * nh + 2: q, k, v, gate of heads [h0, h0 + nh), then f_a (384) and beta (385)
+DEV int row_tile_h(int h0, int nh, int i) { return i < 4 * nh ? (i / nh) * 96 + h0 + (i % nh) : 384 + i - 4 * nh; }
 
 // the left-over tiles' LEFT x KB blocks in a line: where pair c's begin
 HD int start(int c, int light) {
@@ -260,6 +272,168 @@ __global__ void __launch_bounds__(NT, 1) k_mxproj(const Args a, const __grid_con
 }
 
 template <int TT>
+__global__ void __launch_bounds__(NT, 1) k_mxproj_heads(const HeadsArgs a, const __grid_constant__ CUtensorMap mw,
+                                                        const __grid_constant__ CUtensorMap ms) {
+  // General N-way head-slice input projection for nh <= 32 (TILES = 2 * nh + 1 <= NP = 76 -> LEFT = 0):
+  // gridDim = 2 * (2 * nh + 1), each pair owns one 256-row tile with zero left-over tiles or scratch traffic.
+  using S = Sm<TT>;
+  constexpr int N = S::N, HR = S::HR, NST = S::NST;
+  constexpr int C_W = 3 * N, C_X = C_W + 4, COLS = 512;
+  extern __shared__ __align__(1024) uint8_t sm_[];
+  S &sm = *reinterpret_cast<S *>(sm_);
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, rank = blockIdx.x & 1, c = blockIdx.x >> 1;
+  const bool lead = rank == 0;
+  const int T = a.T;
+  unsigned long long *const stp = a.stamps != nullptr ? a.stamps + (size_t)blockIdx.x * 8 : nullptr;
+#define STAMP(cond, i) do { if (stp != nullptr && (cond)) stp[i] = gtime(); } while (0)
+  STAMP(tid == 0, 0);
+  if (a.trig && tid == 0) pdl_launch();
+  if (tid == 0) {
+#pragma unroll 1
+    for (int i = 0; i < NST; i++) {
+      mb_init(sm.full + i, 4);
+      mb_init(sm.empty + i, 1);
+      mb_init(sm.sfull + i, 1);
+    }
+    mb_init(sm.tfull + 2, 1);
+    mb_init(&sm.xfull, 2);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  cluster_sync();
+  if (wid == 1) asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(su(&sm.tmem)), "r"(COLS) : "memory");
+  __syncthreads();
+  const uint32_t tm = *(volatile uint32_t *)&sm.tmem;
+  const uint32_t row = (uint32_t)row_tile_h(a.h0, a.nh, 2 * c + rank) * 128u;
+  if (wid == 0) {
+    if (elect()) {
+#pragma unroll 1
+      for (int g = 0; g < KB; g++) {
+        const int s = g % NST;
+        mb_wait(sm.empty + s, ((g / NST) & 1) ^ 1);
+        tma<1, true>(&ms, sm.sfw[s], row, (uint32_t)g, sm.sfull + s);
+        mb_expect(sm.sfull + s, 512u);
+        tma<2, true>(&mw, sm.w[s], (uint32_t)g * 128u, row, sm.full + s);
+        if (lead) mb_expect(sm.full + s, 2u * 8192u);
+        else mb_arrive_lead(sm.full + s);
+        STAMP(g == NST - 1, 1);
+      }
+    }
+  } else if (wid == 2) {
+#pragma unroll 1
+    for (int g = 0; g < KB; g++) {
+      const int s = g % NST;
+      mb_wait(sm.sfull + s, (g / NST) & 1);
+      uint32_t v[4];
+#pragma unroll
+      for (int i = 0; i < 4; i++) v[i] = *(volatile uint32_t *)&sm.sfw[s][i * 32 + lane];
+      __syncwarp();
+      *(uint4 *)&sm.sfw[s][lane * 4] = make_uint4(v[0], v[1], v[2], v[3]);
+      fence_async();
+      __syncwarp();
+      if (lane == 0) mb_arrive_lead(sm.full + s);
+    }
+  } else if (wid == 1) {
+    if (lead && elect()) {
+      const cute::UMMA::InstrDescriptorBlockScaled id0 =
+          cute::UMMA::make_instr_desc_block_scaled<cutlass::detail::float_e2m1_unpacksmem_t, cutlass::float_e4m3_t, float,
+                                                   cutlass::float_ue8m0_t, 256, N, cute::UMMA::Major::K, cute::UMMA::Major::K>();
+      const uint32_t aw = su(sm.w), ax = su(sm.x), asw = su(sm.sfw);
+      mb_wait(&sm.xfull, 0);
+      tm_after_sync();
+      STAMP(true, 2);
+#pragma unroll 1
+      for (int k = 0; k < KB; k++) tm_cp<false>(tm + C_X + 4 * k, sf_desc(su(sm.sfx[k * TT])));
+#pragma unroll 1
+      for (int g = 0; g < KB; g++) {
+        const int s = g % NST;
+        mb_wait(sm.full + s, (g / NST) & 1);
+        tm_after_sync();
+        tm_cp<false>(tm + C_W, sf_desc(asw + s * 512u));
+#pragma unroll
+        for (int z = 0; z < 4; z++) {
+          cute::UMMA::InstrDescriptorBlockScaled id = id0;
+          id.a_sf_id_ = z;
+          id.b_sf_id_ = z;
+          tm_mma(tm + 2 * N, op_desc(aw + s * 16384u + 32u * z), op_desc(ax + g * (HR * 128u) + 32u * z), (uint32_t)id,
+                 tm + C_W, tm + C_X + 4 * g, (uint32_t)(g > 0 || z > 0));
+        }
+        tm_commit(sm.empty + s);
+        if (g == KB - 1) tm_commit(sm.tfull + 2);
+      }
+      STAMP(true, 3);
+    }
+  } else if (wid < 7) {
+    const int w = wid & 3, i = w * 32 + lane;
+    pdl_wait();
+    {
+      constexpr int SN = (TT * KB + 127) / 128, XN = (HR * KB * 8 + 127) / 128;
+      uint32_t sf[SN];
+#pragma unroll
+      for (int p = 0; p < SN; p++) {
+        const int u = i + p * 128, t = u / KB;
+        sf[p] = t < T ? a.xs[(u - t * KB) * a.xs_row + t] : 0u;
+      }
+#pragma unroll 1
+      for (int p = 0; p < XN; p++) {
+        const int u = i + p * 128, r = u / (KB * 8), b = u - r * KB * 8, t = rank * HR + r;
+        if (r < HR && t < T)
+          cp16(&sm.x[b >> 3][(r >> 3) * 1024 + (r & 7) * 128 + (((b & 7) ^ (r & 7)) << 4)], a.x + t * a.ldx + b * 16);
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+#pragma unroll
+      for (int p = 0; p < SN; p++) {
+        const int u = i + p * 128, t = u / KB, k = u - t * KB;
+        if (t < TT) sm.sfx[k * TT + t][0] = sf[p];
+      }
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      fence_async();
+      asm volatile("bar.sync 1, 128;" ::: "memory");
+      if (i == 0) mb_arrive_lead(&sm.xfull);
+    }
+    mb_wait(sm.tfull + 2, 0);
+    tm_after_sync();
+    uint32_t v[TT];
+#pragma unroll
+    for (int t = 0; t < TT; t += 8) tm_ld8(tm + 2 * N + t, v + t);
+    tm_wait_ld();
+    uint16_t *o = a.out + row + i;
+#pragma unroll
+    for (int t = 0; t < TT; t++)
+      if (t < T) {
+        const __nv_bfloat16 h = __float2bfloat16_rn(__uint_as_float(v[t]));
+        o[t * a.ld] = *(const uint16_t *)&h;
+      }
+    STAMP(i == 0, 6);
+  }
+  __syncthreads();
+  cluster_sync();
+  if (wid == 1) asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" ::"r"(tm), "r"(COLS));
+  STAMP(tid == 0, 7);
+#undef STAMP
+}
+
+template <int TT>
+int launch_heads(cudaStream_t st, const HeadsArgs *a, const CUtensorMap *m, int pdl) {
+  const int smem = (int)sizeof(Sm<TT>);
+  cudaError_t e = cudaFuncSetAttribute(k_mxproj_heads<TT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  if (e != cudaSuccess) return (int)e;
+  cudaLaunchConfig_t cfg = {};
+  cudaLaunchAttribute at[2];
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim = {2, 1, 1};
+  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[1].val.programmaticStreamSerializationAllowed = 1;
+  const int tiles = 2 * a->nh + 1;
+  cfg.gridDim = dim3(2 * tiles);
+  cfg.blockDim = dim3(NT);
+  cfg.dynamicSmemBytes = (size_t)smem;
+  cfg.stream = st;
+  cfg.attrs = at;
+  cfg.numAttrs = pdl ? 2 : 1;
+  return (int)cudaLaunchKernelEx(&cfg, k_mxproj_heads<TT>, *a, m[0], m[1]);
+}
+
+template <int TT>
 int launch(cudaStream_t st, const Args *a, const CUtensorMap *m, int pdl) {
   const int smem = (int)sizeof(Sm<TT>);
   cudaError_t e = cudaFuncSetAttribute(k_mxproj<TT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -286,6 +460,7 @@ using namespace mxproj;
 extern "C" {
 
 int mxproj_args_size(void) { return (int)sizeof(Args); }
+int mxproj_heads_args_size(void) { return (int)sizeof(HeadsArgs); }
 int mxproj_smem(int tt) { return (int)(tt <= 8 ? sizeof(Sm<8>) : tt <= 16 ? sizeof(Sm<16>) : sizeof(Sm<24>)); }
 // bytes of the scratch buffers for calls of up to 24 rows: 0 part, 1 cnt
 long long mxproj_scratch(int which) { return which == 0 ? 2ll * LEFT * PARTS * 128 * 24 * 4 : 2 * LEFT * 4; }
@@ -304,10 +479,24 @@ int mxproj_launch(void *stream, const void *args, const void *maps, int pdl) {
   cudaStream_t st = (cudaStream_t)stream;
   return a->T <= 8 ? launch<8>(st, a, m, pdl) : a->T <= 16 ? launch<16>(st, a, m, pdl) : launch<24>(st, a, m, pdl);
 }
+int mxproj_launch_heads(void *stream, const void *args, const void *maps, int pdl) {
+  const HeadsArgs *a = (const HeadsArgs *)args;
+  if (a->T < 1 || a->T > 24 || a->h0 < 0 || a->nh < 8 || (a->nh % 8) != 0 || a->h0 + a->nh > 96 ||
+      2 * a->nh + 1 > NP)
+    return -1;
+  alignas(64) CUtensorMap m[2];
+  for (int i = 0; i < 2; i++) m[i] = ((const CUtensorMap *)maps)[i];
+  cudaStream_t st = (cudaStream_t)stream;
+  return a->T <= 8 ? launch_heads<8>(st, a, m, pdl)
+                   : a->T <= 16 ? launch_heads<16>(st, a, m, pdl) : launch_heads<24>(st, a, m, pdl);
+}
 int mxproj_carveout(int pct) {
   cudaError_t e = cudaFuncSetAttribute(k_mxproj<8>, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
   if (e == cudaSuccess) e = cudaFuncSetAttribute(k_mxproj<16>, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
   if (e == cudaSuccess) e = cudaFuncSetAttribute(k_mxproj<24>, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(k_mxproj_heads<8>, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(k_mxproj_heads<16>, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(k_mxproj_heads<24>, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
   return (int)e;
 }
 int mxproj_start(int c, int light) { return start(c, light); }      // for the CPU test

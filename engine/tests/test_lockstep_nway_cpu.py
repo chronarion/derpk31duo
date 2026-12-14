@@ -179,19 +179,22 @@ check("LSK4 rejects wrong magic, n_ranks, owner_cks, and flags",
 
 # ------------------------------------------------------------------------------------ 4. Part 3 fail-closed guards
 clean_env = {"K31_LS_SHARED_HALF": "0", "K31_LS_MANY_HALF": "0", "K31_LS_KDA_HEADS": "0",
-             "K31_DSA_CHAIN_HEADS": "0", "K31_LS_VSPLIT": "0", "K31_PROMPT_ROWS_SPLIT": "0", "K31_LS_DEV2": ""}
+             "K31_DSA_CHAIN_HEADS": "0", "K31_LS_VSPLIT": "0", "K31_LS_MLP0": "0", "K31_LS_DRAFT_MLP": "0",
+             "K31_PROMPT_ROWS_SPLIT": "0", "K31_LS_DEV2": ""}
 LS.check_nway_guards(3, env=clean_env)
 LS.check_nway_guards(4, env=clean_env)
-LS.check_nway_guards(3, env={**clean_env, "K31_LS_SHARED_HALF": "1", "K31_LS_MANY_HALF": "1"})
+LS.check_nway_guards(3, env={**clean_env, "K31_LS_SHARED_HALF": "1", "K31_LS_MANY_HALF": "1",
+                             "K31_LS_KDA_HEADS": "1", "K31_DSA_CHAIN_HEADS": "1"})
 all_p3 = {"K31_LS_SHARED_HALF": "1", "K31_LS_MANY_HALF": "1", "K31_LS_KDA_HEADS": "1",
-          "K31_DSA_CHAIN_HEADS": "1", "K31_LS_VSPLIT": "1", "K31_PROMPT_ROWS_SPLIT": "dsa", "K31_LS_DEV2": "mlx5_1"}
+          "K31_DSA_CHAIN_HEADS": "1", "K31_LS_VSPLIT": "1", "K31_LS_MLP0": "1", "K31_LS_DRAFT_MLP": "1",
+          "K31_PROMPT_ROWS_SPLIT": "dsa", "K31_LS_DEV2": "mlx5_1"}
 LS.check_nway_guards(2, env=all_p3)
 guard_cases = [
-    ("K31_LS_KDA_HEADS", "1"), ("K31_DSA_CHAIN_HEADS", "1"), ("K31_LS_VSPLIT", "1"),
+    ("K31_LS_VSPLIT", "1"), ("K31_LS_MLP0", "1"), ("K31_LS_DRAFT_MLP", "1"),
     ("K31_PROMPT_ROWS_SPLIT", "1"), ("K31_PROMPT_ROWS_SPLIT", "dsa"), ("K31_PROMPT_ROWS_SPLIT", "kda"),
     ("K31_LS_DEV2", "mlx5_1"),
 ]
-check("Part 3 fail-closed guards allow N=2 & 3A (SHARED_HALF, MANY_HALF), reject remaining Part 3 flags at N>2",
+check("Part 3 fail-closed guards allow N=2 & 3A-3C (SHARED_HALF, MANY_HALF, KDA_HEADS, DSA_CHAIN_HEADS), reject 3D-3E",
       all(raises(RuntimeError, LS.check_nway_guards, 3, {**clean_env, k: v}) for k, v in guard_cases))
 
 # ------------------------------------------------------------------------------------ 5. peer_bytes(f) & lsadmit integration
@@ -367,10 +370,11 @@ check("N=2 bit-identity: canonical reduction equals bf16(f32(v0) + f32(v1)) bit-
       and int(o2_0[-4]) == 0x8000 and int(o2_0[-3]) == 0x0000)
 
 # ------------------------------------------------------------------------------------ 8. ctypes struct sizes
-check("ctypes ABI struct sizes match C++/CUDA layouts (Chan2=248, XRecvNArgs=208, _UpArgsN=272, _ArgsN=224)",
-      ctypes.sizeof(DL.Chan2) == 248 and ctypes.sizeof(DL.XRecvNArgs) == 208
+check("ctypes ABI struct sizes match C++/CUDA layouts (Chan2=248, XRecvNArgs=208, GatherArgsN=200, _UpArgsN=272, _ArgsN=224)",
+      ctypes.sizeof(DL.Chan2) == 248 and ctypes.sizeof(DL.XRecvNArgs) == 208 and ctypes.sizeof(DL.GatherArgsN) == 200
       and ctypes.sizeof(LS._UpArgsN) == 272 and ctypes.sizeof(UM._ArgsN) == 224,
-      f"got ({ctypes.sizeof(DL.Chan2)}, {ctypes.sizeof(DL.XRecvNArgs)}, {ctypes.sizeof(LS._UpArgsN)}, {ctypes.sizeof(UM._ArgsN)})")
+      f"got ({ctypes.sizeof(DL.Chan2)}, {ctypes.sizeof(DL.XRecvNArgs)}, {ctypes.sizeof(DL.GatherArgsN)}, "
+      f"{ctypes.sizeof(LS._UpArgsN)}, {ctypes.sizeof(UM._ArgsN)})")
 
 print("LOCKSTEP NWAY CPU: " + ("ALL PASS" if not fails else f"FAILED ({len(fails)}: {', '.join(fails)})"), flush=True)
 sys.exit(1 if fails else 0)

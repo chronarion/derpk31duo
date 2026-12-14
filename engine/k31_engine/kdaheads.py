@@ -25,9 +25,26 @@ import torch
 from . import hq, i8rows, kdacore, lockstep, mxfp4dg, mxproj
 
 ON = lockstep.KDA_HEADS
-NH = lockstep.KH // kdacore.K              # a station's heads
+TOTAL_HEADS = 96
+NH = lockstep.KH // kdacore.K              # a station's heads (N = 2 default)
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 _S: dict = {"ls": None, "said": False}
+
+
+def head_range(rank: int, n_ranks: int = 2) -> tuple[int, int]:
+    """Partition TOTAL_HEADS = 96 (12 groups of 8 heads) across N = 2..8 ranks: returns (h0, nh) for `rank`.
+    g_r = 12 // N + (1 if r < 12 % N else 0), nh = 8 * g_r, h0 = 8 * sum_{i<r} g_i.
+    Every rank gets a multiple of 8 and at least 8 heads."""
+    nr, r = int(n_ranks), int(rank)
+    if not 2 <= nr <= 8:
+        raise ValueError(f"kdaheads.head_range: n_ranks={nr} out of range 2..8")
+    if not 0 <= r < nr:
+        raise ValueError(f"kdaheads.head_range: rank={r} out of range 0..{nr - 1}")
+    groups = TOTAL_HEADS // 8
+    q, rem = divmod(groups, nr)
+    g_r = q + (1 if r < rem else 0)
+    g0 = r * q + min(r, rem)
+    return 8 * g0, 8 * g_r
 
 
 def bind(ls) -> None:
@@ -54,7 +71,7 @@ def commit_range(heads: int):
     """(h0, nh): the heads whose states a decode step's commit needs to update here: this station's while it serves by
     heads (the others' are stale and never read), else all `heads`."""
     ls = _S["ls"]
-    return (NH * ls.me, NH) if ls is not None and ls.serving else (0, heads)
+    return head_range(ls.me, ls.n_ranks) if ls is not None and ls.serving else (0, heads)
 
 
 def index(layer) -> int:
@@ -72,13 +89,19 @@ def send(ls, layer, x: torch.Tensor, m, core) -> None:
     leaves o_proj's rows in the layer's send slot and sends them.
     (The core may launch while the projection still runs: it waits for its end before it reads the rows.)"""
     e, T, n = ls.me, x.shape[0], m.num_spec_decodes
+    h0, nh = head_range(e, ls.n_ranks)
     if x.dtype != torch.bfloat16:
         x = x.to(torch.bfloat16)
     q, sft, N = layer.in_proj_qkvgfab._k31_dg4
-    p = mxproj.linear(x, q, sft, N, e) if mxproj.ON else mxfp4dg.linear(x, q, sft, N, heads=e)
+    if mxproj.ON:
+        p = mxproj.linear(x, q, sft, N, e if ls.n_ranks == 2 else (h0, nh))
+    elif ls.n_ranks == 2:
+        p = mxfp4dg.linear(x, q, sft, N, heads=e)
+    else:
+        p = mxfp4dg.linear(x, q, sft, N)
     core.a.trig = 2                                          # (o_proj's blocks take the SMs in_proj leaves, at once)
     idx = index(layer)
-    core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], ls.kda_rows(idx), e * NH, NH,
+    core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], ls.kda_rows(idx), h0, nh,
                 message=ls.kda_send(idx, T))
 
 
@@ -89,18 +112,23 @@ def message(ls, idx: int, T: int) -> dict:
 
 
 def receive(ls, layer, T: int, device, whole: bool = False) -> torch.Tensor:
-    """o_proj of the rows that send() made and the peer's: [T, 7168] BF16. whole: of a kernel's that took message()."""
+    """o_proj of the rows that send() made and the peer(s)': [T, 7168] BF16. whole: of a kernel's that took message()."""
     e, idx = ls.me, index(layer)
+    h0, nh = head_range(e, ls.n_ranks)
     w = i8rows.of(layer.o_proj)
     if not _S["said"]:
         _S["said"] = True
-        _LOG(f"K31_LS_KDA_HEADS: KDA decode by heads ({NH * e}-{NH * e + NH - 1} here), the rows of o_proj's inputs "
-             f"crossing in {lockstep.KDA_MSGS} messages per layer")
+        _LOG(f"K31_LS_KDA_HEADS: KDA decode by heads ({h0}-{h0 + nh - 1} here), the rows of o_proj's inputs "
+             f"crossing in {nh // 8} messages per layer")
     y = torch.empty((T, w.N), dtype=torch.bfloat16, device=device)
-    own, (land, peer) = ls.kda_rows(idx), ls.kda_recv(idx, T, whole=True) if whole else ls.kda_recv(idx, T)
-    half = (own, land) if e == 0 else (land, own)
-    rc = w.raw_at(*half, lockstep.KH if whole else lockstep.KDA_COLS, T, y.data_ptr(), e,
-                  torch.cuda.current_stream().cuda_stream, None, peer)
+    st = torch.cuda.current_stream().cuda_stream
+    if ls.n_ranks == 2:
+        own, (land, peer) = ls.kda_rows(idx), ls.kda_recv(idx, T, whole=True) if whole else ls.kda_recv(idx, T)
+        half = (own, land) if e == 0 else (land, own)
+        rc = w.raw_at(*half, lockstep.KH if whole else lockstep.KDA_COLS, T, y.data_ptr(), e, st, None, peer)
+    else:
+        xs, trailers, rb0, nrb, ldx, meta = ls.kda_recv_n(idx, T, whole=whole)
+        rc = w.linear_n(xs, trailers, rb0, nrb, ldx, T, y.data_ptr(), ls.n_ranks, e, st, None, meta)
     if rc:
         raise RuntimeError(f"K31_LS_KDA_HEADS: o_proj's launch failed ({rc})")
     return y
@@ -114,17 +142,20 @@ def forward(ls, layer, x: torch.Tensor, m, core) -> torch.Tensor:
         hq.mark(index(layer))                                # (K31_HQ_EARLY: the layer's routing front may start)
         return receive(ls, layer, T, x.device)
     e, n = ls.me, m.num_spec_decodes
-    own = torch.empty((T, lockstep.KH), dtype=torch.bfloat16, device=x.device)
+    h0, nh = head_range(e, ls.n_ranks)
+    own = torch.empty((T, nh * kdacore.K), dtype=torch.bfloat16, device=x.device)
     p = layer.in_proj_qkvgfab(x)[0]
-    core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], own,
-                e * NH, NH)
-    peer = ls.kda_exchange(index(layer), own)
-    return layer.o_proj(torch.cat((own, peer) if e == 0 else (peer, own), dim=1))[0]
+    core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], own, h0, nh)
+    if ls.n_ranks == 2:
+        peer = ls.kda_exchange(index(layer), own)
+        return layer.o_proj(torch.cat((own, peer) if e == 0 else (peer, own), dim=1))[0]
+    full = ls.kda_exchange(index(layer), own)
+    return layer.o_proj(full)[0]
 
 
 def patch(module) -> None:
     """vllm.models.kimi_k3.nvidia.kda: the verify rows of a forward the core does not take (steps that mix in prompt
-    rows): vLLM's kernels compute every head, and the rows' other half (from stale states here) is the peer's."""
+    rows): vLLM's kernels compute every head, and the rows' other heads (from stale states here) come from the peers."""
     cls = module.KimiK3DeltaAttention
     orig = cls._recoverssm_verify
     if getattr(orig, "_k31_heads", False):
@@ -136,9 +167,14 @@ def patch(module) -> None:
         if ls is not None:
             o, e = out[0], ls.me
             R = o.shape[0]
-            own = o[:, e * NH:(e + 1) * NH].reshape(R, lockstep.KH)
-            peer = ls.kda_exchange(index(self), own)
-            o[:, (1 - e) * NH:(2 - e) * NH].copy_(peer.view(R, NH, kdacore.K))
+            h0, nh = head_range(e, ls.n_ranks)
+            own = o[:, h0:h0 + nh].reshape(R, nh * kdacore.K)
+            if ls.n_ranks == 2:
+                peer = ls.kda_exchange(index(self), own)
+                o[:, (1 - e) * NH:(2 - e) * NH].copy_(peer.view(R, NH, kdacore.K))
+            else:
+                full = ls.kda_exchange(index(self), own)
+                o.copy_(full.view(R, TOTAL_HEADS, kdacore.K))
         return out
 
     _recoverssm_verify._k31_heads = True

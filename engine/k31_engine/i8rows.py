@@ -15,8 +15,9 @@ SHAPES = {s.strip() for s in os.environ.get("K31_I8_WIDE", "").split(",") if s.s
 LIB = os.environ.get("K31_I8_WIDE_LIB", "/engine/band/libi8rows.so")
 PDL = os.environ.get("K31_I8_PDL", "0") == "1"
 MAXT = 24
+MAX_RANKS = 8
 LAG = int(os.environ.get("K31_I8_LAG", "1"))       # i8rows.cu Args.lag
-_S: dict = {"lib": None}
+_S: dict = {"lib": None, "part": {}}
 
 
 class _Args(ctypes.Structure):
@@ -27,6 +28,36 @@ class _Args(ctypes.Structure):
                [("rstamp", ctypes.c_void_p)] + [(n, ctypes.c_int) for n in ("ldx0", "ldx1", "xg", "T", "N", "K", "first",
                                            "f16", "tg")] + \
                [("stamp_mask", ctypes.c_uint), ("lag", ctypes.c_int)]
+
+
+class _ArgsN(ctypes.Structure):
+    """csrc/i8rows.cu ArgsN (344 bytes): multi-peer N = 2..8 KDA/DSA o_proj GEMV."""
+    _fields_ = [("scale", ctypes.c_void_p), ("xs", ctypes.c_void_p * MAX_RANKS),
+                ("trailers", ctypes.c_void_p * MAX_RANKS), ("y", ctypes.c_void_p), ("part", ctypes.c_void_p),
+                ("seq_ctr", ctypes.c_void_p), ("plan", ctypes.c_void_p), ("status", ctypes.c_void_p),
+                ("stamps", ctypes.c_void_p), ("rstamp", ctypes.c_void_p), ("tag", ctypes.c_ulonglong),
+                ("timeout_ns", ctypes.c_longlong), ("rb0", ctypes.c_int * MAX_RANKS),
+                ("nrb", ctypes.c_int * MAX_RANKS), ("ldx", ctypes.c_int * MAX_RANKS),
+                ("xg", ctypes.c_int), ("tg", ctypes.c_int), ("T", ctypes.c_int), ("N", ctypes.c_int),
+                ("K", ctypes.c_int), ("n_ranks", ctypes.c_int), ("me", ctypes.c_int), ("f16", ctypes.c_int),
+                ("stamp_mask", ctypes.c_uint), ("lag", ctypes.c_int)]
+
+
+assert ctypes.sizeof(_ArgsN) == 344, "i8rows.cu ArgsN is 344 bytes"
+
+
+def args_n_size() -> int:
+    return ctypes.sizeof(_ArgsN)
+
+
+def _part_scratch(dev, N: int, n_ranks: int) -> torch.Tensor:
+    """Per-device cached float32 partial-sum scratch [blocks, n_ranks, MAXG=3, NS=3, FR=128] for k_i8_rows_n."""
+    key = (str(dev), int(N), int(n_ranks))
+    buf = _S["part"].get(key)
+    if buf is None:
+        blocks = (int(N) // 16 + 2) // 3
+        buf = _S["part"][key] = torch.empty((blocks, int(n_ranks), 3, 3, 128), dtype=torch.float32, device=dev)
+    return buf
 
 
 def lib():
@@ -42,6 +73,15 @@ def lib():
         so.i8rows_map.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         so.i8rows_launch.restype = ctypes.c_int
         so.i8rows_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        if hasattr(so, "i8rows_launch_n"):
+            so.i8rows_args_n_size.restype = ctypes.c_int
+            if so.i8rows_args_n_size() != ctypes.sizeof(_ArgsN):
+                raise RuntimeError(f"{LIB}: ArgsN takes {so.i8rows_args_n_size()} bytes there, "
+                                   f"{ctypes.sizeof(_ArgsN)} here: rebuild it (build.sh)")
+            so.i8rows_fits_n.restype = ctypes.c_bool
+            so.i8rows_fits_n.argtypes = [ctypes.c_int] * 4
+            so.i8rows_launch_n.restype = ctypes.c_int
+            so.i8rows_launch_n.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         if os.environ.get("K31_CARVEOUT", "0") == "1" and so.i8rows_carveout(100):
             raise RuntimeError(f"K31_CARVEOUT: {LIB} refused it")
         _S["lib"] = so
@@ -79,6 +119,32 @@ class Wide:
             setattr(a, k, v)
         return lib().i8rows_launch(stream, ctypes.byref(a), self._tm, int(PDL if pdl is None else pdl))
 
+    def linear_n(self, xs: list, trailers: list, rb0: list, nrb: list, ldx: list, T: int, y: int, n_ranks: int,
+                 me: int, stream=None, pdl=None, meta=None) -> int:
+        """Multi-peer N-way o_proj (N = 2..8): xs, trailers, rb0, nrb, ldx are global-rank-ordered lists of length n_ranks."""
+        so = lib()
+        if not hasattr(so, "i8rows_launch_n"):
+            raise RuntimeError(f"{LIB} lacks i8rows_launch_n: rebuild it (build.sh)")
+        nr, me = int(n_ranks), int(me)
+        if not 2 <= nr <= MAX_RANKS or not 0 <= me < nr:
+            raise ValueError(f"i8rows.linear_n: invalid n_ranks={nr}, me={me}")
+        if not (len(xs) == len(trailers) == len(rb0) == len(nrb) == len(ldx) == nr):
+            raise ValueError(f"i8rows.linear_n: expected length-{nr} lists")
+        part = _part_scratch(self.q.device, self.N, nr)
+        a = _ArgsN()
+        a.scale = self.s.data_ptr()
+        a.xs = (ctypes.c_void_p * MAX_RANKS)(*[int(x) for x in xs])
+        a.trailers = (ctypes.c_void_p * MAX_RANKS)(*[int(t) if t else 0 for t in trailers])
+        a.y = int(y)
+        a.part = part.data_ptr()
+        a.rb0 = (ctypes.c_int * MAX_RANKS)(*[int(v) for v in rb0])
+        a.nrb = (ctypes.c_int * MAX_RANKS)(*[int(v) for v in nrb])
+        a.ldx = (ctypes.c_int * MAX_RANKS)(*[int(v) for v in ldx])
+        a.xg, a.tg, a.T, a.N, a.K, a.n_ranks, a.me, a.lag = 1024, 0, int(T), self.N, self.K, nr, me, LAG
+        for k, v in (meta or {}).items():
+            setattr(a, k, v)
+        return so.i8rows_launch_n(stream, ctypes.byref(a), self._tm, int(PDL if pdl is None else pdl))
+
     def __call__(self, x: torch.Tensor, out: torch.Tensor = None) -> torch.Tensor:
         """y [T, N] BF16 = x [T, K] BF16 @ W^T."""
         if x.dtype != torch.bfloat16:
@@ -97,6 +163,12 @@ class Wide:
 
 def wanted(N: int, K: int) -> bool:
     return f"{N}x{K}" in SHAPES
+
+
+def linear_n(w: Wide, xs: list, trailers: list, rb0: list, nrb: list, ldx: list, T: int, y: int, n_ranks: int,
+             me: int, stream=None, pdl=None, meta=None) -> int:
+    """Module-level wrapper for Wide.linear_n."""
+    return w.linear_n(xs, trailers, rb0, nrb, ldx, T, y, n_ranks, me, stream, pdl, meta)
 
 
 def of(linear) -> Wide:

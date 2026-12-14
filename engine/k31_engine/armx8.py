@@ -62,9 +62,11 @@ def run(prefix, delta, blocks, norm_weight, qk_weight, output_norm_weight, num_b
 
 def decode_rows(T: int) -> int:
     """The row count of the in_proj call that a decode call of T rows will make (kdaheads.send)."""
-    from . import kdaheads
+    from . import kdaheads, mxproj
     ls = kdaheads.lockstep_live() if kdaheads.ON else None
-    return T if ls is None else mxfp4dg.heads_rows(T, ls.me) or T
+    if ls is None or ls.n_ranks > 2 or mxproj.ON:
+        return T
+    return mxfp4dg.heads_rows(T, ls.me) or T
 
 
 def warm(model) -> None:

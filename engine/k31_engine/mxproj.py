@@ -28,6 +28,16 @@ class _Args(ctypes.Structure):
                [(n, ctypes.c_int) for n in ("T", "station", "light", "trig")]
 
 
+class _HeadsArgs(ctypes.Structure):
+    """csrc/mxproj.cu HeadsArgs (72 bytes): arbitrary (h0, nh) with 2 * nh + 1 <= NP."""
+    _fields_ = [(n, ctypes.c_void_p) for n in ("x", "xs", "out", "stamps")] + \
+               [(n, ctypes.c_longlong) for n in ("ldx", "xs_row", "ld")] + \
+               [(n, ctypes.c_int) for n in ("T", "h0", "nh", "trig")]
+
+
+assert ctypes.sizeof(_HeadsArgs) == 72, "mxproj.cu HeadsArgs is 72 bytes"
+
+
 def lib():
     if _S["lib"] is None:
         so = ctypes.CDLL(LIB)
@@ -38,6 +48,13 @@ def lib():
         so.mxproj_scratch.restype = ctypes.c_longlong
         so.mxproj_maps.argtypes = [V, V, V]
         so.mxproj_launch.argtypes = [V, V, V, I]
+        if hasattr(so, "mxproj_launch_heads"):
+            so.mxproj_heads_args_size.restype = I
+            if so.mxproj_heads_args_size() != ctypes.sizeof(_HeadsArgs):
+                raise RuntimeError(f"{LIB}: HeadsArgs takes {so.mxproj_heads_args_size()} bytes, this module's "
+                                   f"{ctypes.sizeof(_HeadsArgs)}: rebuild it (build.sh)")
+            so.mxproj_launch_heads.restype = I
+            so.mxproj_launch_heads.argtypes = [V, V, V, I]
         if os.environ.get("K31_CARVEOUT", "0") == "1" and so.mxproj_carveout(100):
             raise RuntimeError(f"K31_CARVEOUT: {LIB} refused it")
         _S["lib"] = so
@@ -69,17 +86,35 @@ def maps(q: torch.Tensor, sft: torch.Tensor) -> bytes:
     return m
 
 
-def linear(x: torch.Tensor, q: torch.Tensor, sft: torch.Tensor, N: int, heads: int, stamps=None, light=None) -> torch.Tensor:
-    """mxfp4dg.linear(x, q, sft, N, heads=heads) for up to 24 rows of x."""
+def linear(x: torch.Tensor, q: torch.Tensor, sft: torch.Tensor, N: int, heads, stamps=None, light=None) -> torch.Tensor:
+    """KDA in_proj for up to 24 rows of x. heads: station int (0 or 1 for N = 2) or (h0, nh) tuple for any N = 2..8."""
     T = x.shape[0]
-    c, s = mxfp4dg.quant(x.contiguous(), mxfp4dg.heads_rows(T, heads))
+    if isinstance(heads, (tuple, list)):
+        h0, nh = int(heads[0]), int(heads[1])
+        use_legacy = nh == 48 and h0 in (0, 48)
+        station = h0 // 48 if use_legacy else -1
+    else:
+        station = int(heads)
+        if station not in (0, 1):
+            raise ValueError(f"K31_MXPROJ: scalar station={station} is only valid for N=2; pass (h0, nh) for N>2")
+        h0, nh = station * 48, 48
+        use_legacy = True
+    c, s = mxfp4dg.quant(x.contiguous(), T)
     out = torch.empty((T, NP), dtype=torch.bfloat16, device=x.device)
-    part, cnt = scratch(x.device)
-    a = _Args(c.data_ptr(), s.data_ptr(), out.data_ptr(), part.data_ptr(), cnt.data_ptr(), stamps, c.stride(0), s.stride(1),
-              NP, T, int(heads), LIGHT if light is None else light, 1)
     m = ctypes.create_string_buffer(maps(q, sft), 2 * 128)
-    rc = lib().mxproj_launch(torch.cuda.current_stream().cuda_stream, ctypes.addressof(a), m, int(PDL))
+    so = lib()
+    st = torch.cuda.current_stream().cuda_stream
+    if use_legacy:
+        part, cnt = scratch(x.device)
+        a = _Args(c.data_ptr(), s.data_ptr(), out.data_ptr(), part.data_ptr(), cnt.data_ptr(), stamps, c.stride(0),
+                  s.stride(1), NP, T, station, LIGHT if light is None else light, 1)
+        rc = so.mxproj_launch(st, ctypes.addressof(a), m, int(PDL))
+    else:
+        if not hasattr(so, "mxproj_launch_heads"):
+            raise RuntimeError(f"{LIB} lacks mxproj_launch_heads for heads=({h0}, {nh}): rebuild it (build.sh)")
+        a = _HeadsArgs(c.data_ptr(), s.data_ptr(), out.data_ptr(), stamps, c.stride(0), s.stride(1), NP, T, h0, nh, 1)
+        rc = so.mxproj_launch_heads(st, ctypes.addressof(a), m, int(PDL))
     if rc:
-        raise RuntimeError(f"K31_MXPROJ: launch failed ({rc})")
+        raise RuntimeError(f"K31_MXPROJ: launch failed ({rc}; heads=({h0}, {nh}))")
     _S["n"] += 1
     return out[:, :N]

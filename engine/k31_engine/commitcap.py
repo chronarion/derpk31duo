@@ -126,7 +126,7 @@ def own_heads(heads: int) -> tuple:
             return 0, heads
         ls = kdaheads.lockstep_live()
         if ls is not None:
-            return kdaheads.NH * ls.me, kdaheads.NH
+            return kdaheads.head_range(ls.me, ls.n_ranks)
     return 0, heads
 
 
