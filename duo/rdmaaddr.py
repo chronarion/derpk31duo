@@ -7,6 +7,8 @@ from sysfs and /proc/net/route (no root, no tools; inside a container with the h
   python3 -I duo/rdmaaddr.py --list      every RoCE v2 IPv4 entry here: DEVICE PORT GID NETDEV ADDRESS STATE
   python3 -I duo/rdmaaddr.py --pick      one address of this station on an active RDMA port (the lowest), for tests
                                          that only need some address on the cable
+  python3 -I duo/rdmaaddr.py --check-peers SPEC
+                                         verify a K31_LS_PEERS string against this host's active RoCE v2 ports
 
 DUO_SYSROOT (default /) is put in front of /sys and /proc: the tests point it at fake trees.
 """
@@ -144,6 +146,113 @@ def here_addr() -> str:
     return e.addr
 
 
+def _parse_peer_item(item: str) -> dict:
+    """Parse one K31_LS_PEERS entry 'RANK=host:port[@dev[:gid]]' into a dict."""
+    if "=" not in item:
+        raise ValueError(f"expected RANK=host:port[@dev[:gid]], got {item!r}")
+    r_str, ep = item.split("=", 1)
+    r_str = r_str.strip()
+    if r_str.isdigit():
+        rank = int(r_str)
+    elif len(r_str) == 1 and "A" <= r_str <= "H":
+        rank = ord(r_str) - ord("A")
+    else:
+        raise ValueError(f"invalid peer rank {r_str!r} (expected A..H or 0..7)")
+    if not 0 <= rank < 8:
+        raise ValueError(f"peer rank {r_str!r} out of range 0..7")
+    peer = chr(ord("A") + rank)
+    ep = ep.strip()
+    dev_s, gid_i = "", -1
+    if "@" in ep:
+        hp, dg = ep.split("@", 1)
+        if not dg:
+            raise ValueError(f"empty @dev in {item!r}")
+        if ":" in dg:
+            dev_s, gid_s = dg.rsplit(":", 1)
+            if not dev_s:
+                raise ValueError(f"empty @dev in {item!r}")
+            try:
+                gid_i = int(gid_s)
+            except ValueError as ex:
+                raise ValueError(f"invalid GID index {gid_s!r} in {item!r}") from ex
+            if gid_i < 0:
+                raise ValueError(f"negative GID index {gid_i} in {item!r}")
+        else:
+            dev_s = dg
+    else:
+        hp = ep
+    if ":" not in hp:
+        raise ValueError(f"expected host:port in {item!r}")
+    host, port_s = hp.rsplit(":", 1)
+    try:
+        port = int(port_s)
+    except ValueError as ex:
+        raise ValueError(f"invalid port {port_s!r} in {item!r}") from ex
+    if not host or not 1 <= port <= 65535:
+        raise ValueError(f"invalid host:port in {item!r}")
+    return {"rank": rank, "peer": peer, "host": host, "port": port, "dev": dev_s, "gid": gid_i}
+
+
+def resolve_peers(spec: str, root: str = "") -> list:
+    """Parse a K31_LS_PEERS string and verify each entry's @dev[:gid] (or routed RDMA port) exists and is active RoCE v2.
+    Returns a list of structured dicts: {rank, peer, host, port, dev, gid, entry, ok, error}."""
+    raw = (spec or "").strip()
+    if not raw:
+        return [{"rank": -1, "peer": "", "host": "", "port": 0, "dev": "", "gid": -1,
+                 "entry": None, "ok": False, "error": "empty K31_LS_PEERS"}]
+    items = [x.strip() for x in raw.split(",") if x.strip()]
+    if not items:
+        return [{"rank": -1, "peer": "", "host": "", "port": 0, "dev": "", "gid": -1,
+                 "entry": None, "ok": False, "error": "empty K31_LS_PEERS"}]
+    es = entries(root)
+    seen = set()
+    out = []
+    for item in items:
+        try:
+            p = _parse_peer_item(item)
+        except ValueError as ex:
+            out.append({"rank": -1, "peer": "", "host": "", "port": 0, "dev": "", "gid": -1,
+                        "entry": None, "ok": False, "error": str(ex)})
+            continue
+        if p["rank"] in seen:
+            out.append({**p, "entry": None, "ok": False, "error": f"duplicate peer rank {p['peer']}"})
+            continue
+        seen.add(p["rank"])
+        dev_s, gid_i, host = p["dev"], p["gid"], p["host"]
+        if dev_s and gid_i >= 0:
+            m = [e for e in es if e.dev == dev_s and e.gid == gid_i]
+            if not m:
+                out.append({**p, "entry": None, "ok": False, "error": f"no RoCE v2 IPv4 entry for {dev_s}:{gid_i}"})
+            elif not m[0].active:
+                out.append({**p, "entry": m[0], "ok": False, "error": f"{dev_s}:{gid_i} ({m[0].netdev or '-'}) is DOWN"})
+            else:
+                out.append({**p, "entry": m[0], "ok": True, "error": ""})
+        elif dev_s:
+            m = [e for e in es if e.dev == dev_s]
+            if not m:
+                out.append({**p, "entry": None, "ok": False, "error": f"no RoCE v2 IPv4 entry for device {dev_s}"})
+            else:
+                routed = find(host, root)
+                if routed is not None and routed.dev == dev_s:
+                    e = routed
+                else:
+                    act = [x for x in m if x.active]
+                    e = act[0] if act else m[0]
+                if not e.active:
+                    out.append({**p, "entry": e, "ok": False, "error": f"{dev_s} ({e.netdev or '-'}) is DOWN"})
+                else:
+                    out.append({**p, "entry": e, "ok": True, "error": ""})
+        else:
+            e = find(host, root)
+            if e is None:
+                out.append({**p, "entry": None, "ok": False, "error": f"no RDMA (RoCE v2) port routes to {host}"})
+            elif not e.active:
+                out.append({**p, "entry": e, "ok": False, "error": f"{e.dev}:{e.gid} ({e.netdev or '-'}) for {host} is DOWN"})
+            else:
+                out.append({**p, "entry": e, "ok": True, "error": ""})
+    return out
+
+
 def main(argv) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
@@ -152,6 +261,20 @@ def main(argv) -> int:
         for e in entries():
             print(e.dev, e.port, e.gid, e.netdev or "-", e.addr, "ACTIVE" if e.active else "DOWN")
         return 0
+    if argv[0] == "--check-peers":
+        if len(argv) != 2:
+            print("usage: rdmaaddr.py --check-peers SPEC", file=sys.stderr)
+            return 2
+        res = resolve_peers(argv[1])
+        ok = bool(res) and all(r["ok"] for r in res)
+        for r in res:
+            if r["ok"]:
+                e = r["entry"]
+                print(f"ok {r['peer']} {r['host']}:{r['port']} {e.dev} {e.port} {e.gid} {e.netdev or '-'} {e.addr} ACTIVE")
+            else:
+                ep = f"{r['host']}:{r['port']}" if r["host"] else "-"
+                print(f"PROBLEM {r['peer'] or '-'} {ep} {r['error']}")
+        return 0 if ok else 1
     e = pick() if argv[0] == "--pick" else find(argv[0])
     if e is None:
         return 1

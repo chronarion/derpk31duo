@@ -2,6 +2,7 @@
 sentence with the fix. It only reads; it changes nothing on the host.
 
   python3 -I duo/hostcheck.py full  [--link A --peer B] [--link2 A --peer2 B] [--config FILE]
+  python3 -I duo/hostcheck.py full  [--edge PEER:LOCAL:PEER ...] [--peers-env SPEC] [--config FILE]
   python3 -I duo/hostcheck.py quick [the same]
 
 full: every check, for `./duo.sh check` (a few seconds; it runs nvidia-smi, ethtool, ibv_devinfo, docker, timedatectl
@@ -146,6 +147,129 @@ def check_cable(link: str, peer: str, name: str, key: str, full: bool) -> None:
         else:
             say("PROBLEM", f"{name}: {peer} does not answer: is the cable in, and is the address set on both "
                            f"stations? (pair.env: the other station's address)")
+
+
+def _edge_prefix(a: str, b: str) -> int:
+    x, y = int(ipaddress.IPv4Address(a)), int(ipaddress.IPv4Address(b))
+    n = 30
+    while n > 0 and (x >> (32 - n)) != (y >> (32 - n)):
+        n -= 1
+    return n
+
+
+def _parse_edge(raw: str) -> tuple:
+    """Parse 'PEER:LOCAL_IP[/PFX]:PEER_IP' -> (rank, peer, local_ip, peer_ip, network)."""
+    parts = raw.split(":")
+    if len(parts) != 3:
+        raise ValueError(f"edge {raw!r}: expected PEER:LOCAL_IP[/PFX]:PEER_IP")
+    peer_s, local_s, peer_ip_s = (p.strip() for p in parts)
+    if len(peer_s) != 1 or not ("A" <= peer_s <= "H"):
+        raise ValueError(f"edge {raw!r}: invalid peer role {peer_s!r} (expected A..H)")
+    rank = ord(peer_s) - ord("A")
+    if "/" in local_s:
+        lip_s, pf_s = local_s.split("/", 1)
+        try:
+            pf = int(pf_s)
+        except ValueError as ex:
+            raise ValueError(f"link to {peer_s}: invalid prefix /{pf_s} in {raw!r}") from ex
+        if not 1 <= pf <= 30:
+            raise ValueError(f"link to {peer_s}: prefix /{pf} out of range 1..30")
+    else:
+        lip_s, pf = local_s, None
+    try:
+        lip = ipaddress.IPv4Address(lip_s)
+        pip = ipaddress.IPv4Address(peer_ip_s)
+    except ValueError as ex:
+        raise ValueError(f"link to {peer_s}: {lip_s} / {peer_ip_s} are not IPv4 addresses") from ex
+    if lip == pip:
+        raise ValueError(f"link to {peer_s}: local and peer addresses are the same ({lip})")
+    if pf is None:
+        pf = _edge_prefix(str(lip), str(pip))
+        if pf <= 0:
+            raise ValueError(f"link to {peer_s}: {lip} / {pip} do not share a point-to-point subnet")
+    net = ipaddress.IPv4Network(f"{lip}/{pf}", strict=False)
+    if pip not in net:
+        raise ValueError(f"link to {peer_s}: peer {pip} is outside {net}")
+    return rank, peer_s, str(lip), str(pip), net
+
+
+def check_edges(raw_edges: list, peers_env: str, full: bool) -> None:
+    """Full-mesh cable checks: per-edge check_cable, non-overlapping subnets, distinct ConnectX ports, K31_LS_PEERS."""
+    parsed = []
+    seen_peers = set()
+    for raw in raw_edges:
+        try:
+            ed = _parse_edge(raw)
+        except ValueError as ex:
+            say("PROBLEM", str(ex))
+            continue
+        if ed[1] in seen_peers:
+            say("PROBLEM", f"duplicate --edge for peer {ed[1]}")
+            continue
+        seen_peers.add(ed[1])
+        parsed.append(ed)
+    parsed.sort(key=lambda x: x[0])
+    for i in range(len(parsed)):
+        for j in range(i + 1, len(parsed)):
+            if parsed[i][4].overlaps(parsed[j][4]):
+                say("PROBLEM", f"links to {parsed[i][1]} ({parsed[i][4]}) and {parsed[j][1]} ({parsed[j][4]}) "
+                               "have overlapping subnets: each peer cable needs its own non-overlapping subnet")
+    for _, peer, local_ip, peer_ip, _ in parsed:
+        check_cable(local_ip, peer_ip, f"link to {peer}", f"edge_{peer}", full)
+    resolved = []
+    for _, peer, local_ip, _, _ in parsed:
+        e = rdmaaddr.find(local_ip, ROOT)
+        if e is not None and e.addr == local_ip:
+            resolved.append((peer, local_ip, e))
+    if len(resolved) >= 2:
+        by_port = {}
+        shared = []
+        for peer, local_ip, e in resolved:
+            key = (e.dev, e.port)
+            if key in by_port:
+                prev_peer, prev_ip = by_port[key]
+                if prev_ip != local_ip:
+                    shared.append((prev_peer, peer, e.dev, e.port, e.netdev))
+            else:
+                by_port[key] = (peer, local_ip)
+        if shared:
+            for p1, p2, dev, port, nd in shared:
+                say("warn", f"links to {p1} and {p2} share ConnectX port {dev}/{port} ({nd}): a full mesh runs best "
+                            "with one dedicated ConnectX port per peer")
+        elif len(resolved) == len(parsed) and len(by_port) == len(resolved):
+            desc = ", ".join(f"{p}={e.dev}/{e.port}" for p, _, e in resolved)
+            say("ok", f"all {len(resolved)} peer links use distinct ConnectX ports ({desc})")
+    if peers_env:
+        res = rdmaaddr.resolve_peers(peers_env, ROOT)
+        edge_by_peer = {peer: (local_ip, peer_ip) for _, peer, local_ip, peer_ip, _ in parsed}
+        bad_env = False
+        for r in res:
+            if not r["ok"]:
+                say("PROBLEM", f"K31_LS_PEERS ({r['peer'] or '-'}): {r['error']}")
+                bad_env = True
+        env_peers = {r["peer"] for r in res if r["peer"]}
+        if env_peers != set(edge_by_peer):
+            say("PROBLEM", f"K31_LS_PEERS peers {sorted(env_peers)} do not match --edge peers {sorted(edge_by_peer)}")
+            bad_env = True
+        for r in res:
+            p = r["peer"]
+            if p not in edge_by_peer:
+                continue
+            local_ip, peer_ip = edge_by_peer[p]
+            if r["host"] not in (local_ip, peer_ip):
+                say("PROBLEM", f"K31_LS_PEERS entry for {p}: host {r['host']} matches neither local {local_ip} nor peer {peer_ip}")
+                bad_env = True
+            if r["dev"]:
+                e_loc = rdmaaddr.find(local_ip, ROOT)
+                if e_loc is None or e_loc.addr != local_ip:
+                    bad_env = True
+                elif r["dev"] != e_loc.dev or (r["gid"] >= 0 and r["gid"] != e_loc.gid):
+                    want_dg = f"{e_loc.dev}:{e_loc.gid}"
+                    got_dg = f"{r['dev']}:{r['gid']}" if r["gid"] >= 0 else r["dev"]
+                    say("PROBLEM", f"K31_LS_PEERS entry for {p}: @{got_dg} does not match local port {want_dg} for {local_ip}")
+                    bad_env = True
+        if not bad_env and res:
+            say("ok", f"K31_LS_PEERS matches all {len(edge_by_peer)} peer links and local RDMA devices")
 
 
 # --------------------------------------------------------------------------------------------- Data Direct
@@ -577,6 +701,8 @@ def main(argv) -> int:
     ap.add_argument("--peer", default="")
     ap.add_argument("--link2", default="")
     ap.add_argument("--peer2", default="")
+    ap.add_argument("--edge", action="append", default=[], help="PEER:LOCAL_IP[/PFX]:PEER_IP (repeat for N > 2 mesh)")
+    ap.add_argument("--peers-env", default="", help="K31_LS_PEERS spec to verify against --edge and local RDMA ports")
     ap.add_argument("--config", action="append", default=[], help="config.env, then config.local.env (repeat)")
     ap.add_argument("--engine-running", action="store_true", help="skip the drive's read test")
     ap.add_argument("--skip", default="", help="checks to leave out: cable,direct,gpus,host,docker,clock,data")
@@ -596,10 +722,20 @@ def main(argv) -> int:
     if "cable" not in skip:
         if not rdmaaddr.entries(ROOT) and not ls("/sys/class/infiniband"):
             say("PROBLEM", "no RDMA device here: the ConnectX-8's RDMA driver (mlx5_ib) is not loaded")
+        elif a.edge:
+            check_edges(a.edge, a.peers_env, full)
         elif a.link:
             check_cable(a.link, a.peer, "cable", "cable", full)
             if a.link2:
                 check_cable(a.link2, a.peer2, "second cable", "cable2", full)
+        elif a.peers_env:
+            for r in rdmaaddr.resolve_peers(a.peers_env, ROOT):
+                if r["ok"]:
+                    e = r["entry"]
+                    say("ok", f"K31_LS_PEERS {r['peer']} ({r['host']}:{r['port']}): "
+                              f"{e.dev}/{e.port}/gid{e.gid} ({e.netdev or '-'}) ACTIVE")
+                else:
+                    say("PROBLEM", f"K31_LS_PEERS ({r['peer'] or '-'}): {r['error']}")
     if "direct" not in skip:
         check_direct()
     if "data" not in skip:
