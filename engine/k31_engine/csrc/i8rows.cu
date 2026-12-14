@@ -1402,7 +1402,9 @@ static bool xa_on() {
   return on;
 }
 static bool xa_takes(const Args *a) { return a->T > 8 && xa_on(); }
+#ifndef KDACORE_EMU
 static bool xa_takes_n(const ArgsN *a) { return a->T > 8 && xa_on(); }
+#endif
 long long i8rows_smem_xa(int T) {
   return T <= 16 ? (long long)ShapeX<2>::RING_B + ShapeX<2>::XS_B : (long long)ShapeX<3>::RING_B + ShapeX<3>::XS_B;
 }

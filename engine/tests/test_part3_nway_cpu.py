@@ -367,8 +367,13 @@ fake_ls5 = types.SimpleNamespace(
     plan_word=types.SimpleNamespace(data_ptr=lambda: 0x3000),
     status_d=0x4000, stamps_k=None,
 )
-xs5, tr5, rb0_5, nrb_5, ldx_5, meta5 = LS.LockStep.kda_recv_n(fake_ls5, idx=5, T=8, whole=False)
-xs5w, tr5w, rb0_5w, nrb_5w, ldx_5w, meta5w = LS.LockStep.kda_recv_n(fake_ls5, idx=5, T=8, whole=True)
+_saved_bound = LS._bound
+LS._bound = lambda: LS.EAGER_TIMEOUT_NS
+try:
+    xs5, tr5, rb0_5, nrb_5, ldx_5, meta5 = LS.LockStep.kda_recv_n(fake_ls5, idx=5, T=8, whole=False)
+    xs5w, tr5w, rb0_5w, nrb_5w, ldx_5w, meta5w = LS.LockStep.kda_recv_n(fake_ls5, idx=5, T=8, whole=True)
+finally:
+    LS._bound = _saved_bound
 off5 = (5 % LS.KDA_SLOTS) * fake_ls5.kda_slot
 check("LockStep.kda_recv_n produces exact global-rank buffers, trailers, rb0, nrb, ldx for uneven N=5",
       rb0_5 == [0, 3, 6, 8, 10] and nrb_5 == [3, 3, 2, 2, 2]
