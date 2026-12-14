@@ -76,6 +76,25 @@ typedef struct duo_desc {     // a descriptor of a ring-mode channel (16 B)
   volatile uint64_t dst_off;
 } duo_desc;
 
+// multi-peer 1 -> P fan-out (N-way lockstep, N <= 8): one doorbell replicates each write to ndests peers (each dest may
+// ride a distinct RDMA device / protection domain with its own src MR and rkey)
+#define DUO_MAX_PEERS 7
+
+typedef struct duo_dest {
+  duo_qp *qp;
+  const duo_mr *src;          // source region registered on this qp's duo_dev
+  uint64_t dst_addr;          // this peer's landing region base
+  uint32_t rkey;
+} duo_dest;
+
+typedef struct duo_chan2 {
+  duo_dest dests[DUO_MAX_PEERS];
+  int ndests;                 // 1 .. DUO_MAX_PEERS
+  duo_bell *bell;             // host pointer of the doorbell
+  uint32_t ring;              // 0 or K (ring of K duo_desc after the bell's line)
+  uint32_t part;              // ring mode: 0, or payload bytes behind each part flag
+} duo_chan2;
+
 // dev: the RDMA device (e.g. "mlx5_1"); port 1; gid_index: its RoCE v2 IPv4 entry (duo/rdmaaddr.py finds both)
 duo_dev *duo_dev_open(const char *name, int port, int gid_index);
 void duo_dev_close(duo_dev *d);
@@ -110,6 +129,9 @@ int duo_inflight(duo_qp *q);
 
 // the proxy: watches chans[i].bell and posts the writes; spins on `core` (-1: no pinning)
 duo_proxy *duo_proxy_start(const duo_chan *chans, int nchans, int core);
+// multi-peer fan-out proxy: watches chans[i].bell and posts each write to dests[0..ndests-1]
+duo_proxy *duo_proxy_start_fanout(const duo_chan2 *chans, int nchans, int core);
+int duo_chan2_size(void);
 uint64_t duo_proxy_posts(duo_proxy *p);   // writes posted so far
 int duo_proxy_failed(duo_proxy *p);       // 1 after a failed post (the proxy then stops)
 void duo_proxy_stop(duo_proxy *p);

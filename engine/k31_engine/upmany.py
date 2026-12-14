@@ -12,6 +12,7 @@ ON = os.environ.get("K31_LS_MANY_UP", "0") == "1"
 LIB = os.environ.get("K31_UPMANY_LIB", "/duo/libupmany.so")
 PDL = os.environ.get("K31_PDL", "1") == "1"
 LO, HI = 9, 24
+MAX_PEERS = 7
 _S: dict = {"lib": None, "maps": {}}
 
 
@@ -21,6 +22,18 @@ class _Args(ctypes.Structure):
                                                "status", "stamps")] + \
                [(n, ctypes.c_ulonglong) for n in ("tag", "timeout_ns")] + [("eps", ctypes.c_float)] + \
                [(n, ctypes.c_int) for n in ("T", "N", "R")]
+
+
+class _ArgsN(ctypes.Structure):
+    """duo/upmany.cu ArgsN, field by field (N = 2 .. 8)."""
+    _fields_ = [("peers", ctypes.c_void_p * MAX_PEERS)] + \
+               [(n, ctypes.c_void_p) for n in ("own", "g", "scale", "y", "s_peer", "cks", "plan", "seq_ctr",
+                                               "status", "stamps")] + \
+               [(n, ctypes.c_ulonglong) for n in ("tag", "timeout_ns")] + [("eps", ctypes.c_float)] + \
+               [(n, ctypes.c_int) for n in ("T", "N", "R", "n_ranks", "me")]
+
+
+assert ctypes.sizeof(_ArgsN) == 176, "upmany.cu ArgsN is 176 bytes"
 
 
 def lib():
@@ -33,6 +46,13 @@ def lib():
         so.upmany_map.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         so.upmany_launch.restype = ctypes.c_int
         so.upmany_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        if hasattr(so, "upmany_launch_n"):
+            so.upmany_args_n_size.restype = ctypes.c_int
+            if so.upmany_args_n_size() != ctypes.sizeof(_ArgsN):
+                raise RuntimeError(f"{LIB}: ArgsN takes {so.upmany_args_n_size()} bytes there, "
+                                   f"{ctypes.sizeof(_ArgsN)} here: rebuild it")
+            so.upmany_launch_n.restype = ctypes.c_int
+            so.upmany_launch_n.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         _S["lib"] = so
     return _S["lib"]
 
@@ -72,4 +92,34 @@ def run(own: torch.Tensor, peer_slot: int, norm_w: torch.Tensor, sh: torch.Tenso
                              int(PDL if pdl is None else pdl))
     if rc:
         raise RuntimeError(f"K31_LS_MANY_UP: launch failed ({rc}; {T} rows)")
+    return sh
+
+
+def run_n(own: torch.Tensor, peer_slots: list, norm_w: torch.Tensor, sh: torch.Tensor, iw, eps: float, cks, plan,
+          seq_ctr, tag: int, status: int, timeout_ns: int, n_ranks: int, me: int, stamps=None, pdl: bool = None,
+          s_peer: int = None) -> torch.Tensor:
+    """Multi-peer upmany (N = 2 .. 8): canonical 0 .. N - 1 FP32 __fadd_rn reduction of routed partials."""
+    n_ranks, me = int(n_ranks), int(me)
+    if not 2 <= n_ranks <= MAX_PEERS + 1 or not 0 <= me < n_ranks:
+        raise ValueError(f"K31_LS_MANY_UP: invalid n_ranks={n_ranks}, me={me}")
+    if len(peer_slots) != n_ranks - 1:
+        raise ValueError(f"K31_LS_MANY_UP: expected {n_ranks - 1} peer slots, got {len(peer_slots)}")
+    if s_peer is not None and n_ranks > 2:
+        raise RuntimeError("K31_LS_MANY_UP: s_peer (K31_LS_MANY_HALF) is not supported for n_ranks > 2 yet")
+    so = lib()
+    if not hasattr(so, "upmany_launch_n"):
+        raise RuntimeError(f"{LIB} lacks upmany_launch_n: rebuild duo/build.sh")
+    T = own.shape[0]
+    assert own.is_contiguous() and own.dtype == torch.bfloat16 and tuple(own.shape) == (T, 3584)
+    assert sh.is_contiguous() and sh.dtype == torch.bfloat16 and tuple(sh.shape) == (T, 7168)
+    g = norm_w if norm_w.dtype == torch.bfloat16 and norm_w.is_contiguous() else norm_w.to(torch.bfloat16).contiguous()
+    ps = (ctypes.c_void_p * MAX_PEERS)(*[int(p) for p in peer_slots])
+    a = _ArgsN(peers=ps, own=own.data_ptr(), g=g.data_ptr(), scale=iw.s.data_ptr(), y=sh.data_ptr(), s_peer=s_peer,
+               cks=cks.data_ptr() if cks is not None else None, plan=plan.data_ptr(), seq_ctr=seq_ctr.data_ptr(),
+               status=status, stamps=stamps.data_ptr() if stamps is not None else None, tag=tag, timeout_ns=timeout_ns,
+               eps=float(eps), T=T, N=7168, R=0, n_ranks=n_ranks, me=me)
+    rc = so.upmany_launch_n(torch.cuda.current_stream().cuda_stream, ctypes.byref(a), _map(iw),
+                            int(PDL if pdl is None else pdl))
+    if rc:
+        raise RuntimeError(f"K31_LS_MANY_UP: launch_n failed ({rc}; {T} rows, n_ranks={n_ranks})")
     return sh

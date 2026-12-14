@@ -13,9 +13,37 @@ class Remote(ctypes.Structure):
     _fields_ = [("addr", U64), ("len", U64), ("rkey", U32), ("qpn", U32), ("psn", U32), ("gid", ctypes.c_uint8 * 16)]
 
 
+DUO_MAX_PEERS = 7
+
+
 class Chan(ctypes.Structure):
     _fields_ = [("qp", V), ("src", ctypes.POINTER(MR)), ("dst_addr", U64), ("rkey", U32), ("bell", V), ("ring", U32),
                 ("part", U32)]
+
+
+class Dest(ctypes.Structure):
+    _fields_ = [("qp", V), ("src", ctypes.POINTER(MR)), ("dst_addr", U64), ("rkey", U32)]
+
+
+class Chan2(ctypes.Structure):
+    _fields_ = [("dests", Dest * DUO_MAX_PEERS), ("ndests", I32), ("bell", V), ("ring", U32), ("part", U32)]
+
+
+class XRecvNArgs(ctypes.Structure):
+    """duo/duok.cu XRecvNArgs: multi-peer canonical FP32 reduction receive."""
+    _fields_ = [("peers", V * DUO_MAX_PEERS), ("own", V), ("my_cks", V), ("owner_p", V), ("out", V),
+                ("stamps", V), ("status", V), ("seq_ctr", V), ("hsrc", V), ("nrows", V), ("dump", V),
+                ("seq", U64), ("my_owner", U64), ("timeout_ns", U64), ("row0", ctypes.c_longlong),
+                ("T", I32), ("H", I32), ("nch", I32), ("wire", I32), ("hcols", I32), ("dump_rows", I32),
+                ("stamp_mask", U32), ("seq_col", I32), ("n_ranks", I32), ("me", I32)]
+
+
+def make_chan2(dests: list, bell: int, ring: int = 0, part: int = 0) -> Chan2:
+    """Build a Chan2 from 1..DUO_MAX_PEERS Dest objects."""
+    if not 1 <= len(dests) <= DUO_MAX_PEERS:
+        raise ValueError(f"make_chan2: {len(dests)} dests (expected 1..{DUO_MAX_PEERS})")
+    arr = (Dest * DUO_MAX_PEERS)(*dests)
+    return Chan2(arr, len(dests), bell, ring, part)
 
 
 def port_for(addr: str = "", dev: str = "", gid: int = -1) -> tuple:
@@ -71,6 +99,15 @@ def _load(dirname: str):
     lk.duo_tcp_swap.restype = I32
     lk.duo_proxy_start.restype = V
     lk.duo_proxy_start.argtypes = [ctypes.POINTER(Chan), I32, I32]
+    if hasattr(lk, "duo_proxy_start_fanout"):
+        lk.duo_proxy_start_fanout.restype = V
+        lk.duo_proxy_start_fanout.argtypes = [ctypes.POINTER(Chan2), I32, I32]
+    if hasattr(lk, "duo_chan2_size"):
+        lk.duo_chan2_size.restype = I32
+        lk.duo_chan2_size.argtypes = []
+        if lk.duo_chan2_size() != ctypes.sizeof(Chan2):
+            raise RuntimeError(f"{dirname}/libduolink.so: duo_chan2 takes {lk.duo_chan2_size()} bytes there, "
+                               f"{ctypes.sizeof(Chan2)} here: rebuild duo/build.sh")
     for f in ("duo_proxy_posts", "duo_proxy_parts"):
         getattr(lk, f).restype = U64
         getattr(lk, f).argtypes = [V]
@@ -144,6 +181,14 @@ def _load(dirname: str):
     if hasattr(dk, "duok_cksum_mode"):                              # (K31_LS_CKSUM_V: k_cksum_v for calls past 65,536 words)
         dk.duok_cksum_mode.argtypes = [I32]
         dk.duok_cksum_mode.restype = I32
+    if hasattr(dk, "duok_x_recv_n"):
+        dk.duok_x_recv_n_size.argtypes = []
+        dk.duok_x_recv_n_size.restype = I32
+        if dk.duok_x_recv_n_size() != ctypes.sizeof(XRecvNArgs):
+            raise RuntimeError(f"{dirname}/libduok.so: XRecvNArgs takes {dk.duok_x_recv_n_size()} bytes there, "
+                               f"{ctypes.sizeof(XRecvNArgs)} here: rebuild duo/build.sh")
+        dk.duok_x_recv_n.argtypes = [V, ctypes.POINTER(XRecvNArgs)]
+        dk.duok_x_recv_n.restype = I32
     return lk, dk
 
 
@@ -217,7 +262,16 @@ class Link:
     def proxy(self, chans: list, core: int):
         arr = (Chan * len(chans))(*chans)
         self._chans = (arr, chans)          # keep the structures (and the MRs they point to) alive
+        self._chans_keep = getattr(self, "_chans_keep", []) + [(arr, chans)]
         return self.check(self.lk.duo_proxy_start(arr, len(chans), core), "proxy")
+
+    def proxy_fanout(self, chans: list, core: int):
+        if not hasattr(self.lk, "duo_proxy_start_fanout"):
+            raise RuntimeError("libduolink.so lacks duo_proxy_start_fanout: rebuild duo/build.sh")
+        arr = (Chan2 * len(chans))(*chans)
+        self._chans = (arr, chans)
+        self._chans_keep = getattr(self, "_chans_keep", []) + [(arr, chans)]
+        return self.check(self.lk.duo_proxy_start_fanout(arr, len(chans), core), "proxy_fanout")
 
     def device_alloc(self, n: int) -> int:
         p = self.dk.duok_alloc(n)
