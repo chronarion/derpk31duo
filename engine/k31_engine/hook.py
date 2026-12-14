@@ -1110,9 +1110,13 @@ def _rowmap() -> dict:
                 nb = _layer_count(BAND_MAP_PATH, int(k), BAND_N) if BAND_N else 0   # K31_BAND_MAP
                 g = _layer_count(BANK_MAP_PATH, int(k), BANK)                       # K31_BANK_MAP
                 c0 = (h if (BANK_EXCL or PROMOTE <= 0) else 0) + nb
-                if BANK_EXCL and h + nb + g > len(v):
-                    raise RuntimeError(f"K31: layer {k}: {h} rows + {nb} band + {g} bank records exceed its {len(v)} "
-                                       f"ranked experts (K31_HBM_MAP / K31_BAND_MAP / K31_BANK_MAP)")
+                if BANK_EXCL:
+                    if mine is None and h + nb + g > len(v):
+                        raise RuntimeError(f"K31: layer {k}: {h} rows + {nb} band + {g} bank records exceed its {len(v)} "
+                                           f"ranked experts (K31_HBM_MAP / K31_BAND_MAP / K31_BANK_MAP)")
+                    if mine is not None and h + nb > len(v):
+                        raise RuntimeError(f"K31: layer {k}: {h} rows + {nb} band records exceed its {len(v)} "
+                                           f"ranked experts (K31_HBM_MAP / K31_BAND_MAP)")
                 _rowmap_cache[int(k)] = {"hbm": sorted(int(e) for e in v[:h]),
                                          "band": [int(e) for e in v[h:h + nb]],
                                          "bank": sorted(int(e) for e in v[c0:c0 + g]) if mine is None else mine[int(k)]}
