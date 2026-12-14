@@ -130,6 +130,9 @@ cp config.example.env config.env     # edit it: where the model files are
 The service is then an OpenAI-compatible API on `http://127.0.0.1:8113`, model name `kimi-k3.1-pro`. `./duo.sh status`
 shows how it is doing, `./duo.sh down` stops both stations. [docs/operations.md](docs/operations.md) covers the rest.
 
+For three stations in a direct-cabled triangle mesh (**derpk31trio**), see [docs/trio.md](docs/trio.md) and the
+cross-station determinism contract in [docs/nway-reduction.md](docs/nway-reduction.md).
+
 ## Images
 
 Requests can carry images, the OpenAI way (`image_url` parts: an `https` link or a `data:` URL); the service fetches a
