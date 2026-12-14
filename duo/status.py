@@ -44,7 +44,7 @@ def main() -> None:
         other = "the other station's" if two else "peers'"
         print(f"  {name(s):<18} " + ("down" if s in h["down"] else f"up; {e.get('seq', 0)} steps together, {v[0]} "
                                      f"messages lost, {v[1]} inputs unlike {other}"
-                                     + (f"; after the other station left: {after} (expected)" if after else "")))
+                                     + (f"; after {'the other station' if two else 'a peer'} left: {after} (expected)" if after else "")))
     for t, text in h["log"][-3:]:
         print(f"  {time.strftime('%H:%M:%S', time.localtime(t))}     {text}")
 

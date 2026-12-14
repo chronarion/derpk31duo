@@ -20,8 +20,11 @@ Per layer j > 0 and station (call 0 of each layer; latched forwards):
 With the two stations' stamp snapshots v3 (ls-stamps3-ROLE.bin) as well, their stage 0 counts (latched by the same
 sequence) are joined to the phase rows and the work difference is fitted on the count differences (own picks, exact
 distinct experts, staged distinct, band and mean picks): round 10 section 8's first item.
-   python3 -I lsphase.py ls-phase-A.bin ls-phase-B.bin [ls-stamps3-A.bin ls-stamps3-B.bin] [CALLS=8]"""
+   python3 -I lsphase.py ls-phase-A.bin ls-phase-B.bin [ls-stamps3-A.bin ls-stamps3-B.bin] [CALLS=8]
+   python3 -I lsphase.py ls-phase-A.bin ls-phase-B.bin ls-phase-C.bin [...] [ls-stamps3-A.bin ...] [CALLS=8]"""
 import math
+import os
+import re
 import struct
 import sys
 
@@ -97,7 +100,6 @@ NAMES = ("own", "exact", "staged", "band", "mean", "cut", "mm")
 
 def counts(path, calls):
     """{(step, j): counts tuple} of a station's v3 stamp snapshots (call 0 of each layer, latched by the sequence)."""
-    import os
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import lsstamps
     out = {}
@@ -140,70 +142,135 @@ def ols(X, y):
     return beta, 1 - ssr / sst if sst > 0 else float("nan")
 
 
+def infer_role(path: str, idx: int) -> str:
+    m = re.search(r"ls-phase-([A-H])(?:\.|-|$)", os.path.basename(path))
+    return m.group(1) if m else chr(ord("A") + idx)
+
+
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.isdigit()]
     calls = int(next((a for a in sys.argv[1:] if a.isdigit()), "8"))
-    pa, pb = phases(records(snapshots(args[0]), calls)), phases(records(snapshots(args[1]), calls))
-    keys = sorted(set(pa) & set(pb))
-    print(f"phase stamps: A {len(pa)} layer rows, B {len(pb)}, paired {len(keys)} "
-          f"({len(set(k[0] for k in keys))} forwards)")
+    if len(args) < 2:
+        raise SystemExit("usage: lsphase.py ls-phase-A.bin ls-phase-B.bin [ls-phase-C.bin ...] [ls-stamps3-*.bin ...] [CALLS=8]")
+    phase_args = [a for a in args if "stamps" not in os.path.basename(a)]
+    stamp_args = [a for a in args if "stamps" in os.path.basename(a)]
+    # Preserve 2-file and 4-file (2 phase + 2 stamps3) legacy output byte-identically
+    if len(args) == 2 or (len(args) == 4 and len(phase_args) == 2 and len(stamp_args) == 2):
+        pa, pb = phases(records(snapshots(args[0]), calls)), phases(records(snapshots(args[1]), calls))
+        keys = sorted(set(pa) & set(pb))
+        print(f"phase stamps: A {len(pa)} layer rows, B {len(pb)}, paired {len(keys)} "
+              f"({len(set(k[0] for k in keys))} forwards)")
+        if not keys:
+            return 0
+        dw = [pa[k]["work"] - pb[k]["work"] for k in keys]
+        vd = sd(dw) ** 2
+        print(f"work difference A - B: mean {mean(dw):+.2f} us, sd {sd(dw):.2f}")
+        print("phase       A mean / sd     B mean / sd    corr(A, B)   share of var(work A - B)")
+        for name in ("attention", "moe", "rtx", "send", "work", "wait", "tail"):
+            a = [pa[k][name] for k in keys]
+            b = [pb[k][name] for k in keys]
+            dd = [x - y for x, y in zip(a, b)]
+            cov = sum((x - mean(dd)) * (y - mean(dw)) for x, y in zip(dd, dw)) / max(1, len(dd) - 1)
+            share = cov / vd if vd > 0 else float("nan")
+            print(f"{name:10s} {mean(a):7.2f} / {sd(a):6.2f}  {mean(b):7.2f} / {sd(b):6.2f}   {corr(a, b):7.3f}      "
+                  f"{share if name not in ('work', 'wait', 'tail') else float('nan'):6.3f}")
+        for side, path in (("A", args[0]), ("B", args[1])):   # k_up_rows against this station's ring, p50 / mean
+            rr = list(records(snapshots(path), calls).values())
+            ahead = any(r[11] > 0 for r in rr)
+
+            def pm(f):
+                v = sorted(f(r) / 1e3 for r in rr if not ahead or (r[11] > 0 and r[13] > 0))
+                return f"{v[len(v) // 2]:+.1f} / {mean(v):+.1f}" if v else "-"
+            print(f"k_up_rows after the ring, {side}, p50 / mean us: launch {pm(lambda r: r[4] - r[3])}, x and weights ready "
+                  f"{pm(lambda r: r[5] - r[3])}, the peer's partial seen {pm(lambda r: r[6] - r[3])}, end "
+                  f"{pm(lambda r: r[8] - r[3])}"
+                  + (f"; launched ahead: weights in {pm(lambda r: r[13] - r[3])}, own partial seen {pm(lambda r: r[11] - r[3])}"
+                     if ahead else ""))
+        fw = {}
+        for k in keys:
+            fw.setdefault(k[0], []).append(k)
+        full = [v for v in fw.values() if len(v) == max(len(x) for x in fw.values())]
+        if full:
+            for side, p in (("A", pa), ("B", pb)):
+                w = [sum(p[k]["wait"] for k in v) / 1e3 for v in full]
+                t = [sum(p[k]["tail"] for k in v) / 1e3 for v in full]
+                print(f"per forward ({len(full)} with {len(full[0])} layers), {side}: waits {mean(w):.3f} ms, tails "
+                      f"{mean(t):.3f} ms")
+        if len(args) >= 4:                                  # the stage 0 counts behind the work difference
+            ca, cb = counts(args[2], calls), counts(args[3], calls)
+            kk = [k for k in keys if k in ca and k in cb]
+            print(f"counts joined: {len(kk)} of {len(keys)} paired rows")
+            if len(kk) > 20:
+                for c in range(len(NAMES)):
+                    xa, xb = [ca[k][c] for k in kk], [cb[k][c] for k in kk]
+                    print(f"  {NAMES[c]:7s} A mean {mean(xa):6.2f}  B mean {mean(xb):6.2f}  sd(A - B) {sd([a - b for a, b in zip(xa, xb)]):6.2f}")
+                use = [c for c in (0, 1, 2, 3, 4) if sd([ca[k][c] - cb[k][c] for k in kk]) > 0]
+                X = [[ca[k][c] - cb[k][c] for c in use] for k in kk]
+                y = [pa[k]["work"] - pb[k]["work"] for k in kk]
+                beta, r2 = ols(X, y)
+                if beta:
+                    print("  work A - B on the count differences: " + ", ".join(f"{NAMES[c]} {b:+.2f}" for c, b in
+                                                                              zip(use, beta[1:]))
+                          + f" us per unit; R^2 {r2:.3f} ({len(kk)} rows)")
+                for name in ("moe", "attention"):           # which phase the counts move
+                    yy = [pa[k][name] - pb[k][name] for k in kk]
+                    beta, r2 = ols(X, yy)
+                    if beta:
+                        print(f"  {name} A - B on the count differences: R^2 {r2:.3f}")
+        return 0
+
+    if len(phase_args) < 3:
+        raise SystemExit("usage: lsphase.py ls-phase-A.bin ls-phase-B.bin [ls-phase-C.bin ...] [ls-stamps3-*.bin ...] [CALLS=8]")
+    raw_roles = [infer_role(p, i) for i, p in enumerate(phase_args)]
+    roles = raw_roles if len(set(raw_roles)) == len(raw_roles) else [chr(ord("A") + i) for i in range(len(phase_args))]
+    rec_list = [records(snapshots(p), calls) for p in phase_args]
+    ph_list = [phases(rec) for rec in rec_list]
+    keys = sorted(set.intersection(*(set(p) for p in ph_list)))
+    print("phase stamps: " + ", ".join(f"{r} {len(p)} layer rows" for r, p in zip(roles, ph_list))
+          + f", joined {len(keys)} ({len(set(k[0] for k in keys))} forwards)")
     if not keys:
         return 0
-    dw = [pa[k]["work"] - pb[k]["work"] for k in keys]
-    vd = sd(dw) ** 2
-    print(f"work difference A - B: mean {mean(dw):+.2f} us, sd {sd(dw):.2f}")
-    print("phase       A mean / sd     B mean / sd    corr(A, B)   share of var(work A - B)")
+    spread_w = [max(p[k]["work"] for p in ph_list) - min(p[k]["work"] for p in ph_list) for k in keys]
+    print(f"work spread (max - min across {len(roles)} stations): mean {mean(spread_w):.2f} us, sd {sd(spread_w):.2f}")
+    print("phase      " + "  ".join(f"{r:>6s} mean / sd  " for r in roles) + "  spread(max-min) mean / sd")
     for name in ("attention", "moe", "rtx", "send", "work", "wait", "tail"):
-        a = [pa[k][name] for k in keys]
-        b = [pb[k][name] for k in keys]
-        dd = [x - y for x, y in zip(a, b)]
-        cov = sum((x - mean(dd)) * (y - mean(dw)) for x, y in zip(dd, dw)) / max(1, len(dd) - 1)
-        share = cov / vd if vd > 0 else float("nan")
-        print(f"{name:10s} {mean(a):7.2f} / {sd(a):6.2f}  {mean(b):7.2f} / {sd(b):6.2f}   {corr(a, b):7.3f}      "
-              f"{share if name not in ('work', 'wait', 'tail') else float('nan'):6.3f}")
-    for side, path in (("A", args[0]), ("B", args[1])):   # k_up_rows against this station's ring, p50 / mean
-        rr = list(records(snapshots(path), calls).values())
+        cols_txt = []
+        for p in ph_list:
+            vals = [p[k][name] for k in keys]
+            cols_txt.append(f"{mean(vals):7.2f} / {sd(vals):6.2f}")
+        sp = [max(p[k][name] for p in ph_list) - min(p[k][name] for p in ph_list) for k in keys]
+        print(f"{name:10s} " + "  ".join(cols_txt) + f"  {mean(sp):7.2f} / {sd(sp):6.2f}")
+    for side, rec in zip(roles, rec_list):
+        rr = list(rec.values())
         ahead = any(r[11] > 0 for r in rr)
 
-        def pm(f):
-            v = sorted(f(r) / 1e3 for r in rr if not ahead or (r[11] > 0 and r[13] > 0))
+        def pm_n(f, rows_r=rr, is_ahead=ahead):
+            v = sorted(f(r) / 1e3 for r in rows_r if not is_ahead or (r[11] > 0 and r[13] > 0))
             return f"{v[len(v) // 2]:+.1f} / {mean(v):+.1f}" if v else "-"
-        print(f"k_up_rows after the ring, {side}, p50 / mean us: launch {pm(lambda r: r[4] - r[3])}, x and weights ready "
-              f"{pm(lambda r: r[5] - r[3])}, the peer's partial seen {pm(lambda r: r[6] - r[3])}, end "
-              f"{pm(lambda r: r[8] - r[3])}"
-              + (f"; launched ahead: weights in {pm(lambda r: r[13] - r[3])}, own partial seen {pm(lambda r: r[11] - r[3])}"
+        print(f"k_up_rows after the ring, {side}, p50 / mean us: launch {pm_n(lambda r: r[4] - r[3])}, x and weights ready "
+              f"{pm_n(lambda r: r[5] - r[3])}, the peers' partials seen {pm_n(lambda r: r[6] - r[3])}, end "
+              f"{pm_n(lambda r: r[8] - r[3])}"
+              + (f"; launched ahead: weights in {pm_n(lambda r: r[13] - r[3])}, own partial seen {pm_n(lambda r: r[11] - r[3])}"
                  if ahead else ""))
     fw = {}
     for k in keys:
         fw.setdefault(k[0], []).append(k)
     full = [v for v in fw.values() if len(v) == max(len(x) for x in fw.values())]
     if full:
-        for side, p in (("A", pa), ("B", pb)):
+        for side, p in zip(roles, ph_list):
             w = [sum(p[k]["wait"] for k in v) / 1e3 for v in full]
             t = [sum(p[k]["tail"] for k in v) / 1e3 for v in full]
             print(f"per forward ({len(full)} with {len(full[0])} layers), {side}: waits {mean(w):.3f} ms, tails "
                   f"{mean(t):.3f} ms")
-    if len(args) >= 4:                                  # the stage 0 counts behind the work difference
-        ca, cb = counts(args[2], calls), counts(args[3], calls)
-        kk = [k for k in keys if k in ca and k in cb]
-        print(f"counts joined: {len(kk)} of {len(keys)} paired rows")
-        if len(kk) > 20:
+    if len(stamp_args) == len(phase_args):
+        cs = [counts(p, calls) for p in stamp_args]
+        kk = [k for k in keys if all(k in c for c in cs)]
+        print(f"counts joined: {len(kk)} of {len(keys)} joined rows")
+        if kk:
             for c in range(len(NAMES)):
-                xa, xb = [ca[k][c] for k in kk], [cb[k][c] for k in kk]
-                print(f"  {NAMES[c]:7s} A mean {mean(xa):6.2f}  B mean {mean(xb):6.2f}  sd(A - B) {sd([a - b for a, b in zip(xa, xb)]):6.2f}")
-            use = [c for c in (0, 1, 2, 3, 4) if sd([ca[k][c] - cb[k][c] for k in kk]) > 0]
-            X = [[ca[k][c] - cb[k][c] for c in use] for k in kk]
-            y = [pa[k]["work"] - pb[k]["work"] for k in kk]
-            beta, r2 = ols(X, y)
-            if beta:
-                print("  work A - B on the count differences: " + ", ".join(f"{NAMES[c]} {b:+.2f}" for c, b in
-                                                                          zip(use, beta[1:]))
-                      + f" us per unit; R^2 {r2:.3f} ({len(kk)} rows)")
-            for name in ("moe", "attention"):           # which phase the counts move
-                yy = [pa[k][name] - pb[k][name] for k in kk]
-                beta, r2 = ols(X, yy)
-                if beta:
-                    print(f"  {name} A - B on the count differences: R^2 {r2:.3f}")
+                per_m = "  ".join(f"{r} mean {mean([cm[k][c] for k in kk]):6.2f}" for r, cm in zip(roles, cs))
+                sp_c = [max(cm[k][c] for cm in cs) - min(cm[k][c] for cm in cs) for k in kk]
+                print(f"  {NAMES[c]:7s} {per_m}  spread mean {mean(sp_c):6.2f}")
     return 0
 
 

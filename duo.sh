@@ -1,33 +1,49 @@
 #!/bin/bash
-# derpk31duo: Kimi K3.1 Pro on two DGX Stations that work as one. Run it on one of them; it starts and stops both.
+# derpk31duo / derpk31trio: Kimi K3.1 Pro on two or more DGX Stations that work as one. Run it on the coordinator.
 #   ./duo.sh check                     is everything in place? (a few seconds; starts nothing)
-#   ./duo.sh up                        start both engines and the service (10 to 15 minutes; the first time, 25)
-#   ./duo.sh status                    what is running, on one station or both
-#   ./duo.sh down                      stop everything, on both
+#   ./duo.sh up                        start all engines and the service (10 to 15 minutes; the first time, 25)
+#   ./duo.sh status                    what is running, on one station or all
+#   ./duo.sh down                      stop everything, on all stations
 #   ./duo.sh restart                   down, then up
-#   ./duo.sh logs here|other|service [LINES]
-#   ./duo.sh sync                      copy this code (and config.env, if the other has none) to the other station, build on both
-#   ./duo.sh sync --data [--pull]      copy the model data to the other station over the cable (--pull: from it); again
-#                                      after a stop: only what is missing; --dry-run: the plan
-#   ./duo.sh net [--apply]             the cable's setup on both stations, as commands (--apply runs them, after asking)
-# Settings: pair.env (copy pair.example.env) says where the other station is; config.env, where the model files are
-# (sync copies it; config.local.env: one station's own); engine/profiles/duo.env, how the engines run. See
-# docs/operations.md and docs/configuration.md.
+#   ./duo.sh logs here|other|A|B|C|service [LINES]
+#   ./duo.sh sync                      copy this code (and missing config.env) to remote stations, build on all
+#   ./duo.sh sync --data [--pull]      copy model data over the cables (--to B,C; --pull --from B; --parallel N; --dry-run)
+#   ./duo.sh net [--apply]             the cables' setup on all stations, as commands (--apply runs them, after asking)
+# Settings: pair.env (2 stations; copy pair.example.env) or trio.env / CLUSTER_ENV (3+ stations; copy trio.example.env);
+# config.env, where the model files are (sync copies it; config.local.env: one station's own); engine/profiles/duo.env
+# or trio.env, how the engines run. See docs/operations.md, docs/configuration.md and docs/trio.md.
 set -u
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$REPO" || exit 1
-PROFILE=${PROFILE:-duo}
-# (the environment wins over pair.env)
-_env=$(export -p | grep -E '^declare -x (OTHER|OTHER_DIR|LINK_HERE|LINK_OTHER|LINK2_HERE|LINK2_OTHER|ROLE|SERVE_HOST|SERVE_PORT|ALONE|ENGINE_PORT|SSH|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT|DUO_TEST_SKEW|DUO_IMAGE_MAX_MB|DUO_IMAGE_FETCH_S)=' || true)
-[ -f pair.env ] && . ./pair.env
+# (the environment wins over pair.env / trio.env / CLUSTER_ENV)
+_env=$(export -p | grep -E '^declare -x (OTHER|OTHER_DIR|LINK_HERE|LINK_OTHER|LINK2_HERE|LINK2_OTHER|ROLE|SERVE_HOST|SERVE_PORT|ALONE|ENGINE_PORT|SSH|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT|DUO_TEST_SKEW|DUO_IMAGE_MAX_MB|DUO_IMAGE_FETCH_S|PROFILE|CLUSTER_ENV|STATIONS|SSH_[A-H]|DIR_[A-H]|LINK_[A-H]_[A-H])=' || true)
+if [ -n "${CLUSTER_ENV:-}" ]; then
+  _ce=$CLUSTER_ENV
+  case "$_ce" in */*) ;; *) _ce="./$_ce";; esac
+  [ -f "$_ce" ] || { echo "CLUSTER_ENV=$CLUSTER_ENV: file not found" >&2; exit 1; }
+  . "$_ce"
+elif [ "${PROFILE:-}" = trio ] && [ -f trio.env ]; then
+  . ./trio.env
+elif [ -f pair.env ]; then
+  . ./pair.env
+elif [ -f trio.env ]; then
+  . ./trio.env
+fi
 eval "$_env"
+PROFILE=${PROFILE:-duo}
+STATIONS=${STATIONS:-}
+is_mesh() {
+  local _n=0 _r
+  for _r in ${STATIONS//,/ }; do _n=$((_n + 1)); done
+  [ "$_n" -ge 3 ]
+}
 OTHER=${OTHER:-} OTHER_DIR=${OTHER_DIR:-derpk31duo}
 LINK_HERE=${LINK_HERE:-} LINK_OTHER=${LINK_OTHER:-}
 LINK2_HERE=${LINK2_HERE:-} LINK2_OTHER=${LINK2_OTHER:-}         # (a second cable, if there is one)
 [ -n "$LINK2_HERE" ] && [ -n "$LINK2_OTHER" ] || LINK2_HERE="" LINK2_OTHER=""
 ROLE=${ROLE:-A}                                # this station's half of the experts; the other station has the other
 SERVE_HOST=${SERVE_HOST:-127.0.0.1} SERVE_PORT=${SERVE_PORT:-8113}
-ALONE=${ALONE:-both}                           # which stations may serve alone: both, here, other
+if is_mesh; then ALONE=${ALONE:-all}; else ALONE=${ALONE:-both}; fi   # which stations may serve alone
 ENGINE_PORT=${ENGINE_PORT:-18114}              # and the three above it: the engines' control port, two for meeting
 CTL_PORT=$((ENGINE_PORT + 1)) MEET_PORT=$((ENGINE_PORT + 2))
 NAME=derpk31duo
@@ -242,9 +258,9 @@ fill_caches() { # the GPU programs a first start compiles (DeepGEMM's, Triton's,
     fi
   done
 }
-cable_ssh() {    # the ssh command for the cable's addresses: OTHER's user, port, keys and host key (ssh -G), no host
-  local g u p a k="" f
-  g=$(ssh -G "$OTHER" 2> /dev/null)
+cable_ssh() {    # the ssh command for the cable's addresses: OTHER's (or $1's) user, port, keys and host key (ssh -G), no host
+  local target=${1:-$OTHER} g u p a k="" f
+  g=$(ssh -G "$target" 2> /dev/null)
   u=$(awk '$1 == "user" {print $2; exit}' <<< "$g"); p=$(awk '$1 == "port" {print $2; exit}' <<< "$g")
   a=$(awk '$1 == "hostkeyalias" {print $2; exit}' <<< "$g"); [ -n "$a" ] || a=$(awk '$1 == "hostname" {print $2; exit}' <<< "$g")
   for f in $(awk '$1 == "identityfile" {print $2}' <<< "$g"); do f=${f/#\~/$HOME}; [ -f "$f" ] && k="$k -i $f"; done
@@ -453,18 +469,797 @@ logs() {
   esac
 }
 
+# ---------------------------------------------------------------------------------------------- full mesh (N >= 3)
+# Pure Bash 3.2+ helpers (no associative arrays): active only when STATIONS has >= 3 roles; N = 2 runs above untouched.
+
+mesh_roles() { echo "${STATIONS//,/ }"; }
+rank_of() {
+  case "$1" in
+    A) echo 0;; B) echo 1;; C) echo 2;; D) echo 3;;
+    E) echo 4;; F) echo 5;; G) echo 6;; H) echo 7;;
+    *) return 1;;
+  esac
+}
+ssh_of() { local _v="SSH_$1"; echo "${!_v:-}"; }
+dir_of() { local _v="DIR_$1"; echo "${!_v:-}"; }
+link_of() { local _v="LINK_${1}_${2}"; echo "${!_v:-}"; }
+host_ip_of() {
+  local r=$1 p
+  if [ "$r" != "$ROLE" ]; then
+    link_of "$r" "$ROLE"
+    return
+  fi
+  for p in $(mesh_roles); do
+    [ "$p" = "$ROLE" ] && continue
+    link_of "$ROLE" "$p"
+    return
+  done
+}
+edge_port() {
+  local r1 r2
+  r1=$(rank_of "$1") || return 1
+  r2=$(rank_of "$2") || return 1
+  if [ "$r1" -lt "$r2" ]; then echo $((MEET_PORT + r1)); else echo $((MEET_PORT + r2)); fi
+}
+on_role() {
+  local r=$1; shift
+  if [ "$r" = "$ROLE" ]; then
+    bash -c "$*"
+  else
+    local h d
+    h=$(ssh_of "$r") d=$(dir_of "$r")
+    $SSH "$h" "cd $(printf %q "$d") && $*"
+  fi
+}
+parse_alone_mesh() { # canonical comma-separated station list from ALONE (all, here, A,B,C, or AB)
+  local raw=${ALONE:-} tokens="" r ch i valid out="" seen=" "
+  case "$raw" in
+    all)
+      for r in $(mesh_roles); do out="${out:+$out,}$r"; done
+      echo "$out"; return 0;;
+    here)
+      echo "$ROLE"; return 0;;
+    "")
+      die "ALONE is empty: expected all, here, or stations from ($STATIONS)";;
+  esac
+  case "$raw" in
+    *,*)
+      case ",${raw// /}," in *,,*) die "ALONE=$ALONE: empty entry";; esac
+      tokens=${raw//,/ } ;;
+    *)
+      i=0
+      while [ "$i" -lt "${#raw}" ]; do
+        tokens="$tokens ${raw:$i:1}"
+        i=$((i + 1))
+      done ;;
+  esac
+  for ch in $tokens; do
+    valid=0
+    for r in $(mesh_roles); do [ "$r" = "$ch" ] && valid=1; done
+    [ "$valid" = 1 ] || die "ALONE=$ALONE: station '$ch' is not in STATIONS ($STATIONS)"
+    case "$seen" in *" $ch "*) ;; *) seen="$seen$ch ";; esac
+  done
+  for r in $(mesh_roles); do
+    case "$seen" in *" $r "*) out="${out:+$out,}$r";; esac
+  done
+  [ -n "$out" ] || die "ALONE=$ALONE: must name at least one station"
+  echo "$out"
+}
+need_mesh() {
+  local roles n=0 prev=-1 r rk has_role=0 u v
+  roles=$(mesh_roles)
+  for r in $roles; do
+    rk=$(rank_of "$r") || die "STATIONS=$STATIONS: invalid role '$r' (expected A..H)"
+    [ "$rk" -gt "$prev" ] || die "STATIONS=$STATIONS: roles must be distinct and strictly ascending (A..H)"
+    prev=$rk
+    n=$((n + 1))
+    [ "$r" = "$ROLE" ] && has_role=1
+  done
+  [ "$n" -ge 2 ] && [ "$n" -le 8 ] || die "STATIONS=$STATIONS: expected 2..8 stations (A..H)"
+  [ "$has_role" = 1 ] || die "ROLE=$ROLE is not in STATIONS ($STATIONS)"
+  for r in $roles; do
+    if [ "$r" != "$ROLE" ]; then
+      [ -n "$(ssh_of "$r")" ] || die "set SSH_$r in trio.env (or CLUSTER_ENV)"
+      [ -n "$(dir_of "$r")" ] || die "set DIR_$r in trio.env (or CLUSTER_ENV)"
+    fi
+  done
+  for u in $roles; do
+    for v in $roles; do
+      [ "$u" = "$v" ] && continue
+      [ -n "$(link_of "$u" "$v")" ] || die "set LINK_${u}_${v} in trio.env (or CLUSTER_ENV)"
+    done
+  done
+  parse_alone_mesh > /dev/null
+}
+mesh_remotes() {
+  local r out=""
+  for r in $(mesh_roles); do
+    [ "$r" = "$ROLE" ] && continue
+    out="${out:+$out }$r"
+  done
+  echo "$out"
+}
+mesh_edge_flags() { # mesh_edge_flags ROLE: prints " --edge P:LOCAL:PEER ..." for hostcheck/netplan
+  local r=$1 p out=""
+  for p in $(mesh_roles); do
+    [ "$p" = "$r" ] && continue
+    out="$out --edge $p:$(link_of "$r" "$p"):$(link_of "$p" "$r")"
+  done
+  echo "$out"
+}
+mesh_engine_edge_flags() { # mesh_engine_edge_flags ROLE: prints " --edge P:LOCAL:PEER:ACCEPTER:PORT ..."
+  local r=$1 p rk pk loc peer acc ep out=""
+  rk=$(rank_of "$r") || return 1
+  for p in $(mesh_roles); do
+    [ "$p" = "$r" ] && continue
+    pk=$(rank_of "$p") || return 1
+    loc=$(link_of "$r" "$p")
+    peer=$(link_of "$p" "$r")
+    if [ "$rk" -lt "$pk" ]; then acc=$peer; else acc=$loc; fi
+    ep=$(edge_port "$r" "$p")
+    out="$out --edge $p:$loc:$peer:$acc:$ep"
+  done
+  echo "$out"
+}
+
+station_mesh() { # station_mesh --edge P:LOCAL:PEER ...: mesh counterpart of station()
+  local busy="" edges=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --edge) [ $# -ge 2 ] || die "_station_mesh: --edge requires an argument"; edges+=(--edge "$2"); shift 2;;
+      *) die "_station_mesh: unknown argument $1";;
+    esac
+  done
+  [ ${#edges[@]} -gt 0 ] || die "_station_mesh: at least one --edge is required"
+  command -v docker > /dev/null && docker image inspect "$IMG" > /dev/null 2>&1 && echo "ok the vLLM image $IMG is here" \
+    || echo "PROBLEM docker cannot find the image $IMG (docker pull $IMG)"
+  if docker inspect -f '{{.State.Running}}' $NAME 2> /dev/null | grep -q true; then
+    echo "ok the engine is running"; busy=--engine-running
+    local how; how=$(docker logs $NAME 2>&1 | dd_said)
+    case "$how" in "Data Direct on all"*) echo "ok the engine's GPU memory crosses the cable by $how";;
+      "WARNING MIXED"*) echo "warn the engine's GPU memory: $how";;
+      "plain on all"*) echo "note the engine's GPU memory crosses the cable $how";; esac
+  elif [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2> /dev/null)" ]; then
+    echo "PROBLEM the GPUs are in use ($(nvidia-smi --query-compute-apps=name --format=csv,noheader | sort -u | head -3 | tr '\n' ' '))"
+    busy=--engine-running
+  else
+    echo "ok the GPUs are free"
+  fi
+  python3 -I "$REPO/duo/hostcheck.py" full "${edges[@]}" \
+    --config "$REPO/config.env" --config "$REPO/config.local.env" $busy
+  is_built && echo "ok built" || echo "note not built yet (or the code changed): up builds it"
+  echo "fact role $ROLE"
+  echo "fact vision $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${VISION:-1}"' 2> /dev/null)"
+  echo "fact context $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${CONTEXT:-256K}"' 2> /dev/null)"
+  echo "fact kv_format $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${KV_FORMAT:-fp8}"' 2> /dev/null)"
+  echo "fact kv_draft $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; case "${CONTEXT:-}" in 1M|1m) d=bf16;; *) d=fp8;; esac; echo "${KV_DRAFT:-$d}"' 2> /dev/null)"
+  echo "code $(code_hash)"
+  echo "image $(docker image inspect -f '{{.Id}}' "$IMG" 2> /dev/null | cut -c8-19)"
+}
+
+engine_mesh() { # engine_mesh up|down ROLE N_RANKS HOST_IP --edge P:LOCAL:PEER:ACCEPTER:PORT ...
+  local what=${1:-} role=${2:-} nranks=${3:-} host_ip=${4:-}
+  export NAME BAND_SEG=/dev/shm/$NAME-band
+  if [ "$what" = down ]; then engine/k31.sh down; return; fi
+  [ "$what" = up ] || die "_engine_mesh: expected up or down"
+  [ -n "$role" ] && [ -n "$nranks" ] && [ -n "$host_ip" ] || die "_engine_mesh up ROLE N_RANKS HOST_IP --edge ..."
+  shift 4
+  local e_peer=() e_loc=() e_pip=() e_acc=() e_port=() rk p loc peer acc eport
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --edge)
+        [ $# -ge 2 ] || die "_engine_mesh: --edge requires an argument"
+        IFS=: read -r p loc peer acc eport <<< "$2"
+        rk=$(rank_of "$p") || die "_engine_mesh: invalid peer role '$p' in $2"
+        [ -n "$loc" ] && [ -n "$peer" ] && [ -n "$acc" ] && [ -n "$eport" ] \
+          || die "_engine_mesh: bad --edge '$2' (expected P:LOCAL:PEER:ACCEPTER:PORT)"
+        e_peer[$rk]=$p e_loc[$rk]=$loc e_pip[$rk]=$peer e_acc[$rk]=$acc e_port[$rk]=$eport
+        shift 2 ;;
+      *) die "_engine_mesh: unknown argument $1" ;;
+    esac
+  done
+  mkdir -p "$STATE/logs"
+  echo starting > "$STATE/logs/engine.state"
+  local peers_spec="" found="" hc_edges=() dev port gid nd _rest
+  for rk in 0 1 2 3 4 5 6 7; do
+    [ -n "${e_peer[$rk]:-}" ] || continue
+    p=${e_peer[$rk]} loc=${e_loc[$rk]} peer=${e_pip[$rk]} acc=${e_acc[$rk]} eport=${e_port[$rk]}
+    read -r dev port gid nd _rest <<< "$(rdma_of "$loc")"
+    if [ -z "$gid" ]; then
+      echo "no RDMA (RoCE v2) port here has the address $loc (link to $p)" > "$STATE/logs/engine-up.log"
+      echo failed > "$STATE/logs/engine.state"
+      die "no RDMA (RoCE v2) port here has the address $loc (link to $p)"
+    fi
+    peers_spec="${peers_spec:+$peers_spec,}${p}=${acc}:${eport}@${dev}:${gid}"
+    hc_edges+=(--edge "${p}:${loc}:${peer}")
+    found="${found:+$found$'\n'}link to $p: $loc on $nd (RDMA device $dev, port $port, RoCE v2 GID index $gid)"
+  done
+  [ ${#hc_edges[@]} -gt 0 ] || { echo failed > "$STATE/logs/engine.state"; die "_engine_mesh: at least one --edge is required"; }
+  if [ -z "${K31_LS_DD:-}" ]; then direct_path > /dev/null && export K31_LS_DD=1 || export K31_LS_DD=0; fi
+  unset K31_LS_PEER K31_LS_DEV K31_LS_DEV2 K31_LS_GID2 K31_LS_VSPLIT_DEV K31_DUO_DEV K31_DUO_GID
+  export K31_LS=$role K31_LS_RANKS=$nranks K31_LS_PEERS=$peers_spec
+  export K31_RANK=${K31_RANK:-/rank/rank-pass1-own-trio-$role.json}
+  export K31_DUO_CTL=$host_ip:$CTL_PORT HOST=$host_ip PORT=$ENGINE_PORT
+  { printf '%s\n' "$found"
+    echo "K31_LS_PEERS=$K31_LS_PEERS"
+    python3 -I "$REPO/duo/hostcheck.py" quick "${hc_edges[@]}" --peers-env "$K31_LS_PEERS" \
+      --config "$REPO/config.env" --config "$REPO/config.local.env" | grep -v '^fact '; } > "$STATE/logs/hostcheck.txt" 2>&1
+  if { sed 's/^/[duo] /' "$STATE/logs/hostcheck.txt"; engine/k31.sh up "$PROFILE"; } > "$STATE/logs/engine-up.log" 2>&1; then
+    echo up > "$STATE/logs/engine.state"; return 0
+  fi
+  echo failed > "$STATE/logs/engine.state"
+  return 1
+}
+
+_now_s() {
+  local t; t=$(date +%s.%N 2> /dev/null)
+  case "$t" in *[!0-9.]*|"") date +%s;; *) echo "$t";; esac
+}
+
+check_mesh() {
+  need_mesh
+  local roles remotes r rk h bad=0 pids=() out=() tmp hdr body
+  roles=$(mesh_roles)
+  remotes=$(mesh_remotes)
+  for r in $remotes; do
+    h=$(ssh_of "$r")
+    $SSH "$h" true 2> /dev/null || die "cannot reach station $r: \`$SSH $h\` must work without a password"
+    if ! on_role "$r" "test -f duo.sh" 2> /dev/null; then
+      [ "${CODE:-1}" = 0 ] && return 0
+      die "the code is not on station $r yet (./duo.sh sync)"
+    fi
+  done
+  mkdir -p "$STATE"
+  for r in $roles; do
+    rk=$(rank_of "$r")
+    tmp="$STATE/.check-mesh-$r.$$"
+    if [ "$r" = "$ROLE" ]; then
+      # shellcheck disable=SC2046
+      station_mesh $(mesh_edge_flags "$r") > "$tmp" 2>&1 & pids[$rk]=$!
+    else
+      on_role "$r" "ROLE=$r${CONTEXT:+ CONTEXT=$(printf %q "$CONTEXT")} ./duo.sh _station_mesh$(mesh_edge_flags "$r")" > "$tmp" 2>&1 & pids[$rk]=$!
+    fi
+  done
+  for r in $roles; do
+    rk=$(rank_of "$r")
+    wait "${pids[$rk]}" 2> /dev/null || true
+    tmp="$STATE/.check-mesh-$r.$$"
+    out[$rk]=$(cat "$tmp" 2> /dev/null)
+    rm -f "$tmp"
+  done
+  for r in $ROLE $remotes; do
+    rk=$(rank_of "$r")
+    hdr=$([ "$r" = "$ROLE" ] && echo "this station ($r)" || echo "station $r")
+    body=${out[$rk]}
+    echo "$hdr"
+    echo "$body" | grep -vE '^(code|image|fact) ' | sed -e 's/^/  /'
+    echo "$body" | grep -q '^PROBLEM' && bad=1
+  done
+  echo "all stations"
+  local first_r=${roles%% *} first_img="" img_diff=0 img_list="" v
+  for r in $roles; do
+    rk=$(rank_of "$r")
+    v=$(echo "${out[$rk]}" | awk '$1 == "image" {print $2; exit}')
+    img_list="${img_list:+$img_list, }$r=${v:-none}"
+    if [ "$r" = "$first_r" ]; then first_img=$v
+    elif [ "$v" != "$first_img" ]; then img_diff=1; fi
+  done
+  [ "$img_diff" = 0 ] || { echo "  PROBLEM the stations have different vLLM images ($img_list): pull the same one on all"; bad=1; }
+  if [ "${CODE:-1}" = 1 ]; then
+    local first_code="" code_diff=0
+    for r in $roles; do
+      rk=$(rank_of "$r")
+      v=$(echo "${out[$rk]}" | awk '$1 == "code" {print $2; exit}')
+      if [ "$r" = "$first_r" ]; then first_code=$v
+      elif [ "$v" != "$first_code" ]; then code_diff=1; fi
+    done
+    [ "$code_diff" = 0 ] || echo "  note the code differs across the stations: up copies this station's to the others"
+  fi
+  local _fdiff=0 _flist="" _fk _fv _f0 _fr _frk
+  for _fk in driver dd vision context kv_format kv_draft; do
+    _fdiff=0 _flist="" _f0=""
+    for _fr in $roles; do
+      _frk=$(rank_of "$_fr")
+      _fv=$(fact_of "${out[$_frk]}" "$_fk")
+      [ -n "$_fv" ] || continue
+      _flist="${_flist:+$_flist, }$_fr=$_fv"
+      if [ -z "$_f0" ]; then _f0=$_fv
+      elif [ "$_fv" != "$_f0" ]; then _fdiff=1; fi
+    done
+    [ "$_fdiff" = 1 ] || continue
+    case "$_fk" in
+      driver) echo "  warn the stations run different NVIDIA drivers ($_flist): all must compute the same bits; install the same driver on all";;
+      dd) echo "  note Data Direct differs across the stations ($_flist): the mesh runs at the pace of stations without it";;
+      vision) [ -z "${VISION:-}" ] && { echo "  PROBLEM VISION differs across the stations' config.env ($_flist): all engines must run the same. Set VISION in trio.env instead (duo.sh gives all the same)"; bad=1; };;
+      context) [ -z "${CONTEXT:-}" ] && { echo "  PROBLEM CONTEXT differs across the stations' config.env ($_flist): all engines must run the same. Set CONTEXT in trio.env instead (duo.sh gives all the same)"; bad=1; };;
+      kv_format) [ -z "${KV_FORMAT:-}" ] && { echo "  PROBLEM KV_FORMAT differs across the stations' config.env ($_flist): all engines must run the same. Set KV_FORMAT in trio.env instead (duo.sh gives all the same)"; bad=1; };;
+      kv_draft) [ -z "${KV_DRAFT:-}" ] && { echo "  PROBLEM KV_DRAFT differs across the stations' config.env ($_flist): all engines must run the same. Set KV_DRAFT in trio.env instead (duo.sh gives all the same)"; bad=1; };;
+    esac
+  done
+  local u w ru rw mu mw gu gw
+  for u in $roles; do
+    ru=$(rank_of "$u")
+    for w in $roles; do
+      rw=$(rank_of "$w")
+      [ "$ru" -lt "$rw" ] || continue
+      mu=$(fact_of "${out[$ru]}" "edge_${w}_mtu")
+      mw=$(fact_of "${out[$rw]}" "edge_${u}_mtu")
+      [ -n "$mu" ] && [ -n "$mw" ] && [ "$mu" != "$mw" ] \
+        && echo "  warn link $u-$w has different MTUs ($mu on $u, $mw on $w): set 9000 on both"
+      gu=$(fact_of "${out[$ru]}" "edge_${w}_gbs")
+      gw=$(fact_of "${out[$rw]}" "edge_${u}_gbs")
+      [ -n "$gu" ] && [ -n "$gw" ] && [ "$gu" != "$gw" ] \
+        && echo "  warn link $u-$w has different link speeds ($gu Gb/s on $u, $gw Gb/s on $w): check both ends of the cable"
+    done
+  done
+  local all_sw=1 whole_csv="" part_csv="" sw
+  for r in $roles; do
+    rk=$(rank_of "$r")
+    sw=$(fact_of "${out[$rk]}" store_whole)
+    if [ "$sw" = yes ]; then whole_csv="${whole_csv:+$whole_csv,}$r"
+    elif [ "$sw" = no ]; then part_csv="${part_csv:+$part_csv,}$r"
+    else all_sw=0; fi
+  done
+  if [ "$all_sw" = 1 ]; then
+    local alone_csv bad_alone="" ar
+    alone_csv=$(parse_alone_mesh)
+    if [ -z "$whole_csv" ]; then
+      echo "  PROBLEM no station's record store holds every expert: if a station stopped, none could go on alone. Copy the whole store to at least one station (./duo.sh sync --data)"; bad=1
+    elif [ -n "$part_csv" ]; then
+      for ar in ${alone_csv//,/ }; do
+        case ",$part_csv," in *",$ar,"*) bad_alone="${bad_alone:+$bad_alone,}$ar";; esac
+      done
+      if [ -n "$bad_alone" ]; then
+        echo "  PROBLEM ALONE=$ALONE lets station(s) ($bad_alone) go on alone whose record store holds only part of the experts; set ALONE=$whole_csv"; bad=1
+      else
+        echo "  ok ALONE=$ALONE: only stations with the whole record store ($alone_csv) go on alone"
+      fi
+    fi
+  fi
+  local t0 tr t1 skew
+  for r in $remotes; do
+    t0=$(_now_s)
+    tr=$(on_role "$r" 't=$(date +%s.%N 2>/dev/null); case "$t" in *[!0-9.]*|"") date +%s;; *) echo "$t";; esac' 2> /dev/null)
+    t1=$(_now_s)
+    if [ -n "$tr" ]; then
+      skew=$(awk -v a="$t0" -v b="$tr" -v c="$t1" 'BEGIN { d = b - (a + c) / 2; if (d < 0) d = -d; printf "%.1f", d }')
+      awk -v d="$skew" 'BEGIN { exit !(d > 1.0) }' \
+        && echo "  warn station $ROLE and station $r clocks are $skew s apart: their logs will not line up (enable NTP on all: sudo timedatectl set-ntp true)"
+    fi
+  done
+  return $bad
+}
+
+fill_caches_mesh() {
+  local roles remotes my_rk r rk sdir=() has=() d src src_rk orig_src h
+  roles=$(mesh_roles)
+  remotes=$(mesh_remotes)
+  my_rk=$(rank_of "$ROLE")
+  sdir[$my_rk]=$(state_dir)
+  [ -n "${sdir[$my_rk]}" ] || return 0
+  for r in $remotes; do
+    rk=$(rank_of "$r")
+    sdir[$rk]=$(on_role "$r" "$(declare -f state_dir); state_dir" 2> /dev/null)
+  done
+  for d in vllm/deep_gemm/cache triton flashinfer torch_ext; do
+    has=()
+    has[$my_rk]=$(find "${sdir[$my_rk]}/$d" -type f 2> /dev/null | head -1 | wc -l | tr -d ' ')
+    for r in $remotes; do
+      rk=$(rank_of "$r")
+      if [ -n "${sdir[$rk]:-}" ]; then
+        has[$rk]=$(on_role "$r" "find $(printf %q "${sdir[$rk]}/$d") -type f 2> /dev/null | head -1 | wc -l" 2> /dev/null | tr -d ' ')
+      else
+        has[$rk]=0
+      fi
+    done
+    src="" src_rk=""
+    if [ "${has[$my_rk]}" = 1 ]; then
+      src=$ROLE src_rk=$my_rk
+    else
+      for r in $remotes; do
+        rk=$(rank_of "$r")
+        if [ "${has[$rk]:-0}" = 1 ]; then src=$r src_rk=$rk; break; fi
+      done
+    fi
+    [ -n "$src" ] || continue
+    if [ "$src" != "$ROLE" ] && [ "${has[$my_rk]}" = 0 ]; then
+      orig_src=$src
+      h=$(ssh_of "$src")
+      if mkdir -p "${sdir[$my_rk]}/$d" 2> /dev/null \
+          && rsync -a -e "$SSH" "$h:${sdir[$src_rk]}/$d/" "${sdir[$my_rk]}/$d/" 2> /dev/null; then
+        has[$my_rk]=1 src=$ROLE src_rk=$my_rk
+        say "this station ($ROLE) got station $orig_src's compiled GPU programs ($d)"
+      else
+        say "note could not copy station $src's compiled GPU programs ($d) to this station: its first start compiles them"
+        continue
+      fi
+    fi
+    for r in $remotes; do
+      rk=$(rank_of "$r")
+      [ -n "${sdir[$rk]:-}" ] && [ "${has[$rk]:-0}" = 0 ] || continue
+      h=$(ssh_of "$r")
+      $SSH "$h" "mkdir -p $(printf %q "${sdir[$rk]}/$d")" 2> /dev/null \
+        && rsync -a -e "$SSH" "${sdir[$my_rk]}/$d/" "$h:${sdir[$rk]}/$d/" 2> /dev/null \
+        && say "station $r got compiled GPU programs ($d)" \
+        || say "note could not copy compiled GPU programs ($d) to station $r: its first start compiles them"
+    done
+  done
+}
+
+sync_mesh() {
+  need_mesh
+  local remotes r rk h d dq pids=() p
+  remotes=$(mesh_remotes)
+  say "copying the code to stations ($remotes) and building on all stations (a few minutes the first time)"
+  for r in $remotes; do
+    h=$(ssh_of "$r") d=$(dir_of "$r") dq=$(printf %q "$d")
+    $SSH "$h" "[ -f $dq/duo.sh ] || [ -z \"\$(ls -A $dq 2> /dev/null)\" ]" \
+      || die "station $r ($h:$d) cannot be reached, or it holds something else: set DIR_$r in trio.env to a folder of its own"
+    $SSH "$h" "mkdir -p $dq" || die "cannot make $d on station $r ($h)"
+    rsync -a --delete -e "$SSH" --exclude='/engine/band/*.so' --exclude='__pycache__/' duo engine sidecar tools third_party docs \
+      "$h:$d/" && rsync -a -e "$SSH" duo.sh build.sh *.example.env *.md LICENSE NOTICE "$h:$d/" \
+      || die "rsync failed for station $r ($h)"
+    if [ -f config.env ]; then
+      if on_role "$r" "test -f config.env" 2> /dev/null; then
+        [ "$(on_role "$r" "cat config.env" 2> /dev/null)" = "$(cat config.env)" ] \
+          || say "station $r keeps its own config.env (it differs from this one's)"
+      else
+        rsync -a -e "$SSH" config.env "$h:$d/" || die "could not copy config.env to station $r"
+        say "copied config.env to station $r: the same paths there (a config.local.env there can change them)"
+      fi
+    fi
+  done
+  for r in $remotes; do
+    rk=$(rank_of "$r")
+    on_role "$r" "./duo.sh _build" > "$STATE/build-$r.log" 2>&1 & pids[$rk]=$!
+  done
+  if ! do_build; then
+    for r in $remotes; do rk=$(rank_of "$r"); kill "${pids[$rk]}" 2> /dev/null; done
+    die "the build failed here (build/build.log)"
+  fi
+  for r in $remotes; do
+    rk=$(rank_of "$r")
+    wait "${pids[$rk]}" || { tail -20 "$STATE/build-$r.log"; die "the build failed on station $r"; }
+  done
+  say "all stations have the same code, built"
+  fill_caches_mesh
+}
+
+sync_data_mesh() { # sync_data_mesh [--to B,C] [--pull --from B] [--parallel N] [--dry-run]
+  need_mesh
+  local pull="" dry="" to_arg="" from_arg="" parallel=1 roles remotes targets="" r h d
+  roles=$(mesh_roles)
+  remotes=$(mesh_remotes)
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pull) pull=--pull; shift;;
+      --dry-run) dry=--dry-run; shift;;
+      --to) [ $# -ge 2 ] || die "sync --data: --to requires a station list"; to_arg=$2; shift 2;;
+      --to=*) to_arg=${1#--to=}; shift;;
+      --from) [ $# -ge 2 ] || die "sync --data: --from requires a station"; from_arg=$2; shift 2;;
+      --from=*) from_arg=${1#--from=}; shift;;
+      --parallel) [ $# -ge 2 ] || die "sync --data: --parallel requires a number"; parallel=$2; shift 2;;
+      --parallel=*) parallel=${1#--parallel=}; shift;;
+      *) die "sync --data [--to B,C] [--pull --from B] [--parallel N] [--dry-run]";;
+    esac
+  done
+  case "$parallel" in ""|*[!0-9]*|0*) die "sync --data: --parallel $parallel: expected a positive integer";; esac
+  [ -z "$pull" ] || [ -z "$to_arg" ] || die "sync --data: --pull cannot be combined with --to (use --pull --from ROLE)"
+  [ -n "$pull" ] || [ -z "$from_arg" ] || die "sync --data: --from requires --pull"
+  local raw_sel="" seen=" " ch valid
+  if [ -n "$pull" ]; then
+    raw_sel=$from_arg
+    [ -n "$raw_sel" ] || die "sync --data: --pull requires a single source station (--from ROLE)"
+  elif [ -n "$to_arg" ]; then
+    raw_sel=$to_arg
+  else
+    raw_sel=$remotes
+  fi
+  case ",${raw_sel// /}," in *,,*) die "sync --data: empty station name in '$raw_sel'";; esac
+  for ch in ${raw_sel//,/ }; do
+    valid=0
+    for r in $remotes; do [ "$r" = "$ch" ] && valid=1; done
+    [ "$valid" = 1 ] || die "sync --data: station '$ch' is not a remote station in ($remotes)"
+    case "$seen" in *" $ch "*) ;; *) seen="$seen$ch "; targets="${targets:+$targets }$ch";; esac
+  done
+  [ -n "$targets" ] || die "sync --data: no target station selected"
+  local tcount=0
+  for r in $targets; do tcount=$((tcount + 1)); done
+  if [ -n "$pull" ] && [ "$tcount" -gt 1 ]; then
+    die "sync --data: --pull requires a single source station"
+  fi
+  [ -f config.env ] || die "no config.env here (copy config.example.env and set the paths)"
+  local here other from to sm sh dm dh x k cs addr link_ip man pairs=() target_args=() tjson
+  local check_py='import sys; sys.path.insert(0, sys.argv[1]); import hostcheck as h; l, f, n = h.store_fraction(sys.argv[2]); print(l, n)'
+  here=$(cfg_paths)
+  val() { grep "^$1=" <<< "$2" | cut -d= -f2-; }
+  if [ -z "$pull" ]; then
+    sh=$(val HI2_DIR "$here")
+    x=$(python3 -I -c "$check_py" "$REPO/duo" "$sh")
+    [ "$x" = "92 0" ] || die "this station's record store ($sh) is not whole (layers, files with holes: ${x:-unknown}): copy from a station that holds every expert (--pull --from ROLE)"
+  fi
+  for r in $targets; do
+    h=$(ssh_of "$r") d=$(dir_of "$r")
+    on_role "$r" "true" 2> /dev/null || die "cannot reach station $r: \`$SSH $h\` must work without a password"
+    if ! on_role "$r" "test -f config.env" 2> /dev/null; then
+      say "station $r has no config.env: this one's goes there (the same paths)"
+      [ -n "$dry" ] || { $SSH "$h" "mkdir -p $(printf %q "$d")" && rsync -a -e "$SSH" config.env "$h:$d/"; } \
+        || die "could not copy config.env to station $r"
+    fi
+    other=$(on_role "$r" "$(declare -f cfg_paths); cfg_paths" 2> /dev/null)
+    [ -n "$other" ] && grep -q '^MODEL=.' <<< "$other" || other=$here
+    if [ -n "$pull" ]; then from=$other to=$here; else from=$here to=$other; fi
+    sm=$(val MODEL "$from") sh=$(val HI2_DIR "$from") dm=$(val MODEL "$to") dh=$(val HI2_DIR "$to")
+    if [ -n "$pull" ]; then
+      x=$(on_role "$r" "python3 -I -c $(printf %q "$check_py") duo $(printf %q "$sh")" 2> /dev/null)
+      [ "$x" = "92 0" ] || die "station $r's record store ($sh) is not whole (layers, files with holes: ${x:-unknown})"
+    fi
+    man="" pairs=()
+    if [ "$(dirname "$sm")" = "$(dirname "$sh")" ] && [ "$(dirname "$dm")" = "$(dirname "$dh")" ] \
+       && [ "$(basename "$sm")" = "$(basename "$dm")" ] && [ "$(basename "$sh")" = "$(basename "$dh")" ] \
+       && if [ -n "$pull" ]; then on_role "$r" "test -f $(printf %q "$(dirname "$sm")/MANIFEST.sha256")" 2> /dev/null
+          else [ -f "$(dirname "$sm")/MANIFEST.sha256" ]; fi; then
+      man="$(dirname "$sm")=$(dirname "$dm")"
+      pairs=("$man")
+    else
+      pairs=("$sm=$dm" "$sh=$dh")
+    fi
+    for k in DRAFT MEANS_DIR; do
+      [ -n "$(val $k "$from")" ] && [ -n "$(val $k "$to")" ] && pairs+=("$(val $k "$from")=$(val $k "$to")") \
+        || say "note [$r] $k is not set on both stations: not copied"
+    done
+    cs=$(cable_ssh "$h")
+    link_ip=$(link_of "$r" "$ROLE")
+    if [ -n "$link_ip" ] && $cs "$link_ip" true 2> /dev/null; then
+      addr=$link_ip
+    else
+      say "warn [$r] ssh over the cable to ${link_ip:-?} does not work: copying over the ordinary network to $h instead, much slower"
+      cs=$SSH addr=$h
+    fi
+    tjson=$(python3 -I -c 'import json, sys
+print(json.dumps({"label": sys.argv[1], "ssh": sys.argv[2], "addrs": [sys.argv[3]],
+                  "other": sys.argv[4], "manifest": sys.argv[5], "pairs": sys.argv[6:]}))' \
+      "$r" "$cs" "$addr" "$SSH $h" "$man" "${pairs[@]}")
+    target_args+=(--target "$tjson")
+  done
+  python3 -I "$REPO/duo/datasync.py" "${target_args[@]}" --parallel "$parallel" --streams "${SYNC_STREAMS:-8}" $pull $dry
+}
+
+net_mesh() {
+  need_mesh
+  local apply="" roles remotes r rk ans x plans=() all_plans="" hdr
+  case "${1:-}" in "") ;; --apply) apply=1;; *) die "net [--apply]";; esac
+  roles=$(mesh_roles)
+  remotes=$(mesh_remotes)
+  for r in $remotes; do
+    on_role "$r" "test -f duo/netplan.py" 2> /dev/null || die "the code is not on station $r yet: ./duo.sh sync first"
+  done
+  for r in $roles; do
+    rk=$(rank_of "$r")
+    if [ "$r" = "$ROLE" ]; then
+      # shellcheck disable=SC2046
+      plans[$rk]=$(python3 -I "$REPO/duo/netplan.py" --role "$r" --meet-port "$MEET_PORT" $(mesh_edge_flags "$r"))
+    else
+      plans[$rk]=$(on_role "$r" "python3 -I duo/netplan.py --role $r --meet-port $MEET_PORT$(mesh_edge_flags "$r")" 2>&1)
+    fi
+  done
+  for r in $ROLE $remotes; do
+    rk=$(rank_of "$r")
+    hdr=$([ "$r" = "$ROLE" ] && echo "this station ($r)" || echo "station $r")
+    echo "$hdr"
+    echo "${plans[$rk]}" | sed -n -e 's/^say /  /p' -e 's/^run /  sudo /p'
+    all_plans="${all_plans}${plans[$rk]}"$'\n'
+  done
+  echo "Data Direct (the network card reaching GPU memory directly; never changed by duo.sh: it needs a reboot)"
+  python3 -I "$REPO/duo/hostcheck.py" quick --skip cable,gpus,host,data | grep -v '^fact ' | sed "s/^/  this station ($ROLE): /"
+  for r in $remotes; do
+    on_role "$r" "python3 -I duo/hostcheck.py quick --skip cable,gpus,host,data" 2> /dev/null | grep -v '^fact ' | sed "s/^/  station $r: /"
+  done
+  if [ -z "$apply" ]; then
+    grep -q '^run ' <<< "$all_plans" && say "nothing was changed: ./duo.sh net --apply runs the commands above with sudo, after asking"
+    return 0
+  fi
+  grep -q '^say PROBLEM' <<< "$all_plans" && die "fix the PROBLEM lines first"
+  grep -q '^run ' <<< "$all_plans" || { say "nothing to change"; return 0; }
+  read -r -p "Run the commands above with sudo, on all stations? [y/N] " ans
+  case "$ans" in y|Y|yes) ;; *) die "nothing changed";; esac
+  local my_rk; my_rk=$(rank_of "$ROLE")
+  while read -r x; do [ -n "$x" ] && { eval "sudo $x" || die "failed on this station ($ROLE): sudo $x"; }; done < <(sed -n 's/^run //p' <<< "${plans[$my_rk]}")
+  for r in $remotes; do
+    rk=$(rank_of "$r")
+    while read -r x; do [ -n "$x" ] && { on_role "$r" "sudo -n $x" || die "failed on station $r (sudo there needs a password? run the commands there by hand): sudo $x"; }; done < <(sed -n 's/^run //p' <<< "${plans[$rk]}")
+  done
+  say "done: ./duo.sh check tests the cables"
+}
+
+same_code_mesh() {
+  is_built || return 1
+  local want="$(code_hash) built" r
+  for r in $(mesh_remotes); do
+    [ "$(on_role "$r" "./duo.sh _code" 2> /dev/null)" = "$want" ] || return 1
+  done
+  return 0
+}
+
+paths_mesh() {
+  local r
+  say "  this station ($ROLE):  $(docker logs $NAME 2>&1 | dd_said)"
+  for r in $(mesh_remotes); do
+    say "  station $r:           $(on_role "$r" "docker logs $NAME 2>&1 | grep -a 'GPU memory: K31_LS_DD=' | tail -1" 2> /dev/null | dd_said)"
+  done
+}
+
+front_up_mesh() {
+  local homes engines="" ctls="" role_csv="" r ip
+  homes=$(parse_alone_mesh)
+  for r in $(mesh_roles); do
+    ip=$(host_ip_of "$r")
+    engines="${engines:+$engines,}http://$ip:$ENGINE_PORT"
+    ctls="${ctls:+$ctls,}http://$ip:$CTL_PORT"
+    role_csv="${role_csv:+$role_csv,}$r"
+  done
+  docker rm -f $NAME-front > /dev/null 2>&1
+  docker run -d --name $NAME-front --restart on-failure:20 --network host --ulimit core=0 --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp ${FRONT_CPUS:+--cpuset-cpus $FRONT_CPUS} ${DUO_TEST_SKEW:+-e DUO_TEST_SKEW=$DUO_TEST_SKEW} \
+    ${DUO_IMAGE_MAX_MB:+-e DUO_IMAGE_MAX_MB=$DUO_IMAGE_MAX_MB} ${DUO_IMAGE_FETCH_S:+-e DUO_IMAGE_FETCH_S=$DUO_IMAGE_FETCH_S} \
+    -v "$REPO/duo:/duo-src:ro" --entrypoint python3 $IMG -u -I /duo-src/front.py \
+    --host "$SERVE_HOST" --port "$SERVE_PORT" --engines "$engines" --ctls "$ctls" --roles "$role_csv" \
+    --max "${MAX_SEQS:-8}" --homes "$homes" --warm > /dev/null
+}
+
+up_mesh() {
+  need_mesh
+  mkdir -p "$STATE/logs"
+  ok_url "$(service_url)/duo/health" && die "already running ($(service_url)); ./duo.sh status"
+  if ! CODE=0 check_mesh > "$STATE/check.log" 2>&1; then cat "$STATE/check.log"; die "fix the lines marked PROBLEM first"; fi
+  same_code_mesh || sync_mesh
+  check_mesh > "$STATE/check.log" 2>&1 || { cat "$STATE/check.log"; die "fix the lines marked PROBLEM first"; }
+  warnings "$STATE/check.log"
+  local roles remotes nranks=0 r rk my_rk t0 p="" hip=() hurl=() up_done=() all_up=1 t st
+  roles=$(mesh_roles)
+  remotes=$(mesh_remotes)
+  my_rk=$(rank_of "$ROLE")
+  t0=$(date +%s)
+  for r in $roles; do
+    nranks=$((nranks + 1))
+    rk=$(rank_of "$r")
+    hip[$rk]=$(host_ip_of "$r")
+    hurl[$rk]="http://${hip[$rk]}:$ENGINE_PORT/health"
+    ok_url "${hurl[$rk]}" || all_up=0
+  done
+  if [ "$all_up" = 1 ]; then
+    for r in $roles; do rk=$(rank_of "$r"); up_done[$rk]=1; done
+  else
+    say "starting all $nranks engines (10 to 15 minutes: each reads about 550 GB into memory)"
+    local fwd="" kv
+    while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(K31_[A-Z0-9_]+|CPUS|MAX_SEQS|MAXLEN|DRAFTS|KV_BYTES)=' \
+      | grep -vE '^K31_(LS|LS_PEER|LS_PEERS|LS_DEV|DUO_DEV|DUO_GID|DUO_CTL|LS_DEV2|LS_GID2|LS_VSPLIT_DEV)=')
+    while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=')
+    fwd="$fwd PROFILE=$(printf %q "$PROFILE") ENGINE_PORT=$(printf %q "$ENGINE_PORT")"
+    for r in $remotes; do
+      rk=$(rank_of "$r")
+      on_role "$r" "{ nohup setsid env$fwd ./duo.sh _engine_mesh up $r $nranks ${hip[$rk]}$(mesh_engine_edge_flags "$r") > /dev/null 2>&1 < /dev/null & } ; sleep 1; echo started" \
+        > /dev/null || { down_mesh > /dev/null 2>&1; die "cannot start station $r's engine"; }
+    done
+    # shellcheck disable=SC2046
+    PROFILE="$PROFILE" ENGINE_PORT="$ENGINE_PORT" "$REPO/duo.sh" _engine_mesh up "$ROLE" "$nranks" "${hip[$my_rk]}" $(mesh_engine_edge_flags "$ROLE") & p=$!
+  fi
+  while true; do
+    all_up=1
+    for r in $roles; do
+      rk=$(rank_of "$r")
+      [ -n "${up_done[$rk]:-}" ] || { all_up=0; break; }
+    done
+    [ "$all_up" = 1 ] && break
+    sleep 5
+    t=$(( $(date +%s) - t0 ))
+    for r in $roles; do
+      rk=$(rank_of "$r")
+      if [ -z "${up_done[$rk]:-}" ] && ok_url "${hurl[$rk]}"; then
+        up_done[$rk]=1
+        if [ "$r" = "$ROLE" ]; then say "  this station's engine ($r) is up ($t s)"
+        else say "  station $r's engine is up ($t s)"; fi
+      fi
+    done
+    if [ -z "${up_done[$my_rk]:-}" ] && [ -n "$p" ] && ! kill -0 $p 2> /dev/null && ! ok_url "${hurl[$my_rk]}"; then
+      tail -15 "$STATE/logs/engine-up.log"; down_mesh > /dev/null 2>&1
+      die "this station's engine ($ROLE) did not start (state/logs/engine-up.log)"
+    fi
+    if [ $((t % 20)) -lt 5 ]; then
+      for r in $remotes; do
+        rk=$(rank_of "$r")
+        if [ -z "${up_done[$rk]:-}" ] && [ "$(on_role "$r" "cat state/logs/engine.state" 2> /dev/null)" = failed ]; then
+          st=$(on_role "$r" "tail -15 state/logs/engine-up.log" 2> /dev/null); down_mesh > /dev/null 2>&1
+          echo "$st"; die "station $r's engine did not start (state/logs/engine-up.log there)"
+        fi
+      done
+    fi
+    [ $t -lt 3600 ] || { down_mesh > /dev/null 2>&1; die "not up after an hour (state/logs/engine-up.log on all stations)"; }
+    [ $((t % 120)) -lt 5 ] && [ $t -gt 60 ] && say "  $((t / 60)) minutes ..."
+  done
+  [ -n "$p" ] && wait $p 2> /dev/null
+  front_up_mesh || die "the service did not start (./duo.sh logs service)"
+  local t1; t1=$(date +%s)
+  say "all $nranks engines are up; a few requests of the service's own now (the first time they compile GPU code for up to 15 minutes)"
+  while [ $(( $(date +%s) - t1 )) -lt 1800 ]; do
+    curl -s -m 4 "$(service_url)/duo/health" 2> /dev/null | grep -q '"ready": true' && {
+      say "ready on $(service_url) after $(( ($(date +%s) - t0) / 60 )) min"; paths_mesh; return 0; }
+    sleep 3
+  done
+  status_mesh
+  die "the engines are up but not serving yet (./duo.sh logs service)"
+}
+
+down_mesh() {
+  docker rm -f $NAME-front > /dev/null 2>&1
+  local pids=() r h d p
+  engine_mesh down "$ROLE" & pids+=($!)
+  for r in $(mesh_remotes); do
+    h=$(ssh_of "$r") d=$(dir_of "$r")
+    if [ -n "$h" ] && [ -n "$d" ]; then
+      on_role "$r" "./duo.sh _engine_mesh down $r" & pids+=($!)
+    fi
+  done
+  for p in "${pids[@]}"; do wait "$p"; done
+  say "stopped"
+}
+
+status_mesh() {
+  local h r
+  h=$(curl -s -m 5 "$(service_url)/duo/health" 2> /dev/null)
+  if [ -z "$h" ]; then
+    say "not serving (nothing answers on $(service_url))"
+    h=$(docker inspect -f '{{.State.Status}}' $NAME 2> /dev/null | tail -1)
+    say "  this station ($ROLE):  ${h:-not started}"
+    for r in $(mesh_remotes); do
+      if [ -n "$(ssh_of "$r")" ] && [ -n "$(dir_of "$r")" ]; then
+        h=$(on_role "$r" "docker inspect -f '{{.State.Status}}' $NAME" 2> /dev/null | tail -1)
+        say "  station $r:           ${h:-not started}"
+      fi
+    done
+    return 1
+  fi
+  ROLE=$ROLE URL=$(service_url) python3 -I "$REPO/duo/status.py" <<< "$h"
+  paths_mesh
+}
+
+logs_mesh() {
+  local who=${1:-} n=${2:-60} r valid=0
+  case "$who" in
+    here) docker logs --tail "$n" $NAME 2>&1; return;;
+    service) docker logs --tail "$n" $NAME-front 2>&1; return;;
+  esac
+  for r in $(mesh_roles); do
+    if [ "$r" = "$who" ]; then valid=1; break; fi
+  done
+  if [ "$valid" = 1 ]; then
+    if [ "$who" = "$ROLE" ]; then
+      docker logs --tail "$n" $NAME 2>&1
+    else
+      need_mesh
+      on_role "$who" "docker logs --tail $n $NAME 2>&1"
+    fi
+    return
+  fi
+  die "logs here|service|$(mesh_roles | tr ' ' '|') [LINES]"
+}
+
 case "${1:-}" in
-  check) if check; then say "everything is in place"; else die "fix the lines marked PROBLEM"; fi;;
-  up) up;;
-  down) down;;
-  restart) down; up;;
-  status) status;;
-  logs) shift; logs "$@";;
-  sync) mkdir -p "$STATE"; if [ "${2:-}" = --data ]; then shift 2; sync_data "$@"; else sync; fi;;
-  net) shift; net "$@";;
+  check) if is_mesh; then if check_mesh; then say "everything is in place"; else die "fix the lines marked PROBLEM"; fi
+         else if check; then say "everything is in place"; else die "fix the lines marked PROBLEM"; fi; fi;;
+  up) if is_mesh; then up_mesh; else up; fi;;
+  down) if is_mesh; then down_mesh; else down; fi;;
+  restart) if is_mesh; then down_mesh; up_mesh; else down; up; fi;;
+  status) if is_mesh; then status_mesh; else status; fi;;
+  logs) shift; if is_mesh; then logs_mesh "$@"; else logs "$@"; fi;;
+  sync) mkdir -p "$STATE"; if [ "${2:-}" = --data ]; then shift 2; if is_mesh; then sync_data_mesh "$@"; else sync_data "$@"; fi
+        else if is_mesh; then sync_mesh; else sync; fi; fi;;
+  net) shift; if is_mesh; then net_mesh "$@"; else net "$@"; fi;;
   _station) shift; station "$@";;
+  _station_mesh) shift; station_mesh "$@";;
   _engine) shift; engine "$@";;
+  _engine_mesh) shift; engine_mesh "$@";;
   _build) do_build;;
   _code) echo "$(code_hash) $(is_built && echo built)";;
-  *) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1;;
 esac
