@@ -299,18 +299,18 @@ def parse_peers(peers_spec: str, me: int, n_ranks: int, legacy_peer: str = "", d
 
 
 def check_nway_guards(n_ranks: int, env=None) -> None:
-    """Fail closed when n_ranks > 2 if any unsupported Part 3 feature is enabled."""
+    """Fail closed when n_ranks > 2 if an intentionally N=2-only feature is enabled (KDA prompt-row split or DEV2)."""
     if int(n_ranks) <= 2:
         return
     src = os.environ if env is None else env
     bad = []
     prs = (src.get("K31_PROMPT_ROWS_SPLIT", "0") or "0").strip().lower()
-    if prs not in ("", "0", "false", "off", "none"):
-        bad.append(f"K31_PROMPT_ROWS_SPLIT={src.get('K31_PROMPT_ROWS_SPLIT')}")
+    if prs not in ("", "0", "false", "off", "none", "dsa"):
+        bad.append(f"K31_PROMPT_ROWS_SPLIT={src.get('K31_PROMPT_ROWS_SPLIT')} (only 'dsa' or off supported for N > 2)")
     if src.get("K31_LS_DEV2", "") or (env is None and DEV2):
-        bad.append("K31_LS_DEV2")
+        bad.append("K31_LS_DEV2 (N=2 only; use per-peer @dev[:gid] in K31_LS_PEERS)")
     if bad:
-        raise RuntimeError(f"K31_LS_RANKS={n_ranks}: Part 3 feature(s) not supported for N > 2 yet: {', '.join(bad)}")
+        raise RuntimeError(f"K31_LS_RANKS={n_ranks}: unsupported feature(s) for N > 2: {', '.join(bad)}")
 
 
 def _pack_handshake_n(n_layers: int, nch: int, wire: int, slot: int, calls: int, me: int, n_ranks: int,
@@ -758,6 +758,10 @@ class LockStep:
                 self.cnt_kda = torch.zeros(self.kda_max_msgs + 2, dtype=torch.int32, device=dev)
                 self.kda_sent = self.kda_bigs = 0
                 self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
+            if "dsa" in _prows.KINDS and not self.loop:
+                from . import rowsx
+                self.rows = rowsx.Rows(self, TBIG, 0, 0, dev)
+                chans2 += self.rows.chans2()
             self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
             self.proxy = lnk.proxy_fanout(chans2, core)
             ready = [struct.unpack("<i", raw)[0] for raw in self._swap_all([struct.pack("<i", 1)] * self.n_peers)]

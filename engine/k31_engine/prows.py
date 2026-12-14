@@ -146,6 +146,38 @@ def part(me: int, T: int, m: int) -> tuple:
     return (0, m) if me == 0 else (m, T)
 
 
+def split_parts(T: int, n_ranks: int = 2, starts=None, cut_mode: str = None) -> list[tuple[int, int]] | None:
+    """Partition [0, T) across N = 2..8 ranks into contiguous 64-aligned row ranges [(a_0, b_0), ..., (a_{N-1}, b_{N-1})].
+    For N = 2, matches the legacy cut rule identically (dsa_cut on boundary mode, else T / 2 rounded to GROUP = 64).
+    Returns None (fallback to unsplit) whenever any rank's part would have fewer than MIN_PART (1,024) rows."""
+    nr, t = int(n_ranks), int(T)
+    if not 2 <= nr <= 8:
+        raise ValueError(f"prows.split_parts: n_ranks={nr} out of range 2..8")
+    if t < nr * MIN_PART:
+        return None
+    if nr == 2:
+        mode = DSA_CUT if cut_mode is None else cut_mode
+        m = dsa_cut(t, starts) if (starts is not None and mode == "boundary") else _round_group(t / 2, t, GROUP)
+        if m is None or m < MIN_PART or t - m < MIN_PART:
+            return None
+        return [(0, m), (m, t)]
+    groups = t // GROUP
+    q, rem = divmod(groups, nr)
+    parts, cur = [], 0
+    for r in range(nr):
+        nxt = cur + GROUP * (q + (1 if r < rem else 0)) if r < nr - 1 else t
+        parts.append((cur, nxt))
+        cur = nxt
+    if min(b - a for a, b in parts) < MIN_PART:
+        return None
+    return parts
+
+
+def n_blocks_parts(parts: list[tuple[int, int]]) -> int:
+    """Y blocks per station for N-way row parts: K31_PROMPT_ROWS_BLOCKS, fewer if any block would have < MIN_BLOCK rows."""
+    return max(1, min(BLOCKS, min(b - a for a, b in parts) // MIN_BLOCK))
+
+
 def own_chunks(spans, a: int, b: int) -> list:
     """The station's share of the whole piece's sub-chunks [(q0, q1), ...] (absolute rows): each intersected with
     [a, b), empty ones dropped -> [(lo, hi, gather)]: gather True for the station's first one (vLLM gathers a request's
@@ -510,16 +542,19 @@ def _plan_dsa(w, hidden_states, am):
     if not chunks or int(chunks[0].token_start) != 0 or int(chunks[-1].token_end) != T:
         return _no("dsa", "the indexer's plan", f"a {T}-row piece's indexer plan does not cover its rows from 0: "
                                                 f"today's forward")
-    m = dsa_cut(T, [int(c.token_start) for c in chunks]) if DSA_CUT == "boundary" else _round_group(T / 2, T, GROUP)
-    if m is None or m < MIN_PART or T - m < MIN_PART:
-        return _no("dsa", "parts", f"a {T}-row piece cut at {m}: a part under {MIN_PART} rows, today's forward")
-    nb = n_blocks(T, m)
-    blocks = [b - a for a, b in y_blocks(0, m, nb) + y_blocks(m, T, nb)]
-    bad = _same_kernels([("q_b_proj", w.q_b_proj)], T, [m, T - m]) or _same_kernels([("o_proj", w.o_proj)], T, blocks)
+    nr = int(getattr(ls, "n_ranks", 2))
+    starts = [int(c.token_start) for c in chunks] if (nr == 2 and DSA_CUT == "boundary") else None
+    parts = split_parts(T, nr, starts=starts)
+    if parts is None:
+        return _no("dsa", "parts", f"a {T}-row piece across {nr} ranks: a part under {MIN_PART} rows, today's forward")
+    nb = n_blocks_parts(parts)
+    part_sizes = [b - a for a, b in parts]
+    blocks = [b - a for pa, pb in parts for a, b in y_blocks(pa, pb, nb)]
+    bad = _same_kernels([("q_b_proj", w.q_b_proj)], T, part_sizes) or _same_kernels([("o_proj", w.o_proj)], T, blocks)
     if bad:
         return _no("dsa", "a GEMM's kernel at a part's rows", f"a {T}-row piece's sparse layers keep today's forward: "
                                                                f"{bad} (logged once)")
-    return T, m, nb
+    return (T, parts[0][1], nb) if nr == 2 else (T, parts, nb)
 
 
 def _kda_md(layer, am, T):
@@ -674,33 +709,41 @@ def n_blocks(T: int, m: int) -> int:
     return max(1, min(BLOCKS, min(m, T - m) // MIN_BLOCK))
 
 
-def _exchange(ls, idx: int, kda: bool, T: int, m: int, nb: int, fill) -> "torch.Tensor":  # noqa: F821
+def _exchange(ls, idx: int, kda: bool, T: int, m_or_parts, nb: int, fill) -> "torch.Tensor":  # noqa: F821
     """A split layer's Y: fill(Y, a, b, blocks, send) computes this station's rows [a, b) into Y and calls send(i)
-    after each of its blocks; then the peer's blocks are awaited (and checked). -> Y [T, 7168]."""
+    after each of its blocks; then all peers' blocks are awaited (and checked). -> Y [T, 7168]."""
     from . import lockstep
     rx = ls.rows
     me = ls.me
-    a, b = part(me, T, m)
-    pa, pb = part(1 - me, T, m)
     parity = idx & 1
     tag = y_tag(idx, kda)
     bound = lockstep._bound()
     Y = rx.y(parity, T)
-    mine = y_blocks(a, b, nb)
+    if isinstance(m_or_parts, int):
+        a, b = part(me, T, m_or_parts)
+        pa, pb = part(1 - me, T, m_or_parts)
+        mine = y_blocks(a, b, nb)
+        fill(Y, a, b, mine, lambda i: rx.send_rows(parity, i, mine[i][0], mine[i][1], tag, bound))
+        rx.wait_rows(parity, y_blocks(pa, pb, nb), tag, _mtag(ls, idx, tag), bound, CKSUM)
+        return Y
+    parts = m_or_parts
+    blocks_by_rank = {r: y_blocks(pa, pb, nb) for r, (pa, pb) in enumerate(parts)}
+    a, b = parts[me]
+    mine = blocks_by_rank[me]
     fill(Y, a, b, mine, lambda i: rx.send_rows(parity, i, mine[i][0], mine[i][1], tag, bound))
-    rx.wait_rows(parity, y_blocks(pa, pb, nb), tag, _mtag(ls, idx, tag), bound, CKSUM)
+    rx.wait_and_check(parity, blocks_by_rank, tag, _mtag(ls, idx, tag), bound, CKSUM)
     return Y
 
 
 # ----------------------------------------------------------------------------------------------- sparse layers
-def dsa_layer(w, positions, hidden_states, T: int, m: int, nb: int, idx: int, fresh: bool):
-    """A split sparse layer: this station's rows of the wrapper's forward, the peer's rows from Y -> [T, 7168]."""
+def dsa_layer(w, positions, hidden_states, T: int, m_or_parts, nb: int, idx: int, fresh: bool):
+    """A split sparse layer: this station's rows of the wrapper's forward, peers' rows from Y -> [T, 7168]."""
     ls = _lockstep()
     _begin(ls, idx)
 
     def fill(Y, a, b, blocks, send):
         o_into(w.o_proj, dsa_attn(w, positions, hidden_states, a, b), Y, a, blocks, send)
-    Y = _exchange(ls, idx, False, T, m, nb, fill)
+    Y = _exchange(ls, idx, False, T, m_or_parts, nb, fill)
     _E["n"]["dsa"] += 1
     return Y.clone() if fresh else Y
 

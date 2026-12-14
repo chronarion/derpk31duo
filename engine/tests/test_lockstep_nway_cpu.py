@@ -185,16 +185,17 @@ LS.check_nway_guards(3, env=clean_env)
 LS.check_nway_guards(4, env=clean_env)
 LS.check_nway_guards(3, env={**clean_env, "K31_LS_SHARED_HALF": "1", "K31_LS_MANY_HALF": "1",
                              "K31_LS_KDA_HEADS": "1", "K31_DSA_CHAIN_HEADS": "1",
-                             "K31_LS_VSPLIT": "1", "K31_LS_MLP0": "1", "K31_LS_DRAFT_MLP": "1"})
+                             "K31_LS_VSPLIT": "1", "K31_LS_MLP0": "1", "K31_LS_DRAFT_MLP": "1",
+                             "K31_PROMPT_ROWS_SPLIT": "dsa"})
 all_p3 = {"K31_LS_SHARED_HALF": "1", "K31_LS_MANY_HALF": "1", "K31_LS_KDA_HEADS": "1",
           "K31_DSA_CHAIN_HEADS": "1", "K31_LS_VSPLIT": "1", "K31_LS_MLP0": "1", "K31_LS_DRAFT_MLP": "1",
-          "K31_PROMPT_ROWS_SPLIT": "dsa", "K31_LS_DEV2": "mlx5_1"}
+          "K31_PROMPT_ROWS_SPLIT": "1", "K31_LS_DEV2": "mlx5_1"}
 LS.check_nway_guards(2, env=all_p3)
 guard_cases = [
-    ("K31_PROMPT_ROWS_SPLIT", "1"), ("K31_PROMPT_ROWS_SPLIT", "dsa"), ("K31_PROMPT_ROWS_SPLIT", "kda"),
-    ("K31_LS_DEV2", "mlx5_1"),
+    ("K31_PROMPT_ROWS_SPLIT", "1"), ("K31_PROMPT_ROWS_SPLIT", "on"), ("K31_PROMPT_ROWS_SPLIT", "kda"),
+    ("K31_PROMPT_ROWS_SPLIT", "bogus"), ("K31_LS_DEV2", "mlx5_1"),
 ]
-check("Part 3 fail-closed guards allow N=2 & 3A-3D, reject 3E (PROMPT_ROWS_SPLIT) & DEV2",
+check("Part 3 guards allow N=2 & all implemented 3A-3E (incl. PROMPT_ROWS_SPLIT=dsa), reject kda/1 & DEV2 for N>2",
       all(raises(RuntimeError, LS.check_nway_guards, 3, {**clean_env, k: v}) for k, v in guard_cases))
 
 # ------------------------------------------------------------------------------------ 5. peer_bytes(f) & lsadmit integration
