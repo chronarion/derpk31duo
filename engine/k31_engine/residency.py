@@ -1066,6 +1066,16 @@ class Residency:
         rk = raw.get("layers", raw)
         order = [rk[str(i)] for i in self.idx]
         slots = self.resident.sum(1)
+        own_counts = np.stack([(owners.table == u).sum(axis=1) for u in range(owners.n_ranks)])
+        for u in range(owners.n_ranks):
+            over = np.nonzero(slots > own_counts[u])[0]
+            if over.size:
+                j = int(over[0])
+                raise RuntimeError(
+                    f"K31_RES_PLAN: layer {self.idx[j]} requests {int(slots[j])} resident rows, exceeding universe "
+                    f"{_ow.rank_name(u)}'s {int(own_counts[u, j])} owned experts (n_ranks={owners.n_ranks}; "
+                    f"cap K31_HBM_MAP with tools/duo/hbmmap.py --own-ranks {owners.n_ranks})"
+                )
         start = _ow.plan_start(owners, order, slots)
         bad = np.nonzero((start[me] != self.resident).any(1))[0]
         if bad.size:

@@ -1082,9 +1082,8 @@ def _own_experts(layers) -> dict:
     """K31_BANK_OWN: {layer: this station's experts} from the lockstep's owner table (lockstep.py builds the same one)."""
     if not _LSK.on() or PROMOTE <= 0:
         raise RuntimeError("K31_BANK_OWN=1 needs the lockstep (K31_LS) and K31_PROMOTE > 0")
-    from .owner import Owners
-    own = Owners([int(k) for k in layers], _LSK.SPLIT)
-    me = own.owned(0 if _LSK.ROLE == "A" else 1)
+    own = _LSK.build_owners([int(k) for k in layers])
+    me = own.owned(_LSK.parse_rank(_LSK.ROLE, own.n_ranks))
     return {L: [int(e) for e in me[j].nonzero()[0]] for j, L in enumerate(own.layers)}
 
 
@@ -2961,21 +2960,20 @@ def _patch_runner(module) -> None:
                 raise RuntimeError("K31_RES_PLAN needs K31_LS (both stations plan; K31_RES_PLAN_SOLO=1: a one-station "
                                    "test of the plan's engine path)")
             from . import unitk as _uk
-            from .owner import Owners
             if not _uk.SCORE_INT or os.environ.get("K31_ACCEPTED", "0") != "1" or DEFER or \
                     (NOPREP and not (_nop().UNITK or _nop().FRONT)):
                 raise RuntimeError("K31_RES_PLAN needs K31_SCORE_INT=1 and K31_ACCEPTED=1, not K31_DEFER, nor "
                                    "K31_MEGAMOE_NOPREP without K31_NOPREP_FRONT or K31_NOPREP_UNITK")
             # K31_RES_PLAN_SOLO=1 (test only): this station is universe A of a local owner table (split K31_LS_SPLIT,
-            # default 0.5) and serves every pick itself; it realizes A's plan and only plans B's, as a lockstep station
-            # would (B's experts are never promoted here: their picks take the band, the bank or the mean). Its rank
-            # file must list A's experts first in the shared order (rank-pass1-own-A.json)
-            own = Owners(sorted(LAYERS), float(os.environ.get("K31_LS_SPLIT", "0.5") or 0.5))
+            # K31_LS_RANKS) and serves every pick itself; it realizes A's plan and only plans the peers', as a lockstep
+            # station would (peers' experts are never promoted here: their picks take the band, the bank or the mean).
+            # Its rank file must list A's experts first in the shared order (rank-pass1-own-A.json)
+            own = _LSK.build_owners(sorted(LAYERS))
             import numpy as _np
             _RES[0].skip = _np.ascontiguousarray(own.table != 0)
             _RES[0].bind_plan(own, 0, own.checksum())
-            _LOG(f"K31_RES_PLAN_SOLO: a one-station test of the plan (universe A of owner table {own.checksum():016x}; "
-                 f"B's {int(_RES[0].skip.sum())} experts planned, never promoted here)")
+            _LOG(f"K31_RES_PLAN_SOLO: a one-station test of the plan (universe A of {own.n_ranks}-rank owner table "
+                 f"{own.checksum():016x}; peers' {int(_RES[0].skip.sum())} experts planned, never promoted here)")
         if MEM_PEAK:                             # K31_MEM_PEAK: per-step memory peaks of prompt chunks (mempeak.py)
             from . import mempeak
             mempeak.install(self.model)
