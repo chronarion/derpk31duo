@@ -26,6 +26,7 @@ ON = MODE > 0
 LIB = os.environ.get("K31_DRAFT_CAND_LIB", "/engine/band/libdraftcand.so")
 SL, KC = 512, 16                     # tokens per slice, candidates kept in it
 MAXR = 8                             # conversations
+MAX_RANKS, MAX_PEERS = 8, 7
 SPLIT = os.environ.get("K31_DRAFT_CAND_SPLIT", "1") == "1"   # with K31_LS_VSPLIT_DRAFT: the candidates cross, not the rows
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 _S: dict = {"lib": None, "st": None}
@@ -47,6 +48,22 @@ class _Step(ctypes.Structure):
                [(n, ctypes.c_int) for n in ("i", "R", "n")]
 
 
+class _ArgsN(ctypes.Structure):
+    """csrc/draftcand.cu ArgsN (448 bytes): N-way select, step, and draft arguments."""
+    _fields_ = [("base", ctypes.c_void_p), ("w1", ctypes.c_void_p), ("w2", ctypes.c_void_p),
+                ("ci", ctypes.c_void_p * MAX_RANKS), ("cv", ctypes.c_void_p * MAX_RANKS)] + \
+               [(n, ctypes.c_void_p) for n in ("ids", "anchor", "tok", "idx", "pos", "temp", "seeds", "topp", "topk",
+                                               "cache", "x", "g", "bg", "bt", "done", "turn", "err",
+                                               "seq_ctr", "status")] + \
+               [(n, ctypes.c_longlong) for n in ("base_stride", "tok_stride", "cs0", "cs1", "timeout_ns")] + \
+               [("s_off", ctypes.c_int * (MAX_RANKS + 1)), ("peer_bytes", ctypes.c_uint32 * MAX_PEERS)] + \
+               [(n, ctypes.c_int) for n in ("op", "i", "R", "n", "s0", "ns", "n_ranks", "me")] + \
+               [("tag", ctypes.c_uint32), ("pad", ctypes.c_uint32)]
+
+
+assert ctypes.sizeof(_ArgsN) == 448, f"draftcand.cu ArgsN is 448 bytes, got {ctypes.sizeof(_ArgsN)}"
+
+
 def lib():
     if _S["lib"] is None:
         so = ctypes.CDLL(LIB)
@@ -54,6 +71,12 @@ def lib():
             raise RuntimeError(f"{LIB}: its arguments differ from this module's: rebuild it (build.sh)")
         for f in (so.draftcand_select, so.draftcand_step, so.draftcand_draft):
             f.restype, f.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]
+        if hasattr(so, "draftcand_args_n_size"):
+            so.draftcand_args_n_size.restype, so.draftcand_args_n_size.argtypes = ctypes.c_int, []
+            if so.draftcand_args_n_size() != ctypes.sizeof(_ArgsN):
+                raise RuntimeError(f"{LIB}: ArgsN takes {so.draftcand_args_n_size()} bytes there, "
+                                   f"{ctypes.sizeof(_ArgsN)} here: rebuild it (build.sh)")
+            so.draftcand_launch_n.restype, so.draftcand_launch_n.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]
         _S["lib"] = so
     return _S["lib"]
 
@@ -95,8 +118,13 @@ def select(st: State, base, idx, values, n: int = 0) -> None:
 
 
 def half_bytes(st: State, rows: int) -> int:
-    """One station's message: `rows` rows' candidates of its half, the places then the logits."""
+    """One station's message (N = 2): `rows` rows' candidates of its half, the places then the logits."""
     return rows * (st.S // 2) * KC * 4
+
+
+def shard_bytes(rows: int, ns: int) -> int:
+    """One station's message (N-way): `rows` rows' candidates of its `ns` slices, the places then the logits."""
+    return int(rows) * int(ns) * KC * 4
 
 
 def select_half(st: State, half, lo: int, idx, values, out: int, n: int = 0) -> None:
@@ -109,6 +137,24 @@ def select_half(st: State, half, lo: int, idx, values, out: int, n: int = 0) -> 
     setattr(a, f"ci{h}", out)
     setattr(a, f"cv{h}", out + half_bytes(st, rows) // 2)
     _launch(lib().draftcand_select, a)
+
+
+def select_shard_n(st: State, shard, ranges: list, me: int, idx, values, out: int, n: int = 0) -> None:
+    """N-way select on rank `me`'s vocab shard [rows, w_me]: writes ci/cv at `out` and fills all S slices of cache."""
+    so = lib()
+    if not hasattr(so, "draftcand_launch_n"):
+        raise RuntimeError(f"{LIB}: lacks draftcand_launch_n: rebuild it (build.sh)")
+    nr, rows, n = len(ranges), shard.shape[0], n or st.n
+    s_off = [lo // SL for lo, _ in ranges] + [st.S]
+    s0, ns = s_off[me], s_off[me + 1] - s_off[me]
+    sb = shard_bytes(rows, ns)
+    a = _ArgsN(base=shard.data_ptr(), idx=idx.data_ptr(), cache=values.data_ptr(), base_stride=shard.stride(0),
+               cs0=values.stride(0), cs1=values.stride(1), op=0, R=rows // n, n=n, s0=s0, ns=ns, n_ranks=nr, me=me)
+    a.ci[me] = int(out)
+    a.cv[me] = int(out) + sb // 2
+    for r, v in enumerate(s_off):
+        a.s_off[r] = int(v)
+    _launch(so.draftcand_launch_n, a)
 
 
 def draft(st: State, R: int, w1, w2, ids, anchor, tok, idx, pos, temp, seeds, topp, topk, values, at=None, n: int = 0) -> None:
@@ -131,6 +177,46 @@ def draft(st: State, R: int, w1, w2, ids, anchor, tok, idx, pos, temp, seeds, to
     for i in range(n):
         a.i = i
         _launch(lib().draftcand_step, a)
+
+
+def draft_n(st: State, R: int, w1, w2, ids, anchor, tok, idx, pos, temp, seeds, topp, topk, values, at_by_rank: list,
+            ranges: list, me: int, n: int = 0, wait_meta: dict = None) -> None:
+    """N-way draft from `at_by_rank[0..n_ranks-1]` candidate buffers with canonical lowest-global-rank tie-breaking."""
+    so = lib()
+    if not hasattr(so, "draftcand_launch_n"):
+        raise RuntimeError(f"{LIB}: lacks draftcand_launch_n: rebuild it (build.sh)")
+    nr, n = len(ranges), n or st.n
+    rows = R * n
+    s_off = [lo // SL for lo, _ in ranges] + [st.S]
+    a = _ArgsN(w1=w1.data_ptr(), w2=w2.data_ptr(), ids=ids.data_ptr(), anchor=anchor.data_ptr(), tok=tok.data_ptr(),
+               idx=idx.data_ptr(), pos=pos.data_ptr(), temp=temp.data_ptr(), seeds=seeds.data_ptr(),
+               topp=None if topp is None else topp.data_ptr(), topk=None if topk is None else topk.data_ptr(),
+               cache=values.data_ptr(), x=st.x.data_ptr(), g=st.g.data_ptr(), bg=st.bg.data_ptr(), bt=st.bt.data_ptr(),
+               done=st.done.data_ptr(), turn=st.turn.data_ptr(), err=st.err.data_ptr(), tok_stride=tok.stride(0),
+               cs0=values.stride(0), cs1=values.stride(1), op=2 if (R == 1 and n == st.n) else 1, i=0, R=R, n=n,
+               n_ranks=nr, me=me)
+    for r, v in enumerate(s_off):
+        a.s_off[r] = int(v)
+    for r in range(nr):
+        ns_r = s_off[r + 1] - s_off[r]
+        sb_r = shard_bytes(rows, ns_r)
+        a.ci[r] = int(at_by_rank[r])
+        a.cv[r] = int(at_by_rank[r]) + sb_r // 2
+    if wait_meta is not None:
+        a.seq_ctr = wait_meta["seq_ptr"]
+        a.status = wait_meta["status"]
+        a.timeout_ns = int(wait_meta["timeout_ns"])
+        a.tag = int(wait_meta["tag"])
+        for p, pb in enumerate(wait_meta.get("peer_bytes", ())):
+            a.peer_bytes[p] = int(pb)
+    if R == 1 and n == st.n:
+        _launch(so.draftcand_launch_n, a)
+        return
+    for i in range(n):
+        a.i = i
+        if i > 0:
+            a.seq_ctr = None
+        _launch(so.draftcand_launch_n, a)
 
 
 def why_not(spec) -> str:
@@ -181,7 +267,16 @@ def _sample_sequential(spec, num_reqs: int, head_hidden) -> None:
     hidden, values, at = head_hidden[spec.sample_indices[:T]], spec.draft_logits.values, None
     vs = getattr(spec.model, "_k31_vsplit", None)                # (K31_LS_VSPLIT_DRAFT)
     half = vs.draft_half(hidden) if vs is not None and MODE == 1 and SPLIT else None
-    if half is not None:
+    n_way = half is not None and getattr(vs, "n_ranks", 2) > 2
+    if n_way:
+        nr, me, ranges = vs.n_ranks, vs.me, vs.ranges
+        bytes_all = [shard_bytes(T, (hi - lo) // SL) for lo, hi in ranges]
+        send, lands = vs.wire.c_slots_n(max(bytes_all))
+        select_shard_n(st, half, ranges, me, spec.sample_idx_mapping, values, send, n)
+        peer_bytes = [bytes_all[r] for r in range(nr) if r != me]
+        vs.wire.c_exchange_n(bytes_all[me], peer_bytes)
+        at = [send if r == me else lands[r if r < me else r - 1] for r in range(nr)]
+    elif half is not None:
         size = half_bytes(st, T)
         send, land = vs.wire.c_slots(size)
         select_half(st, half, vs.lo, spec.sample_idx_mapping, values, send, n)
@@ -196,9 +291,15 @@ def _sample_sequential(spec, num_reqs: int, head_hidden) -> None:
         select(st, base, spec.sample_idx_mapping, values, n)
     head = spec.model.model.markov_head
     tp = spec.__dict__.get("_k31_dtopp_state")
-    draft(st, num_reqs, head.markov_w1.weight, head.markov_w2.weight, spec.input_buffers.input_ids, spec._anchor_idx,
-          spec.draft_tokens, spec.sample_idx_mapping, spec.sample_pos, spec.temperature, spec.seeds,
-          None if tp is None else tp.topp, None if tp is None else tp.topk, values, at, n)
+    if n_way:
+        draft_n(st, num_reqs, head.markov_w1.weight, head.markov_w2.weight, spec.input_buffers.input_ids,
+                spec._anchor_idx, spec.draft_tokens, spec.sample_idx_mapping, spec.sample_pos, spec.temperature,
+                spec.seeds, None if tp is None else tp.topp, None if tp is None else tp.topk, values, at, vs.ranges,
+                vs.me, n)
+    else:
+        draft(st, num_reqs, head.markov_w1.weight, head.markov_w2.weight, spec.input_buffers.input_ids,
+              spec._anchor_idx, spec.draft_tokens, spec.sample_idx_mapping, spec.sample_pos, spec.temperature,
+              spec.seeds, None if tp is None else tp.topp, None if tp is None else tp.topk, values, at, n)
 
 
 def _check(st: State, base, T: int) -> None:

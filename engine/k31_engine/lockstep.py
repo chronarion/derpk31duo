@@ -304,12 +304,6 @@ def check_nway_guards(n_ranks: int, env=None) -> None:
         return
     src = os.environ if env is None else env
     bad = []
-    if src.get("K31_LS_VSPLIT", "0") == "1":
-        bad.append("K31_LS_VSPLIT=1")
-    if src.get("K31_LS_MLP0", "0") == "1":
-        bad.append("K31_LS_MLP0=1")
-    if src.get("K31_LS_DRAFT_MLP", "0") == "1":
-        bad.append("K31_LS_DRAFT_MLP=1")
     prs = (src.get("K31_PROMPT_ROWS_SPLIT", "0") or "0").strip().lower()
     if prs not in ("", "0", "false", "off", "none"):
         bad.append(f"K31_PROMPT_ROWS_SPLIT={src.get('K31_PROMPT_ROWS_SPLIT')}")

@@ -22,6 +22,7 @@ MODE = int(os.environ.get("K31_VERIFY1", "0") or 0)
 ON = MODE > 0
 LIB = os.environ.get("K31_VERIFY1_LIB", "/engine/band/libverify1.so")
 MAXR, MAXN, ONCE = 8, 40, 20            # requests, rows; rows of a launch over the whole vocabulary
+MAX_RANKS, MAX_PEERS = 8, 7
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 _S: dict = {"lib": None, "st": None, "n": 0, "why": Counter()}
 
@@ -43,12 +44,46 @@ class _Args(ctypes.Structure):
                [(n, ctypes.c_int) for n in ("greedy", "cols", "R", "N", "me", "ring_k", "wide")]
 
 
+class _MsgN(ctypes.Structure):
+    """csrc/verify1.cu MsgN (96 bytes): N-way fan-out send slot + P peer landing slots."""
+    _fields_ = [("slot", ctypes.c_void_p), ("land", ctypes.c_void_p * MAX_PEERS),
+                ("bell", ctypes.c_void_p), ("ringst", ctypes.c_void_p),
+                ("dst", ctypes.c_ulonglong), ("src", ctypes.c_uint32), ("tag", ctypes.c_uint32)]
+
+
+class _ArgsN(ctypes.Structure):
+    """csrc/verify1.cu ArgsN (752 bytes): N-way verify1 arguments for K31_VERIFY1=2 and 3."""
+    _fields_ = [("shard", ctypes.c_void_p * MAX_RANKS)] + \
+               [(n, ctypes.c_void_p) for n in ("draft", "ids", "pos", "seq", "out", "num", "rej",
+                                               "pa", "pb", "pc", "ctr", "err")] + \
+               [("peer_trailer", ctypes.c_void_p * MAX_PEERS),
+                ("seq_ctr", ctypes.c_void_p), ("status", ctypes.c_void_p),
+                ("timeout_ns", ctypes.c_longlong), ("tag", ctypes.c_longlong),
+                ("msg", _MsgN * 2),
+                ("ds0", ctypes.c_longlong), ("ds1", ctypes.c_longlong),
+                ("seed", ctypes.c_longlong * MAXR),
+                ("lo", ctypes.c_int * MAX_RANKS), ("hi", ctypes.c_int * MAX_RANKS),
+                ("start", ctypes.c_int * (MAXR + 1))] + \
+               [(n, ctypes.c_int * MAXR) for n in ("first", "slot", "prefill")] + \
+               [(n, ctypes.c_int) for n in ("greedy", "cols", "R", "N", "n_ranks", "me", "mode", "ring_k", "wide")]
+
+
+assert ctypes.sizeof(_MsgN) == 96, f"verify1.cu MsgN is 96 bytes, got {ctypes.sizeof(_MsgN)}"
+assert ctypes.sizeof(_ArgsN) == 752, f"verify1.cu ArgsN is 752 bytes, got {ctypes.sizeof(_ArgsN)}"
+
+
 def lib():
     if _S["lib"] is None:
         so = ctypes.CDLL(LIB)
         if so.verify1_sizes(0) != ctypes.sizeof(_Args) or (so.verify1_sizes(2), so.verify1_sizes(3)) != (MAXR, MAXN):
             raise RuntimeError(f"{LIB}: its arguments differ from this module's: rebuild it (build.sh)")
         so.verify1_launch.restype, so.verify1_launch.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]
+        if hasattr(so, "verify1_args_n_size"):
+            so.verify1_args_n_size.restype, so.verify1_args_n_size.argtypes = ctypes.c_int, []
+            if so.verify1_args_n_size() != ctypes.sizeof(_ArgsN):
+                raise RuntimeError(f"{LIB}: ArgsN takes {so.verify1_args_n_size()} bytes there, "
+                                   f"{ctypes.sizeof(_ArgsN)} here: rebuild it (build.sh)")
+            so.verify1_launch_n.restype, so.verify1_launch_n.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]
         _S["lib"] = so
     return _S["lib"]
 
@@ -69,11 +104,45 @@ def sample(st: State, logits, values, ids, pos, seq, starts, firsts, slots, seed
     logits [slots, positions, V] BF16; ids, pos: the step's tokens and positions; seq [R]: the requests' lengths; starts
     (R + 1 numbers): each request's first row; firsts: that row's token among ids, the request's other rows' behind it; slots,
     seeds, temps (0 or 1), prefills: one per request, numbers. halves: the logits are still in the wire's slots instead
-    (vsplit.py's CudaWire.g_post): its addresses; or this station's half is, and the messages' (v_slots, K31_VERIFY1=3)."""
+    (vsplit.py's CudaWire.g_post): its addresses; or this station's shard is, and the messages' (v_slots, K31_VERIFY1=3)."""
     R, N, dev = len(slots), logits.shape[0], logits.device
     out = torch.empty((R, cols), dtype=torch.int64, device=dev)
     num = torch.empty(R, dtype=torch.int32, device=dev)
     rej = torch.empty(R, dtype=torch.int32, device=dev)
+    if halves is not None and halves.get("n_ranks", 2) > 2:
+        so = lib()
+        if not hasattr(so, "verify1_launch_n"):
+            raise RuntimeError(f"{LIB}: lacks verify1_launch_n: rebuild it (build.sh)")
+        nr, me = int(halves["n_ranks"]), int(halves["me"])
+        a = _ArgsN(draft=values.data_ptr(), ids=ids.data_ptr(), pos=pos.data_ptr(), seq=seq.data_ptr(),
+                   out=out.data_ptr(), num=num.data_ptr(), rej=rej.data_ptr(), pa=st.pa.data_ptr(),
+                   pb=st.pb.data_ptr(), pc=st.pc.data_ptr(), ctr=st.ctr.data_ptr(), err=st.err.data_ptr(),
+                   seq_ctr=halves["seq_ptr"], status=halves["status"], timeout_ns=halves["timeout_ns"],
+                   ds0=values.stride(0), ds1=values.stride(1), cols=cols, R=R, N=N, n_ranks=nr, me=me)
+        for r, (lo_r, hi_r) in enumerate(halves["ranges"]):
+            a.lo[r], a.hi[r] = int(lo_r), int(hi_r)
+        if "msg" in halves:
+            a.mode, a.ring_k, a.wide = 3, int(halves["ring_k"]), int(halves.get("wide", True))
+            a.shard[me] = int(halves["mine"])
+            for i, m in enumerate(halves["msg"]):
+                lands = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in m["lands"]])
+                a.msg[i] = _MsgN(slot=m["slot"], land=lands, bell=m["bell"], ringst=m["ringst"],
+                                 dst=m["dst"], src=m["src"], tag=m["tag"])
+        else:
+            a.mode, a.tag = 2, int(halves["tag"])
+            for r, p_s in enumerate(halves["shards"]):
+                a.shard[r] = int(p_s)
+            for p, p_t in enumerate(halves["peer_trailers"]):
+                a.peer_trailer[p] = int(p_t)
+        for r in range(R):
+            a.seed[r], a.slot[r], a.prefill[r], a.first[r] = int(seeds[r]), int(slots[r]), int(prefills[r]), int(firsts[r])
+            a.greedy |= int(temps[r] == 0.0) << r
+        for r in range(R + 1):
+            a.start[r] = int(starts[r])
+        rc = so.verify1_launch_n(torch.cuda.current_stream().cuda_stream, ctypes.byref(a))
+        if rc:
+            raise RuntimeError(f"K31_VERIFY1: the N-way kernel failed to launch ({rc})")
+        return out, num, rej
     a = _Args(half0=logits.data_ptr(), half1=logits.data_ptr() + st.V, draft=values.data_ptr(), ids=ids.data_ptr(),
               pos=pos.data_ptr(), me=-1,
               seq=seq.data_ptr(), out=out.data_ptr(), num=num.data_ptr(), rej=rej.data_ptr(),
