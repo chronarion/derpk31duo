@@ -299,15 +299,11 @@ def parse_peers(peers_spec: str, me: int, n_ranks: int, legacy_peer: str = "", d
 
 
 def check_nway_guards(n_ranks: int, env=None) -> None:
-    """Fail closed when n_ranks > 2 if any Part 3 feature is enabled."""
+    """Fail closed when n_ranks > 2 if any unsupported Part 3 feature is enabled."""
     if int(n_ranks) <= 2:
         return
     src = os.environ if env is None else env
     bad = []
-    if src.get("K31_LS_SHARED_HALF", "0") == "1" or (env is None and SHARED_HALF):
-        bad.append("K31_LS_SHARED_HALF=1")
-    if src.get("K31_LS_MANY_HALF", "0") == "1":
-        bad.append("K31_LS_MANY_HALF=1")
     if src.get("K31_LS_KDA_HEADS", "0") == "1" or (env is None and KDA_HEADS):
         bad.append("K31_LS_KDA_HEADS=1")
     if src.get("K31_DSA_CHAIN_HEADS", "0") == "1":
@@ -432,9 +428,10 @@ assert ctypes.sizeof(_LsSend) == 96, "rtxband_fused.cu LsSend is 96 bytes"
 
 
 class _UpArgsN(ctypes.Structure):
-    """duo/upst.cu UpArgsN (224 bytes): multi-peer staged up-projection arguments."""
+    """duo/upst.cu UpArgsN (272 bytes): multi-peer staged up-projection arguments."""
     _fields_ = [("w", ctypes.c_void_p), ("scale", ctypes.c_void_p), ("c_own", ctypes.c_void_p),
-                ("c_peers", ctypes.c_void_p * MAX_PEERS), ("s_own", ctypes.c_void_p), ("s_peer", ctypes.c_void_p),
+                ("c_peers", ctypes.c_void_p * MAX_PEERS), ("s_own", ctypes.c_void_p),
+                ("s_peers", ctypes.c_void_p * MAX_PEERS),
                 ("g", ctypes.c_void_p), ("y", ctypes.c_void_p), ("stamps", ctypes.c_void_p),
                 ("status", ctypes.c_void_p), ("seq_ctr", ctypes.c_void_p), ("my_cks", ctypes.c_void_p),
                 ("owner_p", ctypes.c_void_p), ("own_done", ctypes.c_void_p), ("s_own_done", ctypes.c_void_p),
@@ -444,7 +441,7 @@ class _UpArgsN(ctypes.Structure):
                 ("n_ranks", ctypes.c_int), ("me", ctypes.c_int)]
 
 
-assert ctypes.sizeof(_UpArgsN) == 224, "upst.cu UpArgsN is 224 bytes"
+assert ctypes.sizeof(_UpArgsN) == 272, "upst.cu UpArgsN is 272 bytes"
 
 
 class LockStep:
@@ -704,6 +701,32 @@ class LockStep:
                                       self.big_rems[p].rkey) for p in range(self.n_peers)]
             chans2 += [duolink.make_chan2(dests_big, self.bells_big_h + c * self.bell_stride, RING_K)
                        for c in range(self.nch)]
+            if SHARED_HALF:
+                self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
+                from . import i8tc
+                self.xs_many = n * CALLS * self.xs_slot
+                self.xs_many_slot = int(self.dk.duok_x_slot(i8tc.HI, HS, 1, 0)) if i8tc.HALF else 0
+                self.xs_region = (self.xs_many + 2 * self.xs_many_slot + (1 << 16) - 1) >> 16 << 16
+                self.xs = lnk.device_alloc((1 + self.n_peers) * self.xs_region)
+                self.xs_mrs = {key: lnk.reg_gpu(d, self.xs, (1 + self.n_peers) * self.xs_region)
+                               for key, d in self.devs.items()}
+                self.xs_mr = self.xs_mrs[self.peer_dev_keys[0]]
+                xs_mines = [struct.pack("<QI", self.xs + (1 + p) * self.xs_region,
+                                        self.xs_mrs[self.peer_dev_keys[p]].rkey) for p in range(self.n_peers)]
+                xs_theirs = self._swap_all(xs_mines)
+                self.xs_rems = []
+                for raw in xs_theirs:
+                    rem_x = duolink.Remote()
+                    rem_x.addr, rem_x.rkey = struct.unpack("<QI", raw)
+                    self.xs_rems.append(rem_x)
+                self.xs_rem = self.xs_rems[0]
+                xs_mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.xs_mrs.items()}
+                self._xs_mr_ptrs = xs_mr_ptrs
+                dests_xs = [duolink.Dest(self.qs[p], xs_mr_ptrs[self.peer_dev_keys[p]], self.xs_rems[p].addr,
+                                         self.xs_rems[p].rkey) for p in range(self.n_peers)]
+                chans2.append(duolink.make_chan2(dests_xs, self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
+                self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
+                self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
             self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
             self.proxy = lnk.proxy_fanout(chans2, core)
             ready = [struct.unpack("<i", raw)[0] for raw in self._swap_all([struct.pack("<i", 1)] * self.n_peers)]
@@ -884,11 +907,13 @@ class LockStep:
 
     def _up_args_n(self, iw, c_own_ptr: int, peer_bases: list, shared: torch.Tensor, norm_w: torch.Tensor,
                    eps: float, T: int, tag: int, y: torch.Tensor, stamps_ptr, cks, stamp_mask: int = 0,
-                   seq_col: int = -1, own_done=None, s_done=None) -> _UpArgsN:
+                   seq_col: int = -1, own_done=None, s_done=None, s_peers=None) -> _UpArgsN:
         ps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in peer_bases])
+        sps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in s_peers]) if s_peers is not None else (
+            ctypes.c_void_p * MAX_PEERS)()
         return _UpArgsN(
             w=iw.q.data_ptr(), scale=iw.s.data_ptr(), c_own=c_own_ptr, c_peers=ps, s_own=shared.data_ptr(),
-            s_peer=None, g=norm_w.data_ptr(), y=y.data_ptr(), stamps=stamps_ptr, status=self.status_d,
+            s_peers=sps, g=norm_w.data_ptr(), y=y.data_ptr(), stamps=stamps_ptr, status=self.status_d,
             seq_ctr=self.seq.data_ptr(), my_cks=cks.data_ptr() if cks is not None else None,
             owner_p=self.plan_word.data_ptr(), own_done=own_done, s_own_done=s_done, seq=tag, my_owner=0,
             timeout_ns=_bound(), eps=float(eps), T=T, N=shared.shape[1], K=H, stamp_mask=stamp_mask,
@@ -1206,8 +1231,10 @@ class LockStep:
                        self.seq, 128 + j + 1, self.status_d, _bound(), s_peer=xs)
         else:
             pb = [self.big + (1 + p) * self.big_region + off for p in range(self.n_peers)]
+            xsl = [self.xs + (1 + p) * self.xs_region + self.xs_many + (j % 2) * self.xs_many_slot
+                   for p in range(self.n_peers)] if half else None
             upmany.run_n(c_own, pb, norm_w, sh, iw, eps, self.cks[j], self.plan_word, self.seq, 128 + j + 1,
-                         self.status_d, _bound(), self.n_ranks, self.me)
+                         self.status_d, _bound(), self.n_ranks, self.me, s_peers=xsl)
         self.calls += 1
         return sh
 
@@ -1330,7 +1357,7 @@ class LockStep:
         from . import shhalf
         hf = self.halves.get(id(mlp))
         if hf is None:
-            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me)
+            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me, self.n_ranks)
         self.half = hf
         j = self.j[idx]
         off = (j * CALLS + call) * self.xs_slot
@@ -1366,7 +1393,7 @@ class LockStep:
         from . import shhalf
         hf = self.halves.get(("many", id(mlp)))
         if hf is None:
-            hf = self.halves[("many", id(mlp))] = shhalf.HalfMany(mlp, self.me)
+            hf = self.halves[("many", id(mlp))] = shhalf.HalfMany(mlp, self.me, self.n_ranks)
         j = self.j[idx]
         off = self.xs_many + (j % 2) * self.xs_many_slot
         if shhalf.RING:                                    # K31_SHARED_I8_RING: the down's last block sends the rows
@@ -1383,13 +1410,18 @@ class LockStep:
         return s
 
     def recv_shared_many(self, idx: int, s_own: torch.Tensor) -> torch.Tensor:
-        """K31_LS_MANY_HALF where the receive in one kernel does not take the batch: bf16(S_own + S_peer)."""
+        """K31_LS_MANY_HALF where the receive in one kernel does not take the batch: canonical bf16(sum_r S_r)."""
         j = self.j[idx]
         off = self.xs_many + (j % 2) * self.xs_many_slot
         so, out = s_own.contiguous(), torch.empty_like(s_own)
-        rc = self.dk.duok_x_recv3(torch.cuda.current_stream().cuda_stream, self.xs + self.xs_region + off, so.shape[0], HS,
-                                  1, 0, so.data_ptr(), 128 + j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
-                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        st = torch.cuda.current_stream().cuda_stream
+        if self.n_ranks == 2:
+            rc = self.dk.duok_x_recv3(st, self.xs + self.xs_region + off, so.shape[0], HS, 1, 0, so.data_ptr(),
+                                      128 + j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                      _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        else:
+            pb = [self.xs + (1 + p) * self.xs_region + off for p in range(self.n_peers)]
+            rc = self._recv_n(st, pb, so.shape[0], HS, 1, 0, so, 128 + j + 1, None, out, None, None, 0, 0, -1)
         if rc:
             raise RuntimeError(f"K31_LS_MANY_HALF: the shared rows' receive failed ({rc})")
         return out
@@ -1404,12 +1436,15 @@ class LockStep:
 
     # ------------------------------------------------------------------------------------------- K31_HQ
     def hq_half(self, mlp):
-        """The layer's shared half if its down sends for itself (int8 rows, K31_SHARED_I8_RING), else None."""
-        from . import shhalf
+        """The layer's shared half if its down sends for itself (int8 rows, K31_SHARED_I8_RING) and K31_HQ supports its
+        unit count (3072 for N=2, 2048 for N=3), else None."""
+        from . import hq, shhalf
         hf = self.halves.get(id(mlp))
         if hf is None:
-            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me)
-        return hf if getattr(hf, "sends", False) else None
+            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me, self.n_ranks)
+        if not getattr(hf, "sends", False) or getattr(hf, "U", shhalf.U) not in hq.SUPPORTED_NU:
+            return None
+        return hf
 
     def hq_args(self, idx: int) -> dict:
         """What the merged kernel of layer idx's first call does for the lockstep: h's checksum (cksum_early's), the stamp of
@@ -1444,16 +1479,21 @@ class LockStep:
         return hq.down(hf, act, send=self._xs_send(j, j * CALLS * self.xs_slot), done=done, early=late), done
 
     def recv_shared(self, idx: int, call: int, s_own: torch.Tensor) -> torch.Tensor:
-        """K31_LS_SHARED_HALF where the staged up-projection does not receive the call: bf16(S_own + S_peer) [T, 7168]
-        from the peer's rows in this call's Xs slot (a one-chunk receive; the sum's one float add as k_up_rows')."""
+        """K31_LS_SHARED_HALF where the staged up-projection does not receive the call: canonical bf16(sum_r S_r)
+        [T, 7168] from the peers' rows in this call's Xs slot."""
         j = self.j[idx]
         T = s_own.shape[0]
         off = (j * CALLS + call) * self.xs_slot
         out = torch.empty_like(s_own)
         so = s_own.contiguous()
-        rc = self.dk.duok_x_recv3(torch.cuda.current_stream().cuda_stream, self.xs + self.xs_region + off, T, HS, 1, 0,
-                                  so.data_ptr(), j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
-                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        st = torch.cuda.current_stream().cuda_stream
+        if self.n_ranks == 2:
+            rc = self.dk.duok_x_recv3(st, self.xs + self.xs_region + off, T, HS, 1, 0,
+                                      so.data_ptr(), j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                      _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        else:
+            pb = [self.xs + (1 + p) * self.xs_region + off for p in range(self.n_peers)]
+            rc = self._recv_n(st, pb, T, HS, 1, 0, so, j + 1, None, out, None, None, 0, 0, -1)
         if rc:
             raise RuntimeError(f"K31_LS_SHARED_HALF: the shared rows' receive failed ({rc})")
         return out
@@ -1565,9 +1605,11 @@ class LockStep:
                                             11 if ps is not None else -1, own_done, s_done or None)
             else:
                 pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+                xsl = [self.xs + (1 + p) * self.xs_region + (j * CALLS + call) * self.xs_slot
+                       for p in range(self.n_peers)] if xs else None
                 ua = self._up_args_n(iw, c_own_ptr, pb, shared, norm_w, eps, T, j + 1, y, ps, cks,
                                      STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1,
-                                     own_done=own_done, s_done=s_done or None)
+                                     own_done=own_done, s_done=s_done or None, s_peers=xsl)
                 rc = self.up.duo_up_staged4_n(st, ctypes.byref(ua))
             self.ups += 1
         elif shared is not None and iw is not None and norm_w is not None:
@@ -1584,8 +1626,10 @@ class LockStep:
                                              11 if ps is not None else -1)
             else:
                 pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+                xsl = [self.xs + (1 + p) * self.xs_region + (j * CALLS + call) * self.xs_slot
+                       for p in range(self.n_peers)] if xs else None
                 ua = self._up_args_n(iw, c.data_ptr(), pb, sh, norm_w, eps, T, j + 1, y, ps, cks,
-                                     STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1)
+                                     STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1, s_peers=xsl)
                 rc |= self.up.duo_up_staged3_n(st, ctypes.byref(ua), 0)
             self.ups += 1
         else:

@@ -72,7 +72,7 @@ struct ArgsN {                                            // k31_engine/upmany.p
   const uint16_t *g;                                      // [3584] BF16, the norm's weight
   const float *scale;                                     // [N]
   uint16_t *y;                                            // [T][N] BF16: in shared output, out y
-  const uint8_t *s_peer;                                  // nullptr for N > 2 (Part 3); kept for N == 2 parity
+  const uint8_t *s_peers[UPMANY_MAX_PEERS];               // s_peers[0..n_ranks-2]: peer shared-half slots (s_peers[0]==nullptr: none)
   const unsigned long long *cks, *plan, *seq_ctr;
   unsigned *status;                                       // [12 + 4 * P]
   unsigned long long *stamps;
@@ -81,6 +81,7 @@ struct ArgsN {                                            // k31_engine/upmany.p
   int T, N, R;
   int n_ranks, me;                                        // n_ranks in 2..8, me in 0..n_ranks-1
 };
+static_assert(sizeof(ArgsN) == 224, "ArgsN: k31_engine/upmany.py _ArgsN has the same 224 bytes");
 
 struct Small {
   uint64_t full[NCH], empty[NCH];
@@ -556,7 +557,7 @@ __global__ void __launch_bounds__(NT, 1) k_up_many_n(const ArgsN a, const __grid
       mb_init(&q.empty[c], NW);
     }
     q.ok = 0;
-    q.ok2 = 1;
+    q.ok2 = 0;
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   __syncthreads();
@@ -604,23 +605,6 @@ __global__ void __launch_bounds__(NT, 1) k_up_many_n(const ArgsN a, const __grid
   }
   asm volatile("cp.async.commit_group;\ncp.async.wait_all;" ::: "memory");
   const unsigned F = (unsigned)((seq >> 8) & 0x7fffffffull);
-  auto wait_for = [&](const uint8_t *tr) {
-    const uint64_t t0 = gtime();
-    unsigned sp = 0u;
-    while (ld_acq(tr + 24) != seq) {
-      if ((++sp & 255u) != 0u) continue;
-      const int g = give_up(t0, a.timeout_ns, a.status, F);
-      if (g == 0) continue;
-      if (g == 1) {
-        atomicAdd(a.status, 1u);
-        atomicExch(a.status + 5, (unsigned)seq);
-        atomicExch(a.status + 6, (unsigned)ld_acq(tr + 24));
-      }
-      return 0;
-    }
-    __threadfence_system();
-    return 1;
-  };
   if (wid == NW && lane == 0) {
     const uint64_t t0 = gtime();
     unsigned sp = 0u;
@@ -830,20 +814,64 @@ __global__ void __launch_bounds__(NT, 1) k_up_many_n(const ArgsN a, const __grid
         mb_wait(&q.empty[ch % R], (uint32_t)((ch / R - 1) & 1));
         issue(ch);
       }
-      if (a.s_peer != nullptr) q.ok2 = wait_for(a.s_peer + (size_t)T * N * 2);
+      if (a.s_peers[0] != nullptr) {
+        const uint64_t t0 = gtime();
+        unsigned sp = 0u;
+        unsigned pending = (1u << np) - 1u;
+        unsigned got_mask = 0u;
+        while (pending != 0u) {
+          for (int p = 0; p < np; p++) {
+            if (!(pending & (1u << p))) continue;
+            const uint8_t *tr = a.s_peers[p] + (size_t)T * N * 2;
+            if (ld_acq(tr + 24) == seq) {
+              got_mask |= (1u << p);
+              pending &= ~(1u << p);
+            }
+          }
+          if (pending == 0u) break;
+          if ((++sp & 255u) != 0u) continue;
+          const int g = give_up(t0, a.timeout_ns, a.status, F);
+          if (g == 0) continue;
+          if (g == 1) {
+            int mp = 0;
+            while (mp < np && !(pending & (1u << mp))) mp++;
+            const uint8_t *tr = a.s_peers[mp] + (size_t)T * N * 2;
+            atomicAdd(a.status, 1u);
+            atomicExch(a.status + 5, (unsigned)seq);
+            atomicExch(a.status + 6, (unsigned)ld_acq(tr + 24));
+          }
+          break;
+        }
+        __threadfence_system();
+        q.ok2 = (int)got_mask;
+      }
     }
   }
   __syncwarp();
   pdl_launch();
   __syncthreads();
   if (stp) a.stamps[4] = gtime();
-  const bool got2 = a.s_peer != nullptr && *(volatile int *)&q.ok2 != 0;
-  uint32_t sp[EJ];
+  if (a.s_peers[0] != nullptr) {
+    const unsigned s_mask = (unsigned)*(volatile int *)&q.ok2;
 #pragma unroll
-  for (int jj = 0; jj < EJ; jj++) {
-    int row, m;
-    const bool mine = out_of(jj, row, m);
-    sp[jj] = got2 && mine ? (uint32_t)__ldcg((const unsigned short *)(a.s_peer) + (size_t)m * N + row) : 0u;
+    for (int jj = 0; jj < EJ; jj++) {
+      int row, m;
+      if (!out_of(jj, row, m)) continue;
+      float acc = 0.f;
+      for (int rk = 0; rk < nr; rk++) {
+        float vr;
+        if (rk == me) {
+          vr = bf(yv[jj]);
+        } else {
+          const int p = rk < me ? rk : rk - 1;
+          vr = (s_mask & (1u << p))
+                   ? bf((uint32_t)__ldcg((const unsigned short *)(a.s_peers[p]) + (size_t)m * N + row))
+                   : 0.f;
+        }
+        acc = (rk == 0) ? vr : __fadd_rn(acc, vr);
+      }
+      yv[jj] = (uint32_t)f2bf(acc);
+    }
   }
   float *red = (float *)ring, *pushed = red;
   if (wid < NW) {
@@ -887,8 +915,7 @@ __global__ void __launch_bounds__(NT, 1) k_up_many_n(const ArgsN a, const __grid
     const float tot = __fadd_rn(v0, v1);
 #endif
     const float up = bf(f2bf(__fmul_rn(tot, sc[jj])));
-    float sh = bf(yv[jj]);
-    if (got2) sh = bf(f2bf(__fadd_rn(sh, bf(sp[jj]))));
+    const float sh = bf(yv[jj]);
     a.y[(size_t)m * N + row] = f2bf(__fadd_rn(sh, up));
   }
   if (stp) a.stamps[5] = gtime();
@@ -974,6 +1001,10 @@ int upmany_launch_n(void *stream, const void *args, const void *tm, int pdl) {
   if (a.T < 9 || a.T > MAXT || a.N != 7168 || a.seq_ctr == nullptr || a.plan == nullptr || a.status == nullptr) return -1;
   for (int p = 0; p < a.n_ranks - 1; p++)
     if (a.peers[p] == nullptr) return -1;
+  if (a.s_peers[0] != nullptr) {
+    for (int p = 1; p < a.n_ranks - 1; p++)
+      if (a.s_peers[p] == nullptr) return -1;
+  }
   a.R = upmany_ring(a.T);
   if (a.R < 4) return -2;
   const int smem = (int)upmany_smem(a.T);

@@ -18,6 +18,7 @@ CARVEOUT = os.environ.get("K31_CARVEOUT", "0") == "1"
 EARLY = ON and os.environ.get("K31_HQ_EARLY", "0") == "1"
 _MARK: dict = {"ev": None, "idx": -1}
 NR, NL, NU, H = 896, 3584, 3072, 7168
+SUPPORTED_NU = (3072, 2048)
 _LIB: dict = {}
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 
@@ -38,6 +39,15 @@ def lib():
         V, I = ctypes.c_void_p, ctypes.c_int
         l.hq_launch.argtypes = [V, V, I]
         l.hq_down.argtypes = [V, V, V, I, I, V, V, I, I, V, V, I, I]
+        if hasattr(l, "hq_supports_nu"):
+            l.hq_supports_nu.argtypes = [I]
+            l.hq_supports_nu.restype = I
+        if hasattr(l, "hq_launch_n"):
+            l.hq_launch_n.argtypes = [V, V, I, I]
+            l.hq_launch_n.restype = I
+        if hasattr(l, "hq_down_n"):
+            l.hq_down_n.argtypes = [V, V, V, I, I, I, V, V, I, I, V, V, I, I]
+            l.hq_down_n.restype = I
         if l.hq_args_bytes() != ctypes.sizeof(HqArgs):
             raise RuntimeError(f"K31_HQ: libhq.so's arguments are {l.hq_args_bytes()} B, this module's "
                                f"{ctypes.sizeof(HqArgs)} B (rebuild it: duo/build.sh)")
@@ -98,9 +108,10 @@ def launch(x, wr, latent, half, xq, xsf, *, cks=None, nrows=None, row0=0, words=
     early: its programmatic dependents (MegaMoE) may be placed while it works.
     Returns (the router's sums, y, act); whoever reads the sums clears them."""
     dev, T = x.device, x.shape[0]
+    nu = int(getattr(half, "U", NU))
     acc, cnt = scratch(dev)
     y = torch.empty((T, NL), dtype=torch.bfloat16, device=dev)
-    act = torch.empty((T, NU), dtype=torch.bfloat16, device=dev)
+    act = torch.empty((T, nu), dtype=torch.bfloat16, device=dev)
     ptr = lambda t: t.data_ptr() if t is not None else None   # noqa: E731
     wl_, ctr, tag = words if words is not None else (None, None, 0)
     a = HqArgs(x.data_ptr(), wr.data_ptr(), latent.q.data_ptr(), half.wg, half.wu, latent.s.data_ptr(), half.sg, half.su,
@@ -108,9 +119,17 @@ def launch(x, wr, latent, half, xq, xsf, *, cks=None, nrows=None, row0=0, words=
                ptr(nrows), wl_, ctr, stamps, times, int(row0), xq.stride(0), xsf.stride(0) * 4, int(tag), half.beta,
                half.lbeta, T, (RING if ring is None else ring) if FORM == 3 else min(RING if ring is None else ring, 3 if T > 6 else 4),
                int(stamp_mask), int(early))
-    rc = lib().hq_launch(torch.cuda.current_stream().cuda_stream, ctypes.addressof(a), int(PDL if pdl is None else pdl))
+    l = lib()
+    st = torch.cuda.current_stream().cuda_stream
+    pdl_i = int(PDL if pdl is None else pdl)
+    if nu == NU:
+        rc = l.hq_launch(st, ctypes.addressof(a), pdl_i)
+    else:
+        if not hasattr(l, "hq_launch_n"):
+            raise RuntimeError(f"K31_HQ: libhq.so lacks hq_launch_n for NU={nu} (rebuild duo/build.sh)")
+        rc = l.hq_launch_n(st, ctypes.addressof(a), nu, pdl_i)
     if rc:
-        raise RuntimeError(f"K31_HQ: launch failed ({rc})")
+        raise RuntimeError(f"K31_HQ: launch failed ({rc}; NU={nu})")
     return acc, y, act
 
 
@@ -133,12 +152,23 @@ def down(half, act, send=None, done=None, pdl=None, ring=None, early=False):
     [T, 3072]. send: a shhalf.ShSend (the last block sends the rows); done (with send): the address of a word that gets the
     message's sequence once the rows are there. early: its programmatic dependents launch once all its blocks run."""
     dev, T = act.device, act.shape[0]
+    nu = int(getattr(half, "U", NU))
+    u0 = int(getattr(half, "u0", half.e * NU)) // 32
     y = torch.empty((T, H), dtype=torch.bfloat16, device=dev)
     d = half.w[1]
-    rc = lib().hq_down(torch.cuda.current_stream().cuda_stream, d.q.data_ptr(), half.sd, half.kd, half.e * NU // 32,
-                       act.data_ptr(), y.data_ptr(), T, 3 if ring is None else ring,
-                       ctypes.addressof(send) if send is not None else None, done, int(early),
-                       int(PDL if pdl is None else pdl))
+    l = lib()
+    st = torch.cuda.current_stream().cuda_stream
+    ring_i = 3 if ring is None else ring
+    send_p = ctypes.addressof(send) if send is not None else None
+    pdl_i = int(PDL if pdl is None else pdl)
+    if nu == NU:
+        rc = l.hq_down(st, d.q.data_ptr(), half.sd, half.kd, u0, act.data_ptr(), y.data_ptr(), T, ring_i, send_p, done,
+                       int(early), pdl_i)
+    else:
+        if not hasattr(l, "hq_down_n"):
+            raise RuntimeError(f"K31_HQ: libhq.so lacks hq_down_n for NU={nu} (rebuild duo/build.sh)")
+        rc = l.hq_down_n(st, d.q.data_ptr(), half.sd, half.kd, u0, nu, act.data_ptr(), y.data_ptr(), T, ring_i, send_p,
+                         done, int(early), pdl_i)
     if rc:
-        raise RuntimeError(f"K31_HQ: the down's launch failed ({rc})")
+        raise RuntimeError(f"K31_HQ: the down's launch failed ({rc}; NU={nu})")
     return y

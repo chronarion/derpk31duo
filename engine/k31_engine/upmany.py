@@ -27,13 +27,14 @@ class _Args(ctypes.Structure):
 class _ArgsN(ctypes.Structure):
     """duo/upmany.cu ArgsN, field by field (N = 2 .. 8)."""
     _fields_ = [("peers", ctypes.c_void_p * MAX_PEERS)] + \
-               [(n, ctypes.c_void_p) for n in ("own", "g", "scale", "y", "s_peer", "cks", "plan", "seq_ctr",
-                                               "status", "stamps")] + \
+               [(n, ctypes.c_void_p) for n in ("own", "g", "scale", "y")] + \
+               [("s_peers", ctypes.c_void_p * MAX_PEERS)] + \
+               [(n, ctypes.c_void_p) for n in ("cks", "plan", "seq_ctr", "status", "stamps")] + \
                [(n, ctypes.c_ulonglong) for n in ("tag", "timeout_ns")] + [("eps", ctypes.c_float)] + \
                [(n, ctypes.c_int) for n in ("T", "N", "R", "n_ranks", "me")]
 
 
-assert ctypes.sizeof(_ArgsN) == 176, "upmany.cu ArgsN is 176 bytes"
+assert ctypes.sizeof(_ArgsN) == 224, "upmany.cu ArgsN is 224 bytes"
 
 
 def lib():
@@ -97,15 +98,15 @@ def run(own: torch.Tensor, peer_slot: int, norm_w: torch.Tensor, sh: torch.Tenso
 
 def run_n(own: torch.Tensor, peer_slots: list, norm_w: torch.Tensor, sh: torch.Tensor, iw, eps: float, cks, plan,
           seq_ctr, tag: int, status: int, timeout_ns: int, n_ranks: int, me: int, stamps=None, pdl: bool = None,
-          s_peer: int = None) -> torch.Tensor:
-    """Multi-peer upmany (N = 2 .. 8): canonical 0 .. N - 1 FP32 __fadd_rn reduction of routed partials."""
+          s_peers: list = None) -> torch.Tensor:
+    """Multi-peer upmany (N = 2 .. 8): canonical 0 .. N - 1 FP32 __fadd_rn reduction of routed and shared partials."""
     n_ranks, me = int(n_ranks), int(me)
     if not 2 <= n_ranks <= MAX_PEERS + 1 or not 0 <= me < n_ranks:
         raise ValueError(f"K31_LS_MANY_UP: invalid n_ranks={n_ranks}, me={me}")
     if len(peer_slots) != n_ranks - 1:
         raise ValueError(f"K31_LS_MANY_UP: expected {n_ranks - 1} peer slots, got {len(peer_slots)}")
-    if s_peer is not None and n_ranks > 2:
-        raise RuntimeError("K31_LS_MANY_UP: s_peer (K31_LS_MANY_HALF) is not supported for n_ranks > 2 yet")
+    if s_peers is not None and len(s_peers) != n_ranks - 1:
+        raise ValueError(f"K31_LS_MANY_UP: expected {n_ranks - 1} shared peer slots, got {len(s_peers)}")
     so = lib()
     if not hasattr(so, "upmany_launch_n"):
         raise RuntimeError(f"{LIB} lacks upmany_launch_n: rebuild duo/build.sh")
@@ -114,7 +115,9 @@ def run_n(own: torch.Tensor, peer_slots: list, norm_w: torch.Tensor, sh: torch.T
     assert sh.is_contiguous() and sh.dtype == torch.bfloat16 and tuple(sh.shape) == (T, 7168)
     g = norm_w if norm_w.dtype == torch.bfloat16 and norm_w.is_contiguous() else norm_w.to(torch.bfloat16).contiguous()
     ps = (ctypes.c_void_p * MAX_PEERS)(*[int(p) for p in peer_slots])
-    a = _ArgsN(peers=ps, own=own.data_ptr(), g=g.data_ptr(), scale=iw.s.data_ptr(), y=sh.data_ptr(), s_peer=s_peer,
+    sps = (ctypes.c_void_p * MAX_PEERS)(*[int(p) for p in s_peers]) if s_peers is not None else (
+        ctypes.c_void_p * MAX_PEERS)()
+    a = _ArgsN(peers=ps, own=own.data_ptr(), g=g.data_ptr(), scale=iw.s.data_ptr(), y=sh.data_ptr(), s_peers=sps,
                cks=cks.data_ptr() if cks is not None else None, plan=plan.data_ptr(), seq_ctr=seq_ctr.data_ptr(),
                status=status, stamps=stamps.data_ptr() if stamps is not None else None, tag=tag, timeout_ns=timeout_ns,
                eps=float(eps), T=T, N=7168, R=0, n_ranks=n_ranks, me=me)

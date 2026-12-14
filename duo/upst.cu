@@ -146,7 +146,7 @@ struct UpArgsN {
   const uint16_t *c_own;
   const uint8_t *c_peers[UP_MAX_PEERS];   // c_peers[0..n_ranks-2]: peer landing slots
   const uint16_t *s_own;
-  const uint8_t *s_peer;                  // nullptr for N > 2 (Part 3); kept for N == 2 parity
+  const uint8_t *s_peers[UP_MAX_PEERS];   // s_peers[0..n_ranks-2]: peer shared-half slots (s_peers[0] == nullptr: none)
   const uint16_t *g;
   uint16_t *y;
   uint64_t *stamps;
@@ -166,6 +166,7 @@ struct UpArgsN {
   int n_ranks;                            // 2 .. 8
   int me;                                 // 0 .. n_ranks - 1
 };
+static_assert(sizeof(UpArgsN) == 272, "UpArgsN: lockstep.py _UpArgsN has the same 272 bytes");
 
 // Accumulate one uint4 (8 BF16 values) into acc_lo[4], acc_hi[4] in canonical global-rank order (r == 0 initializes;
 // r > 0 adds with explicit __fadd_rn, no FMA contraction, no intermediate BF16 rounding).
@@ -1659,7 +1660,7 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows_n(UpArgsN a) {
   __shared__ float s_rinv[MAXR3];
   __shared__ float s_red[NW3][MAXR3];
   __shared__ uint32_t s_got_mask;
-  __shared__ int s_s_got;
+  __shared__ uint32_t s_s_got_mask;
   const int lane = threadIdx.x % 32, wid = threadIdx.x / 32;
   const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
   const int nr = a.n_ranks, np = nr - 1, me = a.me;
@@ -1869,18 +1870,29 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows_n(UpArgsN a) {
   }
   if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
   asm volatile("griddepcontrol.launch_dependents;");
-  if (a.s_peer && threadIdx.x == 0) {
+  if (a.s_peers[0] != nullptr && threadIdx.x == 0) {
     const uint64_t seq = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
     const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
-    const uint8_t *mk = a.s_peer + (size_t)T * N * 2 + 24;
     const uint64_t t0 = gtime();
     unsigned sp = 0u;
     int g = 0;
-    s_s_got = 1;
-    while (!marker_seen(mk, seq))
-      if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) { s_s_got = 0; break; }
+    uint32_t pending = (1u << np) - 1u;
+    uint32_t got_mask = 0u;
+    while (pending != 0u) {
+      for (int p = 0; p < np; p++) {
+        if (!(pending & (1u << p))) continue;
+        const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+        if (marker_seen(mk, seq)) {
+          got_mask |= (1u << p);
+          pending &= ~(1u << p);
+        }
+      }
+      if (pending == 0u) break;
+      if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) break;
+    }
     if (g == 1) atomicAdd(a.status, 1);
     __threadfence_system();
+    s_s_got_mask = got_mask;
     if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
   }
   __syncthreads();
@@ -1889,12 +1901,27 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows_n(UpArgsN a) {
   for (int ls = 0; ls < NS3; ls++)
 #pragma unroll
     for (int e = 0; e < 4; e++) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c[ls][e];
-  if (a.s_peer && s_s_got) {
+  if (a.s_peers[0] != nullptr) {
+    const uint32_t s_mask = s_s_got_mask;
 #pragma unroll
     for (int u = 0; u < PERE3; u++) {
       const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3;
-      if (ls < ns && em[u] < T)
-        esh[u] = bf(to_bf(__fadd_rn(esh[u], bf(__ldcg((const unsigned short *)a.s_peer + (size_t)em[u] * N + erow[u])))));
+      if (ls < ns && em[u] < T) {
+        float acc = 0.f;
+        for (int r = 0; r < nr; r++) {
+          float vr;
+          if (r == me) {
+            vr = esh[u];
+          } else {
+            const int p = r < me ? r : r - 1;
+            vr = (s_mask & (1u << p))
+                     ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                     : 0.f;
+          }
+          acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+        }
+        esh[u] = bf(to_bf(acc));
+      }
     }
   }
   if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
@@ -1922,7 +1949,7 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
   extern __shared__ __align__(128) uint8_t sm[];
   __shared__ float s_rinv[MAXT3];
   __shared__ float s_red[NW3][MAXT3];
-  __shared__ volatile uint32_t s_got_mask;
+  __shared__ volatile uint32_t s_got_mask, s_s_got_mask;
   __shared__ volatile int s_x2, s_xs;
   const int lane = threadIdx.x % 32, wid = threadIdx.x / 32;
   const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
@@ -1937,6 +1964,7 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
   const bool stp = a.stamps != nullptr && (a.stamp_mask == 0u || ((seq >> 8) & a.stamp_mask) == 0ull);
   if (threadIdx.x == 0) {
     s_got_mask = 0u;
+    s_s_got_mask = 0u;
     s_x2 = 0;
     s_xs = 0;
     if (stp && blockIdx.x == 0) {
@@ -1968,7 +1996,6 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
   }
   asm volatile("cp.async.wait_all;" ::: "memory");
   if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[9], (unsigned long long)gtime());
-  const uint8_t *xmk = a.s_peer + (size_t)T * N * 2 + 24;
 #pragma unroll 1
   for (int pass = 0; pass < 2; pass++) {
     const bool real = pass != 0;
@@ -2021,11 +2048,22 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
       }
       if (stp && blockIdx.x == 0) a.stamps[2] = gtime();
     }
-    if (real && threadIdx.x == 32 && a.s_peer) {
-      bool seen = false;
-      do seen = marker_seen(xmk, seq); while (!seen && !s_x2);
-      if (seen) {
-        if constexpr (!ID) __threadfence_system();
+    if (real && threadIdx.x == 32 && a.s_peers[0] != nullptr) {
+      uint32_t s_pending = (1u << np) - 1u;
+      uint32_t s_got = 0u;
+      do {
+        for (int p = 0; p < np; p++) {
+          if (!(s_pending & (1u << p))) continue;
+          const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+          if (marker_seen(mk, seq)) {
+            s_got |= (1u << p);
+            s_pending &= ~(1u << p);
+          }
+        }
+      } while (s_pending != 0u && !s_x2);
+      if (s_pending == 0u) {
+        __threadfence_system();
+        s_s_got_mask = s_got;
         s_xs = 1;
         if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
       }
@@ -2036,11 +2074,26 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
     {
       const uint32_t got_mask = real ? s_got_mask : 0xffffffffu;
       if (xs_in) {
+        const uint32_t s_mask = s_s_got_mask;
 #pragma unroll
         for (int u = 0; u < PERE3; u++) {
           const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3;
-          if (ls < ns && em[u] < T)
-            esh[u] = bf(to_bf(__fadd_rn(esh[u], bf(__ldcg((const unsigned short *)a.s_peer + (size_t)em[u] * N + erow[u])))));
+          if (ls < ns && em[u] < T) {
+            float acc = 0.f;
+            for (int r = 0; r < nr; r++) {
+              float vr;
+              if (r == me) {
+                vr = esh[u];
+              } else {
+                const int p = r < me ? r : r - 1;
+                vr = (s_mask & (1u << p))
+                         ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                         : 0.f;
+              }
+              acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+            }
+            esh[u] = bf(to_bf(acc));
+          }
         }
       }
       float ss[MAXT3];
@@ -2159,15 +2212,27 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
     if (real) {
       if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
       asm volatile("griddepcontrol.launch_dependents;");
-      if (a.s_peer && !xs_in && threadIdx.x == 0) {
+      if (a.s_peers[0] != nullptr && !xs_in && threadIdx.x == 0) {
         const uint64_t t1 = gtime();
-        while (!marker_seen(xmk, seq))
+        uint32_t s_pending = (1u << np) - 1u;
+        uint32_t s_got = 0u;
+        while (s_pending != 0u) {
+          for (int p = 0; p < np; p++) {
+            if (!(s_pending & (1u << p))) continue;
+            const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+            if (marker_seen(mk, seq)) {
+              s_got |= (1u << p);
+              s_pending &= ~(1u << p);
+            }
+          }
+          if (s_pending == 0u) break;
           if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
             if (g == 1) atomicAdd(a.status, 1);
-            s_x2 = 2;
             break;
           }
+        }
         __threadfence_system();
+        s_s_got_mask = s_got;
         if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
       }
     }
@@ -2177,12 +2242,27 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
     for (int ls = 0; ls < NS3; ls++)
 #pragma unroll
       for (int e = 0; e < 4; e++) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c[ls][e];
-    if (real && a.s_peer && !xs_in && s_x2 != 2) {
+    if (real && a.s_peers[0] != nullptr && !xs_in) {
+      const uint32_t s_mask = s_s_got_mask;
 #pragma unroll
       for (int u = 0; u < PERE3; u++) {
         const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3;
-        if (ls < ns && em[u] < T)
-          esh[u] = bf(to_bf(__fadd_rn(esh[u], bf(__ldcg((const unsigned short *)a.s_peer + (size_t)em[u] * N + erow[u])))));
+        if (ls < ns && em[u] < T) {
+          float acc = 0.f;
+          for (int r = 0; r < nr; r++) {
+            float vr;
+            if (r == me) {
+              vr = esh[u];
+            } else {
+              const int p = r < me ? r : r - 1;
+              vr = (s_mask & (1u << p))
+                       ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                       : 0.f;
+            }
+            acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+          }
+          esh[u] = bf(to_bf(acc));
+        }
       }
     }
     if (real && stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
@@ -2214,7 +2294,7 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
   extern __shared__ __align__(128) uint8_t sm[];
   __shared__ uint64_t s_full, s_rows;
   __shared__ float s_red[NW3][MT], s_rinv[MT];
-  __shared__ volatile uint32_t s_got_mask;
+  __shared__ volatile uint32_t s_got_mask, s_s_got_mask;
   __shared__ volatile int s_x2, s_xs, s_so;
   const int tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
   const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
@@ -2227,6 +2307,7 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
   const int nv = T * K / 8, rowv = K / 8;
   if (tid == 0) {
     s_got_mask = 0u;
+    s_s_got_mask = 0u;
     s_x2 = 0;
     s_xs = 0;
     s_so = 0;
@@ -2286,7 +2367,6 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
     }
   };
   __syncthreads();
-  const uint8_t *xmk = a.s_peer + (size_t)T * N * 2 + 24;
   unsigned long long ck_own[3] = {0ull, 0ull, 0ull};
   unsigned long long ck_p[UP_MAX_PEERS][3] = {};
   uint32_t got_end = 0u;
@@ -2352,10 +2432,22 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
         }
       }
     }
-    if (real && tid == 32 && a.s_peer) {
-      bool seen = false;
-      do seen = marker_seen(xmk, seq); while (!seen && !s_x2);
-      if (seen) {
+    if (real && tid == 32 && a.s_peers[0] != nullptr) {
+      uint32_t s_pending = (1u << np) - 1u;
+      uint32_t s_got = 0u;
+      do {
+        for (int p = 0; p < np; p++) {
+          if (!(s_pending & (1u << p))) continue;
+          const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+          if (marker_seen(mk, seq)) {
+            s_got |= (1u << p);
+            s_pending &= ~(1u << p);
+          }
+        }
+      } while (s_pending != 0u && !s_x2);
+      if (s_pending == 0u) {
+        __threadfence_system();
+        s_s_got_mask = s_got;
         s_xs = 1;
         if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
       }
@@ -2366,11 +2458,33 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
       if (seen) s_so = 1;
     }
     __syncthreads();
-    const bool xs_in = real && s_xs, so_in = a.s_own_done == nullptr || (real && s_so);
-    const bool both = a.s_peer == nullptr || xs_in;
-    float px[PERE3];
-    if (xs_in) half(a.s_peer, px);
+    const bool xs_in = a.s_peers[0] == nullptr || (real && s_xs);
+    const bool so_in = a.s_own_done == nullptr || (real && s_so);
+    const bool sh_done = xs_in && so_in;
+    auto reduce_s_peers = [&](uint32_t s_mask) {
+#pragma unroll
+      for (int u = 0; u < PERE3; u++) {
+        const int i = tid + u * NW3 * 32, ls = i / FR3;
+        if (ls < ns && em[u] < T) {
+          float acc = 0.f;
+          for (int r = 0; r < nr; r++) {
+            float vr;
+            if (r == me) {
+              vr = esh[u];
+            } else {
+              const int p = r < me ? r : r - 1;
+              vr = (s_mask & (1u << p))
+                       ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                       : 0.f;
+            }
+            acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+          }
+          esh[u] = bf(to_bf(acc));
+        }
+      }
+    };
     if (real && a.s_own_done != nullptr && so_in) half(a.s_own, esh);
+    if (real && a.s_peers[0] != nullptr && sh_done) reduce_s_peers(s_s_got_mask);
     mbar_wait(&s_rows, (uint32_t)pass & 1u);
     {
       const uint32_t got_mask = real ? s_got_mask : 0xffffffffu;
@@ -2426,10 +2540,6 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
         if (lane == 0) s_red[wid][t] = v;
       }
     }
-    if (xs_in && so_in) {
-#pragma unroll
-      for (int u = 0; u < PERE3; u++) esh[u] = bf(to_bf(__fadd_rn(esh[u], px[u])));
-    }
     __syncthreads();
     if (real && stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[1], (unsigned long long)gtime());
     if (tid < MT) {
@@ -2477,14 +2587,30 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
     if (real) {
       if (stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
       if (!TR) asm volatile("griddepcontrol.launch_dependents;");
-      if (!(both && so_in) && tid == 0) {
+      if (!sh_done && tid == 0) {
         const uint64_t t1 = gtime();
-        while (!both && !marker_seen(xmk, seq))
-          if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
-            if (g == 1) atomicAdd(a.status, 1);
-            break;
+        if (a.s_peers[0] != nullptr && !xs_in) {
+          uint32_t s_pending = (1u << np) - 1u;
+          uint32_t s_got = 0u;
+          while (s_pending != 0u) {
+            for (int p = 0; p < np; p++) {
+              if (!(s_pending & (1u << p))) continue;
+              const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+              if (marker_seen(mk, seq)) {
+                s_got |= (1u << p);
+                s_pending &= ~(1u << p);
+              }
+            }
+            if (s_pending == 0u) break;
+            if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
+              if (g == 1) atomicAdd(a.status, 1);
+              break;
+            }
           }
-        if (stp && !both && blockIdx.x == 0) a.stamps[3] = gtime();
+          __threadfence_system();
+          s_s_got_mask = s_got;
+          if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+        }
         while (!so_in && !own_seen(a.s_own_done, seq))
           if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
             if (g == 1) atomicAdd(a.status, 1);
@@ -2498,13 +2624,9 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, cons
     for (int ls = 0; ls < NS3; ls++)
 #pragma unroll
       for (int e = 0; e < 4; e++) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c[ls][e];
-    if (real && !(both && so_in)) {
+    if (real && !sh_done) {
       if (!so_in) half(a.s_own, esh);
-      if (!both) half(a.s_peer, px);
-      if (a.s_peer) {
-#pragma unroll
-        for (int u = 0; u < PERE3; u++) esh[u] = bf(to_bf(__fadd_rn(esh[u], px[u])));
-      }
+      if (a.s_peers[0] != nullptr) reduce_s_peers(s_s_got_mask);
     }
     if (real && stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
     __syncthreads();
@@ -2541,7 +2663,7 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
   constexpr bool BIG = MT > MAXT3;
   extern __shared__ __align__(128) uint8_t sm[];
   __shared__ uint64_t s_full, s_own, s_sh, s_ch[FCH];
-  __shared__ uint32_t s_ch_mask[FCH];
+  __shared__ uint32_t s_ch_mask[FCH], s_s_got_mask;
   __shared__ float s_red[NW3][MT], s_rinv[MT];
   const int tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
   const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
@@ -2550,11 +2672,12 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
   uint4 *ws = (uint4 *)sm;
   uint8_t *xs = sm + (size_t)NS3 * kb_n * 512;                       // peer 0's chunks ONLY (zero extra SMEM)
   uint4 *gs = (uint4 *)(xs + (size_t)MT * K * 2);
-  const int nsh = (a.s_peer != nullptr) + (a.s_own_done != nullptr);
+  const int nsh = (a.s_peers[0] != nullptr) + (a.s_own_done != nullptr);
   if (tid == 0) {
     mbar_init(&s_full, 1);
     mbar_init(&s_own, 1);
     mbar_init(&s_sh, nsh > 0 ? nsh : 1);
+    s_s_got_mask = 0u;
 #pragma unroll
     for (int c = 0; c < FCH; c++) {
       mbar_init(&s_ch[c], (uint32_t)np);
@@ -2579,7 +2702,8 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
   if (wid == NW3) {
     __syncthreads();
     // Poller warp: lane p * FCH + c polls peer p chunk c (for np <= 4, each marker gets its own lane; for np = 5..7,
-    // lanes 0..20 also cover peer p + 4); lane 28 polls own_done; lanes 29/30 poll s_peer/s_own_done.
+    // lanes 0..20 also cover peer p + 4); lane 28 polls own_done; lane 29 round-robin polls s_peers[0..np-1]; lane 30
+    // polls s_own_done.
     const uint8_t *ptr0 = nullptr, *ptr1 = nullptr;
     if (lane < 4 * FCH) {
       const int c = lane % FCH, p0 = lane / FCH, p1 = p0 + 4;
@@ -2587,21 +2711,32 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
       if (p1 < np) ptr1 = a.c_peers[p1] + flow_at(c, T) + flow_chunk(T);
     } else if (lane == 28) {
       ptr0 = (const uint8_t *)a.own_done;
-    } else if (lane == 29 && a.s_peer != nullptr) {
-      ptr0 = a.s_peer + (size_t)T * N * 2 + 24;
     } else if (lane == 30) {
       ptr0 = (const uint8_t *)a.s_own_done;
     }
     const uint64_t t0 = gtime();
     const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
     bool open0 = ptr0 != nullptr, open1 = ptr1 != nullptr, ok = true;
+    bool s_open = (lane == 29 && a.s_peers[0] != nullptr);
+    uint32_t s_pending = s_open ? ((1u << np) - 1u) : 0u;
+    uint32_t s_got = 0u;
     unsigned sp = 0u;
     int g = 0;
-    while (__ballot_sync(0xffffffffu, open0 || open1) != 0u) {
+    while (__ballot_sync(0xffffffffu, open0 || open1 || s_open) != 0u) {
       const bool hit0 = open0 && marker_seen(ptr0, seq);
       const bool hit1 = open1 && marker_seen(ptr1, seq);
+      if (s_open) {
+        for (int p = 0; p < np; p++) {
+          if (!(s_pending & (1u << p))) continue;
+          const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+          if (marker_seen(mk, seq)) {
+            s_got |= (1u << p);
+            s_pending &= ~(1u << p);
+          }
+        }
+      }
       bool timed_out = false;
-      if ((++sp & 255u) == 0u && ((open0 && !hit0) || (open1 && !hit1)) &&
+      if ((++sp & 255u) == 0u && ((open0 && !hit0) || (open1 && !hit1) || (s_open && s_pending != 0u)) &&
           (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) {
         if (g == 1) atomicAdd(a.status, 1);
         ok = false;
@@ -2622,10 +2757,7 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
             atomicMax((unsigned long long *)&a.stamps[2], (unsigned long long)gtime());
         } else {
           mbar_arrive(lane == 28 ? &s_own : &s_sh);
-          if (stp && blockIdx.x == 0) {
-            if (lane == 28) a.stamps[7] = gtime();
-            if (lane == 29) a.stamps[3] = gtime();
-          }
+          if (stp && blockIdx.x == 0 && lane == 28) a.stamps[7] = gtime();
         }
         open0 = false;
       }
@@ -2639,6 +2771,14 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
         if (stp && blockIdx.x == 0 && c == FCH - 1)
           atomicMax((unsigned long long *)&a.stamps[2], (unsigned long long)gtime());
         open1 = false;
+      }
+      if (s_open && (s_pending == 0u || timed_out)) {
+        if (s_got != 0u) __threadfence_system();
+        s_s_got_mask = s_got;
+        mbar_arrive(&s_sh);
+        if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+        s_pending = 0u;
+        s_open = false;
       }
     }
     const bool all_ok = __ballot_sync(0xffffffffu, !ok) == 0u;
@@ -2680,14 +2820,14 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
 #pragma unroll
     for (int q = 0; q < 4; q++) gw[q * 4 + tid % 4] = w4[q];
   }
-  float esc[PERE3], esh[PERE3], px[PERE3];
+  float esc[PERE3], esh[PERE3];
   int erow[PERE3], em[PERE3];
 #pragma unroll
   for (int u = 0; u < PERE3; u++) {
     const int i = tid + u * NW3 * 32, ls = i / FR3, ii = i % FR3, e = ii / 32, l = ii % 32;
     erow[u] = (sg0 + ls) * 16 + l / 4 + (e >= 2 ? 8 : 0);
     em[u] = (l % 4) * 2 + (e & 1);
-    esc[u] = esh[u] = px[u] = 0.f;
+    esc[u] = esh[u] = 0.f;
     if (ls < ns && em[u] < T) {
       esc[u] = a.scale[erow[u]];
       if (a.s_own_done == nullptr) esh[u] = bf(a.s_own[(size_t)em[u] * N + erow[u]]);
@@ -2698,6 +2838,32 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
     for (int u = 0; u < PERE3; u++) {
       const int ls = (tid + u * NW3 * 32) / FR3;
       v[u] = ls < ns && em[u] < T ? bf(__ldcg((const unsigned short *)src + (size_t)em[u] * N + erow[u])) : 0.f;
+    }
+  };
+  auto reduce_shared = [&]() {
+    if (a.s_own_done) half(a.s_own, esh);
+    if (a.s_peers[0] != nullptr) {
+      const uint32_t s_mask = s_s_got_mask;
+#pragma unroll
+      for (int u = 0; u < PERE3; u++) {
+        const int ls = (tid + u * NW3 * 32) / FR3;
+        if (ls < ns && em[u] < T) {
+          float acc = 0.f;
+          for (int r = 0; r < nr; r++) {
+            float vr;
+            if (r == me) {
+              vr = esh[u];
+            } else {
+              const int p = r < me ? r : r - 1;
+              vr = (s_mask & (1u << p))
+                       ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                       : 0.f;
+            }
+            acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+          }
+          esh[u] = bf(to_bf(acc));
+        }
+      }
     }
   };
   __syncthreads();
@@ -2778,8 +2944,7 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
         }
       }
       if (real && c == FCH - 3 && !shared_in && mbar_test(&s_sh, 0)) {
-        if (a.s_peer) half(a.s_peer, px);
-        if (a.s_own_done) half(a.s_own, esh);
+        reduce_shared();
         shared_in = true;
       }
     }
@@ -2788,8 +2953,7 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
       if (!TR) asm volatile("griddepcontrol.launch_dependents;");
       if (!shared_in) {
         mbar_wait(&s_sh, 0);
-        if (a.s_peer) half(a.s_peer, px);
-        if (a.s_own_done) half(a.s_own, esh);
+        reduce_shared();
       }
     }
     ss += __shfl_xor_sync(0xffffffffu, ss, 1);
@@ -2820,9 +2984,7 @@ __global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ C
       for (int w = 0; w < NW3; w++) v += red[(w * NS3 + ls) * FR3 + ii];
       v = __fmul_rn(v, s_rinv[em[u]]);
       const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
-      float sh = esh[u];
-      if (a.s_peer) sh = bf(to_bf(__fadd_rn(sh, px[u])));
-      const uint16_t yv = to_bf(__fadd_rn(sh, bf(o)));
+      const uint16_t yv = to_bf(__fadd_rn(esh[u], bf(o)));
       if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
     }
   }
@@ -3051,6 +3213,10 @@ int duo_up_staged3_n(cudaStream_t st, const void *args, int nblocks) {
   if (a.T < 1 || a.T > MAXR3 || a.N % (16 * SPW) != 0 || a.K % 32 != 0 || a.K > 3584 || nblocks > 0) return -1;
   for (int p = 0; p < a.n_ranks - 1; p++)
     if (a.c_peers[p] == nullptr) return -1;
+  if (a.s_peers[0] != nullptr) {
+    for (int p = 1; p < a.n_ranks - 1; p++)
+      if (a.s_peers[p] == nullptr) return -1;
+  }
   const size_t smem = duo_up_rows_smem(a.K);
   if (cudaFuncSetAttribute(k_up_rows_n<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess ||
       cudaFuncSetAttribute(k_up_rows_n<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess)
@@ -3067,6 +3233,10 @@ int duo_up_staged4_n(cudaStream_t st, const void *args) {
   if (a.T < 1 || a.T > MAXR3 || a.N % (16 * SPW) || a.K % 32 || a.K > 3584 || a.own_done == nullptr) return -1;
   for (int p = 0; p < a.n_ranks - 1; p++)
     if (a.c_peers[p] == nullptr) return -1;
+  if (a.s_peers[0] != nullptr) {
+    for (int p = 1; p < a.n_ranks - 1; p++)
+      if (a.s_peers[p] == nullptr) return -1;
+  }
   const bool big = a.T > MAXT3;
   const int warm = big && g_up_warm < 3 ? 0 : g_up_warm;
   if (a.s_own_done != nullptr && warm != 3 && warm != 4) return -6;

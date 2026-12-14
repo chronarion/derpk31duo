@@ -24,6 +24,22 @@ I_UNITS = 6144                          # the shared MLP's units (2 shared exper
 U = I_UNITS // 2
 
 
+def unit_range(rank: int, n_ranks: int = 2) -> tuple[int, int]:
+    """Partition I_UNITS = 6144 (48 blocks of 128) across N = 2..8 ranks: returns (u0, u_len) for `rank`.
+    b_r = 48 // N + (1 if r < 48 % N else 0), u0 = 128 * sum_{i<r} b_i, u_len = 128 * b_r.
+    Every rank gets a multiple of 128 and at least 768 units."""
+    nr, r = int(n_ranks), int(rank)
+    if not 2 <= nr <= 8:
+        raise ValueError(f"shhalf.unit_range: n_ranks={nr} out of range 2..8")
+    if not 0 <= r < nr:
+        raise ValueError(f"shhalf.unit_range: rank={r} out of range 0..{nr - 1}")
+    blocks = I_UNITS // 128
+    q, rem = divmod(blocks, nr)
+    b_r = q + (1 if r < rem else 0)
+    b0 = r * q + min(r, rem)
+    return 128 * b0, 128 * b_r
+
+
 class MarlinSlice:
     """Marlin on the K slice [k0, k1) of an FP8 MarlinW: the packed weight's rows k0 / 16 .. k1 / 16 and the scale
     rows k0 / 128 .. k1 / 128 (views), its own lock workspace (the half runs on a side stream beside other Marlins)."""
@@ -53,8 +69,9 @@ class MarlinSlice:
 class Half:
     """Station e's shared expert of the layer's shared MLP `mlp` (views of its weights)."""
 
-    def __init__(self, mlp, e: int):
-        assert e in (0, 1)
+    def __init__(self, mlp, e: int, n_ranks: int = 2):
+        self.u0, self.U = unit_range(e, n_ranks)
+        self.n_ranks = int(n_ranks)
         c8 = getattr(mlp.gate_up_proj, "_k31_c8", None)
         if c8 is None:
             raise RuntimeError("K31_LS_SHARED_HALF needs the shared gate/up on CUTLASS FP8 (K31_DENSE_FMT "
@@ -62,14 +79,14 @@ class Half:
         wq, sw, N = c8
         if N != 2 * I_UNITS or wq.shape[0] != N:
             raise RuntimeError(f"K31_LS_SHARED_HALF: a shared gate/up of {N} rows (expected {2 * I_UNITS})")
-        g0, u0 = e * U, I_UNITS + e * U
-        self.wg, self.sg = wq[g0:g0 + U], sw[g0 // 128:(g0 + U) // 128]
-        self.wu, self.su = wq[u0:u0 + U], sw[u0 // 128:(u0 + U) // 128]
+        g0, u0 = self.u0, I_UNITS + self.u0
+        self.wg, self.sg = wq[g0:g0 + self.U], sw[g0 // 128:(g0 + self.U) // 128]
+        self.wu, self.su = wq[u0:u0 + self.U], sw[u0 // 128:(u0 + self.U) // 128]
         w8 = getattr(mlp.down_proj, "_k31_w8", None)
         if w8 is None or w8[1] is not None:
             raise RuntimeError("K31_LS_SHARED_HALF needs the shared down on Marlin W8A16 (K31_W8_MARLIN=1 and "
                                "K31_DENSE_FMT's *:w8a16, as the fast profile has them)")
-        self.down = MarlinSlice(w8[0], e * U, (e + 1) * U)
+        self.down = MarlinSlice(w8[0], self.u0, self.u0 + self.U)
         self.act = mlp.act_fn
         self.e = e
 
@@ -132,8 +149,9 @@ def _lib():
 class HalfI8:
     """Station e's shared expert of the layer's shared MLP `mlp`, whose linears are w8i.I8W int8 rows (read in place)."""
 
-    def __init__(self, mlp, e: int):
-        assert e in (0, 1)
+    def __init__(self, mlp, e: int, n_ranks: int = 2):
+        self.u0, self.U = unit_range(e, n_ranks)
+        self.n_ranks = int(n_ranks)
         g, d = (getattr(getattr(mlp, n), "_k31_i8", None) for n in ("gate_up_proj", "down_proj"))
         if g is None or d is None:
             raise RuntimeError("K31_SHARED_I8: the shared experts' linears are not int8 rows (fp6.py's w8i format)")
@@ -145,9 +163,9 @@ class HalfI8:
         self.H, self.kg, self.kd = g.K, g.K // 32, d.K // 32
         grp = self.kg * UNIT_B                                                 # bytes of one 64-row group's codes
         q, s = g.q.data_ptr(), g.s.data_ptr()
-        self.wg, self.sg = q + (e * U // 64) * grp, s + 4 * e * U
-        self.wu, self.su = q + ((I_UNITS + e * U) // 64) * grp, s + 4 * (I_UNITS + e * U)
-        self.wd, self.sd = d.q.data_ptr() + (e * U // 32) * UNIT_B, d.s.data_ptr()   # its k-blocks in group 0
+        self.wg, self.sg = q + (self.u0 // 64) * grp, s + 4 * self.u0
+        self.wu, self.su = q + ((I_UNITS + self.u0) // 64) * grp, s + 4 * (I_UNITS + self.u0)
+        self.wd, self.sd = d.q.data_ptr() + (self.u0 // 32) * UNIT_B, d.s.data_ptr()   # its k-blocks in group 0
         act = mlp.act_fn
         self.beta = float(act.beta)
         self.lbeta = float(act.linear_beta) if act.linear_beta else -1.0
@@ -160,16 +178,16 @@ class HalfI8:
         """S_e [T, 7,168] BF16 for the rows h [T, 7,168] (T <= 8). send: the down also sends them to the peer."""
         x = h.reshape(-1, self.H).to(torch.bfloat16).contiguous()
         T = x.shape[0]
-        act = torch.empty((T, U), dtype=torch.bfloat16, device=x.device)
+        act = torch.empty((T, self.U), dtype=torch.bfloat16, device=x.device)
         y = torch.empty((T, self.H), dtype=torch.bfloat16, device=x.device)
         st = torch.cuda.current_stream().cuda_stream
         l = _lib()
-        rc = l.shi8_gu(st, self.wg, self.sg, self.wu, self.su, self.kg, x.data_ptr(), act.data_ptr(), T, U, self.H,
+        rc = l.shi8_gu(st, self.wg, self.sg, self.wu, self.su, self.kg, x.data_ptr(), act.data_ptr(), T, self.U, self.H,
                        self.beta, self.lbeta, GU_CFG[0], GU_CFG[1], 0)
         if WAIT:                                               # (MegaMoE waits for this: hook.py)
             self.gu_ev = torch.cuda.Event()
             self.gu_ev.record(torch.cuda.current_stream())
-        a = (st, self.wd, self.sd, self.kd, act.data_ptr(), y.data_ptr(), T, self.H, U, DN_CFG[0], DN_CFG[1],
+        a = (st, self.wd, self.sd, self.kd, act.data_ptr(), y.data_ptr(), T, self.H, self.U, DN_CFG[0], DN_CFG[1],
              PDL if pdl is None else pdl)
         rc = rc or (l.shi8_dn(*a) if send is None else l.shi8_dn_send(*a, ctypes.addressof(send)))
         if rc:
@@ -190,13 +208,13 @@ class HalfMany(HalfI8):
         T = x.shape[0]
         if not 1 <= T <= self.MAXT:
             raise RuntimeError(f"K31_LS_MANY_HALF: {T} rows (at most {self.MAXT})")
-        act = torch.empty((T, U), dtype=torch.bfloat16, device=x.device)
+        act = torch.empty((T, self.U), dtype=torch.bfloat16, device=x.device)
         y = torch.empty((T, self.H), dtype=torch.bfloat16, device=x.device)
         st = torch.cuda.current_stream().cuda_stream
         l = _lib()
-        rc = l.shi8_gu(st, self.wg, self.sg, self.wu, self.su, self.kg, x.data_ptr(), act.data_ptr(), T, U, self.H,
+        rc = l.shi8_gu(st, self.wg, self.sg, self.wu, self.su, self.kg, x.data_ptr(), act.data_ptr(), T, self.U, self.H,
                        self.beta, self.lbeta, self.gu_cfg[0], self.gu_cfg[1], 0)
-        a = (st, self.wd, self.sd, self.kd, act.data_ptr(), y.data_ptr(), T, self.H, U, self.dn_cfg[0], self.dn_cfg[1],
+        a = (st, self.wd, self.sd, self.kd, act.data_ptr(), y.data_ptr(), T, self.H, self.U, self.dn_cfg[0], self.dn_cfg[1],
              PDL if pdl is None else pdl)
         rc = rc or (l.shi8_dn(*a) if send is None else l.shi8_dn_send(*a, ctypes.addressof(send)))
         if rc:
@@ -207,7 +225,9 @@ class HalfMany(HalfI8):
 class HalfTC:
     """HalfI8's shared expert for a decode batch of 9-32 rows, on the tensor cores (i8tc.py; K31_LS_MANY_HALF)."""
 
-    def __init__(self, mlp, e: int):
+    def __init__(self, mlp, e: int, n_ranks: int = 2):
+        self.u0, self.U = unit_range(e, n_ranks)
+        self.n_ranks = int(n_ranks)
         g, d = (getattr(getattr(mlp, n), "_k31_i8", None) for n in ("gate_up_proj", "down_proj"))
         if g is None or d is None:
             raise RuntimeError("K31_LS_MANY_HALF: the shared experts' linears are not int8 rows (K31_SHARED_I8=1)")
@@ -220,13 +240,13 @@ class HalfTC:
         """S_e [T, 7,168] BF16 for the rows h [T, 7,168]."""
         from . import i8tc
         x = h.reshape(-1, self.g.K).to(torch.bfloat16).contiguous()
-        act = torch.empty((x.shape[0], U), dtype=torch.bfloat16, device=x.device)
+        act = torch.empty((x.shape[0], self.U), dtype=torch.bfloat16, device=x.device)
         y = torch.empty((x.shape[0], self.d.N), dtype=torch.bfloat16, device=x.device)
-        i8tc.gate_up(x, self.g, act, self.e * U, I_UNITS + self.e * U, U, self.beta, self.lbeta)
-        i8tc.inputs(act, self.d, y, self.e * U)
+        i8tc.gate_up(x, self.g, act, self.u0, I_UNITS + self.u0, self.U, self.beta, self.lbeta)
+        i8tc.inputs(act, self.d, y, self.u0)
         return y
 
 
-def make(mlp, e: int):
-    """The station's half of this layer's shared MLP, in the form its weights are in (int8 rows or FP8)."""
-    return HalfI8(mlp, e) if I8 else Half(mlp, e)
+def make(mlp, e: int, n_ranks: int = 2):
+    """The station's share of this layer's shared MLP, in the form its weights are in (int8 rows or FP8)."""
+    return HalfI8(mlp, e, n_ranks) if I8 else Half(mlp, e, n_ranks)

@@ -120,7 +120,7 @@ for T in (1, 5, 8):
             ps = (ctypes.c_void_p * LS.MAX_PEERS)(*[slots[r].data_ptr() for r in prs])
             ua = LS._UpArgsN(
                 w=iw.q.data_ptr(), scale=iw.s.data_ptr(), c_own=partials[me].data_ptr(), c_peers=ps,
-                s_own=s_own.data_ptr(), s_peer=None, g=gw.data_ptr(), y=y.data_ptr(), stamps=None,
+                s_own=s_own.data_ptr(), g=gw.data_ptr(), y=y.data_ptr(), stamps=None,
                 status=status.data_ptr(), seq_ctr=seq_ctr.data_ptr(), my_cks=my_cks.data_ptr(),
                 owner_p=plan_t.data_ptr(), own_done=None, s_own_done=None, seq=1, my_owner=0,
                 timeout_ns=200_000_000, eps=EPS, T=T, N=N, K=K, stamp_mask=0, seq_col=-1, n_ranks=3, me=me)
@@ -161,7 +161,7 @@ for T in (1, 5, 8):
             c_own_ptr = slots[me].data_ptr() if warm == 4 else partials[me].data_ptr()
             ua = LS._UpArgsN(
                 w=iw.q.data_ptr(), scale=iw.s.data_ptr(), c_own=c_own_ptr, c_peers=ps,
-                s_own=s_own.data_ptr(), s_peer=None, g=gw.data_ptr(), y=y.data_ptr(), stamps=None,
+                s_own=s_own.data_ptr(), g=gw.data_ptr(), y=y.data_ptr(), stamps=None,
                 status=status.data_ptr(), seq_ctr=seq_ctr.data_ptr(), my_cks=my_cks.data_ptr(),
                 owner_p=plan_t.data_ptr(), own_done=own_done.data_ptr(), s_own_done=None, seq=1, my_owner=0,
                 timeout_ns=200_000_000, eps=EPS, T=T, N=N, K=K, stamp_mask=0, seq_col=-1, n_ranks=3, me=me)
@@ -190,7 +190,7 @@ for T in (1, 5, 8):
                                     plan_t.data_ptr(), 0, -1, own_done.data_ptr(), None)
         ps2 = (ctypes.c_void_p * LS.MAX_PEERS)(slots[1].data_ptr())
         ua2 = LS._UpArgsN(
-            w=iw.q.data_ptr(), scale=iw.s.data_ptr(), c_own=c0_ptr, c_peers=ps2, s_own=s_own.data_ptr(), s_peer=None,
+            w=iw.q.data_ptr(), scale=iw.s.data_ptr(), c_own=c0_ptr, c_peers=ps2, s_own=s_own.data_ptr(),
             g=gw.data_ptr(), y=y2_new.data_ptr(), stamps=None, status=st_new.data_ptr(), seq_ctr=seq_ctr.data_ptr(),
             my_cks=my_cks.data_ptr(), owner_p=plan_t.data_ptr(), own_done=own_done.data_ptr(), s_own_done=None,
             seq=1, my_owner=0, timeout_ns=200_000_000, eps=EPS, T=T, N=N, K=K, stamp_mask=0, seq_col=-1, n_ranks=2, me=0)
