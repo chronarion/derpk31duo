@@ -217,12 +217,16 @@ class Plan:
     prompt = (n_big, pending, rounds, lead) (K31_RES_PROMPT, residency.py; None: off): a tick whose previous forward read at
     least n_big prompt rows (step(..., big=True): both stations count the same rows) decides as well, whatever its place
     in the period, with its own pending cap, rounds per layer and lead: the cache follows a long prompt chunk by chunk.
-    The four values are part of the hash."""
+    The four values are part of the hash.
+    now (K31_RES_PROMPT_NOW, with prompt): the station feeds a prompt tick the scores of that tick's own forward instead of
+    the forward's before it (Residency._tick_det, residency.det_source): the same rule, one forward sooner. The plan cannot
+    tell the two apart from its inputs, so the switch is part of the hash: two stations configured apart differ from the
+    first forward."""
 
     UNIT = 1024
 
     def __init__(self, owners: Owners, start, promote: float, cw=None, P: int = 8, D: int = 32,
-                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None):
+                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None, now: bool = False):
         self.o = owners
         n = len(owners.layers)
         self.P, self.D, self.max_pending, self.rounds, self.epoch = int(P), int(D), int(max_pending), int(rounds), epoch
@@ -230,6 +234,7 @@ class Plan:
         if self.prompt is not None and (len(self.prompt) != 4 or min(self.prompt) < 1):
             raise ValueError(f"Plan: prompt={prompt}: (rows, pending, rounds, lead), each at least 1")
         self.n_prompt = 0                                # (decisions made at a prompt tick)
+        self.now = bool(now) and self.prompt is not None # (K31_RES_PROMPT_NOW: in the hash)
         cw = np.ones(n) if cw is None else np.asarray(cw, dtype=np.float64)
         # per layer and token, the credit in 1/1024 swap: rounded once, from the session's configuration
         self.inc = np.array([int(round(promote * c * self.UNIT)) for c in cw.tolist()], dtype=np.int64)
@@ -348,7 +353,8 @@ class Plan:
         rates and weights: two stations configured apart differ from the first forward), both universes' members and
         coming sets (bit-packed), the credits and the pending list: what the trailer carries."""
         pend = np.array(self.pending, dtype=np.int64).reshape(-1, 5)
-        const = np.array([self.P, self.D, self.max_pending, self.rounds] + list(self.prompt or ()), dtype="<i8")
+        const = np.array([self.P, self.D, self.max_pending, self.rounds] + list(self.prompt or ()) +
+                         ([1] if getattr(self, "now", False) else []), dtype="<i8")
         return fnv64(np.array([self.t, self.epoch], dtype="<i8"), const, self.inc.astype("<i8"), self.cwi.astype("<i8"),
                      np.packbits(self.members), np.packbits(self.coming), self.credit.astype("<i8"), pend.astype("<i8"))
 

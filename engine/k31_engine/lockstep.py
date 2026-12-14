@@ -248,8 +248,10 @@ class LockStep:
         else:
             self.sock = lnk.check(lnk.lk.duo_tcp_accept(None, int(port), 1800), f"accept A on port {port}")
         self.loading = _loading()
+        from . import prows as _prows                   # K31_PROMPT_ROWS_SPLIT: its kinds of layers, alike on both
         self.flags = (1 if LEAN else 0) | (2 if UPST else 0) | (4 if SHARED_HALF else 0) | (8 if KDA_HEADS else 0) | \
-            (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0)
+            (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0) | \
+            (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0)
         mine = struct.pack("<IIIIIIIIQI", MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me, self.loading,
                            self.owner_cks, self.flags)
         th = struct.unpack("<IIIIIIIIQI", self._swap(mine))
@@ -260,7 +262,8 @@ class LockStep:
         if th != want:
             raise RuntimeError(f"K31_LS: the peer's configuration {th} is not this station's {want} (version, layers, "
                                f"chunks, wire, slot, calls per layer, role, owner table checksum, lean / staged "
-                               f"up-projection / shared halves / KDA heads switches)")
+                               f"up-projection / shared halves / KDA heads / prompt rows (K31_PROMPT_ROWS_SPLIT) "
+                               f"switches)")
         if self.loop:
             self.q, self.rem = lnk.qp_loopback(self.d1), duolink.Remote()
             self.rem.addr, self.rem.rkey = self.mr.addr, self.mr.rkey
@@ -331,6 +334,15 @@ class LockStep:
             # seen (block 0), own half done and end (the last block), the sequence, the core's last ring, the peer's last
             # message seen (block 0) (duo/lskda.py reads them)
             self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
+        # K31_PROMPT_ROWS_SPLIT (prows.py, rowsx.py): a prompt piece's attention by rows: its region (Y x 2, the KDA
+        # messages, the flag records) on both cables, one ring channel per cable; not in loop tests (no peer)
+        self.rows = None
+        if _prows.KINDS and not self.loop:
+            from . import rowsx
+            kda = "kda" in _prows.KINDS
+            self.rows = rowsx.Rows(self, TBIG, _prows.KDA_STATE_BYTES if kda else 0, _prows.KDA_CONV_BYTES if kda else 0,
+                                   dev)
+            chans += self.rows.chans()
         # each bell's rings so far and the proxy's ack as last read (device memory: the send kernel's own state)
         self.ringst = torch.zeros(2 * self.nch, dtype=torch.int64, device=dev)
         self.ringst_big = torch.zeros(2 * self.nch, dtype=torch.int64, device=dev)
@@ -524,6 +536,7 @@ class LockStep:
         K31_LS_STAMPS=1 a snapshot of the stamps every K31_LS_STAMP_DUMP_S."""
         last = self.status.tolist()
         nxt = time.time() + STAMP_DUMP_S if STAMPS and STAMP_DUMP_S > 0 else None
+        rows_last = self._rows_counts()
         while True:
             time.sleep(5)
             if nxt is not None and time.time() >= nxt:
@@ -536,9 +549,17 @@ class LockStep:
             if self.dump_h and ctypes.c_uint64.from_address(self.dump_h).value == DUMP_MAGIC:
                 self._write_dump()
             s = self.status.tolist()
-            if s[:10] != last[:10]:                                  # ([12]-[15] change with every forward)
-                _LOG(f"K31_LS: {self.line(s)}")
-                last = s
+            rows_now = self._rows_counts()
+            if s[:10] != last[:10] or rows_now != rows_last:          # ([12]-[15] change with every forward; the
+                _LOG(f"K31_LS: {self.line(s)}")                       # prompt rows' counts: a fresh line within 5 s
+                last, rows_last = s, rows_now                         # of a split piece, for the windows' readers)
+
+    def _rows_counts(self):
+        """K31_PROMPT_ROWS_SPLIT's counts (blocks, messages, pieces, refusals), or None without it."""
+        if getattr(self, "rows", None) is None:
+            return None
+        from . import prows
+        return (self.rows.n["blocks"], self.rows.n["msgs"], self.rows.n["waits"]) + prows.counts()
 
     def _dump_stamps(self) -> bool:
         """One snapshot of stamps_s / stamps_r appended to DUMP_DIR/ls-stamps-ROLE.bin (False after a failure: logged
@@ -798,6 +819,14 @@ class LockStep:
             self.begun = False
         else:
             self.seq.add_(1)
+
+    def begin_rows(self) -> None:
+        """K31_PROMPT_ROWS_SPLIT: a forward's first split attention layer comes before its first MoE exchange: the
+        counter advances there (on the forward's stream, as begin() does), so the rows' messages carry this forward's
+        number; the first exchange then leaves it (_advance)."""
+        if not self.count_steps:
+            self.seq.add_(1)
+            self.begun = True
 
     def begin(self, idx: int, call: int, T: int) -> None:
         """K31_LS_SHARED_HALF, at the start of a MoE call before the shared side stream forks: the forward's first call
@@ -1093,6 +1122,9 @@ class LockStep:
             m = (self.first_mm if self.first_mm is not None else s[7]) & 0xFFFFFFFF
             first = f" (the first at step {m >> 8} layer tag {m & 255})"
         kda = f"; KDA by heads: {self.kda_sent} messages, {self.kda_bigs} long ones" if KDA_HEADS else ""
+        if getattr(self, "rows", None) is not None:
+            from . import prows
+            kda += f"; {self.rows.line()} ({prows.line()})"
         return (f"lockstep: {self.calls} exchanges ({self.ups} into the staged up-projection, {self.leans} sent by "
                 f"the band finish){kda}, {s[0]} timeouts{last}, "
                 f"{s[1]} input checksum mismatches{first}, {s[2]} owner table mismatches, sends that waited for the proxy "

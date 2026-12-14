@@ -51,7 +51,8 @@ rows already pick nearly every expert of a layer), and gives each other conversa
 
 Smaller prompt chunks do not help either: a chunk pays that fixed cost whatever its rows, so cutting chunks slows
 prompts far more than it speeds the answers. A chunk that other conversations wait for has 4,096 rows; a prompt read
-while nothing else runs has 8,192.
+while nothing else runs has 8,192. For the same reason, since 1.5 a short last chunk of a prompt read alone (up to 4,096
+rows) is joined to the one before it.
 
 **Repeating the attention's choice of tokens.** The model's sparse attention picks the tokens each row attends to (a
 top-k over the scores of every earlier token). Both stations must pick the same tokens in the same order. For prompt

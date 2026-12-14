@@ -96,6 +96,10 @@ from . import lockstep as _LSK      # K31_LS: the sharded lockstep's MoE exchang
 from . import duomode as _DMODE     # K31_DUO_MODES: lockstep or home, per forward (duomode.py)
 from . import pgraphs as _PG          # K31_PROMPT_GRAPHS: prompt chunks of fixed sizes from CUDA graphs (pgraphs.py)
 _LS = [None]                        # the LockStep, once bound
+_ROWS = [None]                      # K31_PROMPT_ROWS_SPLIT: prows (a prompt piece's attention by rows), when on
+if os.environ.get("K31_PROMPT_ROWS_SPLIT", "0") not in ("", "0", "off"):
+    from . import prows as _prows_mod
+    _ROWS[0] = _prows_mod
 
 
 def _ls():
@@ -2754,6 +2758,12 @@ def _patch_runner(module) -> None:
         if DSA_FUSED:                            # per-instance forwards on the target's DSA layers (dsa_fused.py)
             from . import dsa_fused
             dsa_fused.bind(self.model, _LOG)
+        from . import prows                      # K31_PROMPT_ROWS_SPLIT: a prompt piece's attention by rows (after
+        if prows.KINDS:                          # dsa_fused's forwards: the split path wraps them)
+            if not _LSK.on():
+                raise RuntimeError("K31_PROMPT_ROWS_SPLIT needs the lockstep (K31_LS): its rows cross to the other "
+                                   "station")
+            prows.bind(self.model, _ls, _LOG)
         if FORCE_DRAFTS:                         # the module the live runner class comes from (vLLM's GPU runner v2)
             import importlib
             _patch_combine(importlib.import_module(type(self).__module__))
@@ -3078,6 +3088,8 @@ def _patch_runner(module) -> None:
             except TypeError:
                 per = []
             _SPLIT["decode"] = bool(per) and ntok <= SPLIT_MAX and max(per) <= _SPLIT["P"]
+        if _ROWS[0]:                                             # K31_PROMPT_ROWS_SPLIT: this forward's decisions
+            _ROWS[0].new_forward()                               # are made afresh (prows.py)
         _IN_EXEC[0] = True                                       # the prompt path may tick the residency (serving
         try:                                                     # steps only: never the start-up's profile run,
             out = orig_exec(self, *args, **kwargs)               # whose promotions would land during graph capture)
@@ -3185,6 +3197,8 @@ def _patch_kda(module) -> None:
         kdacore.patch(module, kh)
     elif _LSK.KDA_HEADS:
         raise RuntimeError("K31_LS_KDA_HEADS=1 needs K31_KDA_CORE=1")
+    from . import prows             # K31_PROMPT_ROWS_SPLIT: a split prompt piece's KDA layers (outermost forward)
+    prows.patch_kda(module)
 
 
 def _patch_mla(module) -> None:
@@ -4157,6 +4171,40 @@ def _patch_gate(module) -> None:
                                                  else "w8a16.linear16 (split-K, float32 logits)"))
 
 
+# K31_WARM_SIZES=T1,T2,... (start-up; rows; unset = off; docs/prefill.md "The end of a prompt"): after vLLM's own warm-up
+# and graph capture, one dummy prompt forward of each size, on this station alone (the lockstep does not serve yet and the
+# residency holds), so that the kernels a piece of that size needs are loaded before the first request. MegaMoE's kernel
+# is a template of its tile height, which follows a call's rows (8 to 240), and of the layer's expert count: the builds
+# stay in the kernel cache across starts, but each process loads a build at its first use (window PF15R, station B: the
+# first 6,080-row piece 1,380 ms against 1,147-1,157 for the next three; window PC1a: 4,032 rows 1,132 against 753-881).
+# vLLM's own warm-up only runs the largest size. A dummy forward builds no attention metadata, so the attention's own
+# kernels still load at their first use.
+WARM_SIZES = [int(x) for x in os.environ.get("K31_WARM_SIZES", "").split(",") if x.strip()]
+
+
+def _warm_sizes(worker) -> None:
+    """K31_WARM_SIZES: the dummy prompt forwards (see above); a failure stops the warm-up and is logged, not raised."""
+    if not WARM_SIZES:
+        return
+    runner = worker.model_runner
+    cap = int(worker.vllm_config.scheduler_config.max_num_batched_tokens)
+    t0, done = time.time(), []
+    for T in WARM_SIZES:
+        if not 1 <= T <= cap:
+            _LOG(f"K31_WARM_SIZES: {T} rows is outside 1..{cap} (the scheduler's largest step): skipped")
+            continue
+        try:
+            t = time.time()
+            runner._dummy_run(T, skip_eplb=True, remove_lora=False,        # (as vLLM's own warm-up calls it)
+                              randomize_inputs=getattr(worker, "randomize_dummy_inputs", False))
+            torch.cuda.synchronize()
+            done.append(f"{T} rows {time.time() - t:.2f} s")
+        except Exception as ex:                                      # noqa: BLE001  (a warm-up never stops a start)
+            _LOG(f"K31_WARM_SIZES: the dummy forward of {T} rows failed ({type(ex).__name__}: {ex}); the rest skipped")
+            break
+    _LOG(f"K31_WARM_SIZES: {len(done)} dummy prompt forwards in {time.time() - t0:.1f} s ({', '.join(done)})")
+
+
 def _patch_worker(module) -> None:
     """The residency starts ticking when the worker's start-up (profile run, kernel warm-up steps, graph capture; or
     the eager path) is over: residency.start_serving, also when start-up fails part-way."""
@@ -4167,7 +4215,9 @@ def _patch_worker(module) -> None:
 
     def compile_or_warm_up_model(self, *a, **kw):
         try:
-            return f(self, *a, **kw)
+            out = f(self, *a, **kw)
+            _warm_sizes(self)                                        # K31_WARM_SIZES (local, before serving)
+            return out
         finally:
             if _RES:
                 _RES[0].start_serving()
@@ -4205,11 +4255,13 @@ PATCHES = {TARGET: _patch_moe, "vllm.v1.worker.gpu_worker": _patch_worker,
                "k31_engine.force", fromlist=["patch_prompt_kl"]).patch_prompt_kl(m),
            **({"vllm.v1.worker.gpu.spec_decode.dspark.speculator": lambda m: __import__(
                "k31_engine.drafttopp", fromlist=["patch"]).patch(m)} if DRAFT_TOPP or DRAFT_ARGMAX else {}),
-           # K31_PROMPT_FIRST_CHUNK (sched.py): a request's first prompt chunks capped, in the scheduler's split rule
+           # K31_PROMPT_FIRST_CHUNK (sched.py): a request's first prompt chunks capped, in the scheduler's split rule;
+           # K31_PROMPT_TAIL / K31_PROMPT_JOIN (sched.py): the end of a prompt shaped there
            **({"vllm.v1.core.sched.scheduler": lambda m: __import__(
                "k31_engine.sched", fromlist=["patch"]).patch(m)}
               if any(int(x) > 0 for x in str(os.environ.get("K31_PROMPT_FIRST_CHUNK", "0") or "0").split(",")
-                     if x.strip()) else {}),
+                     if x.strip()) or os.environ.get("K31_PROMPT_TAIL", "") == "split"
+              or int(os.environ.get("K31_PROMPT_JOIN", "0") or 0) > 0 else {}),
            **{r: _patch_runner for r in RUNNERS}}
 # K31_LS_GATE / the request group tags (lsgate.py), after K31_PROMPT_FIRST_CHUNK's patch of the same module, if any
 _prev_sg = PATCHES.get("vllm.v1.core.sched.scheduler")

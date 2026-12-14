@@ -420,9 +420,11 @@ class Watch:
     def line(self, w: dict, dt: float) -> str:
         """The 30 s line's text for window `w` (from window()), and a warning when due."""
         if not w.get("n"):
+            self.busy = 0.0                                  # (residency's log line: no reads, idle readers)
             return ""
         gbs = w["bytes"] / dt / 1e9
         busy = w["s"] / (self.workers * dt)
+        self.busy = min(busy, 1.0)
         txt = (f"store reads {w['n']}: {1e3 * w['p50']:.1f} / {1e3 * w['p90']:.1f} / {1e3 * w['max']:.0f} ms per "
                f"record (median / p90 / max), readers {100 * min(busy, 1.0):.0f}% busy")
         slow = busy > 0.7 and (gbs < WARN_GBS or (self.best > 0 and gbs < 0.5 * self.best))

@@ -54,6 +54,7 @@ def step_begin(rows: int) -> None:
     _S["marks"] = []
     _S["rmarks"] = []
     _S["tier"] = None
+    _S["tier_l"] = []
     _S["rows"] = rows
     _S["rounds"] = _S["records"] = 0
     _S["t0"] = time.perf_counter()
@@ -92,11 +93,12 @@ def count(rounds: int, records: int) -> None:
 
 
 def tiers_on() -> bool:
-    """K31_PROMPT_PROF_TIERS=1 (with the timer): the step's picks by the tier that serves them."""
-    return _S["on"] and flags.on("K31_PROMPT_PROF_TIERS")
+    """K31_PROMPT_PROF_TIERS=1 (with the timer): the step's picks by the tier that serves them; 2: per layer as well
+    (tiers_dump: one record a step in DUMP_DIR/pt-tiers-ROLE.bin)."""
+    return _S["on"] and flags.num("K31_PROMPT_PROF_TIERS", 0) >= 1
 
 
-def tiers(topk_weights, nat, place, is_band, cut) -> None:
+def tiers(topk_weights, nat, place, is_band, cut, layer: int = -1) -> None:
     """A layer's picks by tier, as counts and as routing weight: resident row, bank record, RTX band, nobody (the
     expert's mean). Summed on the GPU; read once at the step's end."""
     try:
@@ -104,8 +106,35 @@ def tiers(topk_weights, nat, place, is_band, cut) -> None:
         ms = (nat >= 0, place >= 0, is_band, cut)
         v = torch.stack([m.sum().float() for m in ms] + [(w * m).sum() for m in ms])
         _S["tier"] = v if _S.get("tier") is None else _S["tier"] + v
+        if layer >= 0 and flags.num("K31_PROMPT_PROF_TIERS", 0) >= 2:
+            _S.setdefault("tier_l", []).append((int(layer), v))
     except Exception:                                    # noqa: BLE001
         _S["tier"] = None
+        _S["tier_l"] = []
+
+
+def tiers_dump(rows: int) -> None:
+    """K31_PROMPT_PROF_TIERS=2: the step's per-layer tiers appended to DUMP_DIR/pt-tiers-ROLE.bin (K31_LS_DUMP_DIR, /kl;
+    ROLE: the lockstep's A / B, or "one"): a header <dqq (time, rows, layers), then per layer float64 [layer, the counts
+    resident / bank / band / cut, the routing weights in the same order]."""
+    tl = _S.get("tier_l") or []
+    _S["tier_l"] = []
+    if not tl:
+        return
+    try:
+        import os
+        import struct
+        vals = torch.stack([v for _, v in tl]).double().cpu()
+        lay = torch.tensor([float(L) for L, _ in tl], dtype=torch.float64).unsqueeze(1)
+        arr = torch.cat([lay, vals], dim=1).numpy()
+        d = os.environ.get("K31_LS_DUMP_DIR", "/kl")
+        role = os.environ.get("K31_LS", "") or "one"
+        path = os.path.join(d if os.path.isdir(d) else "/tmp", f"pt-tiers-{role}.bin")
+        with open(path, "ab") as f:
+            f.write(struct.pack("<dqq", time.time(), int(rows), arr.shape[0]))
+            f.write(arr.astype("float64").tobytes())
+    except Exception as ex:                              # noqa: BLE001  (a timer must never stop a step)
+        _LOG(f"prompt prof: the per-layer tiers were not written ({type(ex).__name__}: {ex})")
 
 
 def _memory() -> str:
@@ -194,6 +223,7 @@ def _step_end() -> None:
                  "weight: resident {:.1f}%, bank {:.1f}%, band {:.1f}%, cut {:.1f}%").format(
                      *(100 * x / c for x in t[:4]), c, *(100 * x / m for x in t[4:]))
         _S["tier"] = None
+    tiers_dump(_S.get("rows", 0) or 0)
     total = _S["first"].elapsed_time(last)
     closing = prev_end.elapsed_time(last)
     wall = None if _S["prev_t0"] is None else 1e3 * (_S["t0"] - _S["prev_t0"])

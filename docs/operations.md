@@ -58,9 +58,12 @@ sudo rdma_topo check
 
 ### A second cable
 
-Also optional: between the cards' other two ports, with addresses of its own (`10.10.11.1/30` and `10.10.11.2/30`, made as
-above), which go into `pair.env` as `LINK2_HERE` and `LINK2_OTHER`. Half of each prompt message then crosses it. Answers
-do not get faster: their messages are too small.
+Also optional: between the cards' other two ports, with addresses of its own (`10.10.11.1/30` and `10.10.11.2/30`, made
+as above), which go into `pair.env` as `LINK2_HERE` and `LINK2_OTHER`. Half of each prompt message then crosses it, and
+since 1.5 the stations share out the sparse attention's work on each piece of a prompt over it
+(`K31_PROMPT_ROWS_SPLIT`): measured against the same two cables without that split on 2026-12-13, first tokens came 1 to
+6% sooner at 23,500 to 109,000 tokens, 12% at 512K and 24% at a million. With one cable 1.5 runs without the split.
+Answers do not get faster: their messages are too small.
 
 ### What `./duo.sh check` looks at
 
@@ -135,13 +138,18 @@ An image can also come inline, as a `data:image/png;base64,...` URL.
 
 ## GPU memory
 
-At rest each station's GB300 has about 15.2 GiB free (1.3: 10.8): the model, the keys and values (a fixed amount, set
-at the start), the vision tower and the places where experts being read in land take the rest. Since 1.4 the keys and
-values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a station, set aside in
-under a second at the start). Reading a long prompt takes working memory for a few seconds and gives it back afterwards.
-Measured on 2026-12-12 with images on, the least free memory on either station while prompts were read was:
+At rest each station's GB300 has about 13.5 GiB free (1.4: 15.2; 1.3: 10.8): the model, the keys and values (a fixed
+amount, set at the start), the vision tower, the places where experts being read in land and, since 1.5, room for its
+larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt take the rest. Since 1.4 the
+keys and values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a station, set
+aside in under a second at the start). Reading a long prompt takes working memory for a few seconds and gives it back
+afterwards, and 1.5 takes 1 to 3 GiB more of it than 1.4: a joined last piece is larger, the step that picks what the
+attention looks at has more working memory, and the shared rows need room. One prompt at a time, side by side on
+2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against 10.2 with 1.4.1's settings. Measured on
+2026-12-12 with 1.4 and images on (not again with 1.5), the least free memory on either station while several prompts
+were read at once was:
 
-| at once | least free | 1.3 |
+| at once | 1.4 | 1.3 |
 |---|---|---|
 | 8 text prompts of about 15,500 tokens | 9.4 GiB | 4.8 GiB |
 | 8 text prompts of about 32,000 tokens | 9.2 GiB | 4.6 GiB |
@@ -159,7 +167,8 @@ With `CONTEXT=1M` each engine keeps the keys and values of the small model that 
 in 16 bits, as 1.3 did: 24 GiB a station (26 GiB with `KV_FORMAT=fp8i4`; 12 GiB with `KV_DRAFT=fp8`), set aside in about
 a second at the start, and the engine's memory limit is 445 GiB (447), against the default's 430. On 2026-12-12 each
 station still had 72 to 74 GiB of CPU memory available after the start, and a start took 12 minutes (11 without). GPU
-memory: 9.4 GiB free at rest, at least 3.6 GiB while a prompt of a million tokens is read.
+memory with 1.5: 8.8 GiB free at rest, at least 2.2 GiB while a prompt of a million tokens is read (1.4.1: 9.4 and
+3.6; side by side on 2026-12-13). 1.5's joined last pieces are refused with `CONTEXT=1M`: they would not fit.
 
 A station that goes on alone reads the conversations under way again. For a long one that takes minutes:
 `K31_DUO_FAILOVER_KEEP=N` (N > 0) has it start from its own cache, less each conversation's last N blocks of 16,384
@@ -230,6 +239,10 @@ A station goes on alone only if its own record store holds every expert. If one 
 | `inputs unlike` above 0 | the stations compute differently: different model files, images or builds | `./duo.sh sync`, the same vLLM image on both, compare the files' sizes |
 | after one station went on alone and the two joined again, `left the lockstep` keeps growing and the service's log says `the sampling head's exchange failed` | before 1.4.1: the stations' message slots for the sampling head out of step after joining again | upgrade to 1.4.1; until then `./duo.sh restart` |
 | slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
+| `./duo.sh up` stops at once, and the lines it shows name a `K31_...` setting that "needs" something or "is not offered" | a combination 1.5 does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=dsa`) on one cable; with `CONTEXT=1M` a joined last piece, 16,384-token pieces or more promotions; 16,384-token pieces with more promotions or with `K31_RES_PROMPT_NOW=0` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
+| an engine stops at its start: `K31_LS: the peer's configuration ... is not this station's`, or `the peer's rows region ... is not this station's` | the two engines run different settings or versions: a `K31_...` line in one station's `config.local.env`, or one station not yet updated | `./duo.sh sync`; give engine settings in the environment of `./duo.sh up`, which passes them to both |
+| an engine stops while reading a long prompt, its log says `CUDA out of memory` | another program holds GPU memory: since 1.5 a prompt takes 1 to 3 GiB more while it is read, and with `CONTEXT=1M` only about 2 GiB stay free at a million tokens | stop the other program; `K31_PROMPT_JOIN=0 K31_INDEXER_LOGITS_MB=512 ./duo.sh up` gives back most of the difference |
+| prompts read slower than the README says | one cable: the rows split of 1.5 needs a second one | [a second cable](#a-second-cable) |
 
 Where the logs are: `./duo.sh logs ...` while it runs; `state/logs/` on each station afterwards.
 

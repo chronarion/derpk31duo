@@ -133,6 +133,15 @@ case "$KV_FORMAT" in
   fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not offered; fp8 (the default) and fp8i4 are"; exit 1 ;;
   *) echo "KV_FORMAT=$KV_FORMAT: fp8 (the default) or fp8i4"; exit 1 ;;
 esac
+# K31_INDEXER_LOGITS_MB (unset: vLLM's 512; docs/long-context.md section 5): the index branch's score budget for a
+# prompt piece (vLLM's VLLM_SPARSE_INDEXER_MAX_LOGITS_MB). vLLM scores a piece's rows in sub-chunks of budget / 4 B /
+# context rows (129 at 1M with 512), and DeepGEMM's scorer, as vLLM calls it, gives each SM whole groups of 4 rows: 33 of
+# 152 SMs score at 1M. 2048 makes the sub-chunks four times as large (every SM busy up to 883K keys) for about 0.75 GiB
+# more at the index branch's peak [est]; each score is computed alone, so the same bits.
+case "${K31_INDEXER_LOGITS_MB:-}" in
+  "") ;;
+  *[!0-9]*|0*) echo "K31_INDEXER_LOGITS_MB=$K31_INDEXER_LOGITS_MB: a number of MiB (vLLM's default is 512)"; exit 1 ;;
+esac
 # KV_DRAFT (docs/long-context.md, "The drafter's keys and values"): the DSpark drafter's keys and values. bf16 (the
 # default, as before: vLLM's choice for a GQA drafter beside this model's sparse attention); fp8: in FP8 (per-tensor
 # scale 1, the speculative config's kv_cache_dtype), half the bytes (5 layers x 2,048 B a token). The drafter only
@@ -532,6 +541,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO -e PYTHONUNBUFFERED=1 ${EXTRA:-} $DUO_ARGS \
     ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
     ${K31_KV_HOST:+-e VLLM_USE_SIMPLE_KV_OFFLOAD=1} \
+    ${K31_INDEXER_LOGITS_MB:+-e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=$K31_INDEXER_LOGITS_MB} \
     $(env | grep -o "^K31_[A-Z0-9_]*" | grep -vxE "K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)" | sed "s/^/-e /" | tr "\n" " ") \
     --entrypoint /usr/bin/numactl $IMG --membind=0 \
     vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code "${VISION_ARGS[@]}" \

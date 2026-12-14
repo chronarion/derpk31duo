@@ -317,7 +317,7 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
         kept, n_keep, place, nat, is_band, cut = plan_rounds(topk_ids, topk_weights, st.row_map, st.bank_map,
                                                              st.band_map if use_band else None, n_bank, st.strong)
         if prof and pprof.tiers_on():                                # K31_PROMPT_PROF_TIERS: picks by serving tier
-            pprof.tiers(topk_weights, nat, place, is_band, cut)
+            pprof.tiers(topk_weights, nat, place, is_band, cut, layer=st.idx)
     if use_band and band_bulk is not None:                           # the RTX starts on the chunk's band picks now
         band_bulk.send(st, hidden_states, topk_ids, topk_weights, slot=slot)
     share = min(1.0, flags.num("K31_PROMPT_CELANE", 0.0))            # the copy-engine lane (celane.py); 0 = off

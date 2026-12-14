@@ -190,7 +190,29 @@ PROMPT_PLAN = (int(os.environ.get("K31_RES_PROMPT_ROWS", "512") or 512),
                int(os.environ.get("K31_RES_PROMPT_FLIGHT", "768") or 768),
                int(os.environ.get("K31_RES_PROMPT_ROUNDS", "10") or 10),
                int(os.environ.get("K31_RES_PROMPT_LEAD", "1") or 1))
+# K31_RES_PROMPT_NOW=1 (start-up, off by default; with K31_RES_PROMPT): the tick after a prompt forward decides from that
+# forward's own scores, not from the forward's before it: the tick snapshots the scores and waits for the GPU to finish the
+# forward (the host stops running ahead there once a piece, for about the decision's host time), and a swap decided after
+# piece k is read and lands during piece k + 1 instead of k + 2. Only piece 0 then reads none of the prompt's own
+# promotions (pieces 0 and 1 without it: the refill analysis of 12-13 has the exact share at about 25% in both and 38% from
+# piece 2). Decode ticks decide as before (every K31_RES_DET period, from the forward before). In the plan hash
+# (owner.Plan(now=...)): both stations must run alike.
+PROMPT_NOW = RES_PROMPT and os.environ.get("K31_RES_PROMPT_NOW", "0") == "1"
 _FP_MUL = None
+
+
+def det_source(S: int, P: int, rows_now: int, rows_prev: int, now: bool = None, rows: int = None) -> tuple:
+    """K31_RES_DET's decision at tick S, the tick after forward S: (whether it decides, whether it is a prompt decision with
+    the prompt budget, the forward whose scores it reads). rows_now / rows_prev: the prompt rows of forward S and of the
+    forward before it (both stations count them alike); rows: K31_RES_PROMPT_ROWS (0: no prompt decisions). Without
+    K31_RES_PROMPT_NOW a tick decides every P ticks and after a prompt forward, from forward S - 1's scores; with it, the
+    tick of a prompt forward decides from forward S's own, and the next tick no longer counts as a prompt tick."""
+    now = PROMPT_NOW if now is None else bool(now)
+    rows = (PROMPT_PLAN[0] if RES_PROMPT else 0) if rows is None else int(rows)
+    if now and rows > 0 and S > 0 and rows_now >= rows:
+        return True, True, S
+    big = (not now) and rows > 0 and S > 0 and rows_prev >= rows
+    return S > 0 and (S % P == 0 or big), big, S - 1
 
 
 def _fingerprint(a) -> int:
@@ -1064,12 +1086,13 @@ class Residency:
             raise RuntimeError(f"K31_RES_PLAN: K31_PROMOTE_FLIGHT={MAX_FLIGHT} read buffers for a plan of {PLAN_FLIGHT} "
                                f"pending swaps (K31_RES_PLAN_FLIGHT): give the station at least as many")
         self.plan = _ow.Plan(owners, start, self.P, self.cw, P=DET[0], D=DET[1], max_pending=PLAN_FLIGHT,
-                             prompt=PROMPT_PLAN if RES_PROMPT else None)
+                             prompt=PROMPT_PLAN if RES_PROMPT else None, now=PROMPT_NOW)
         if RES_PROMPT:
             _LOG(f"K31_RES_PROMPT: the plan also decides after every forward of {PROMPT_PLAN[0]} prompt rows or more: "
                  f"{PROMPT_PLAN[1]} swaps pending per universe, {PROMPT_PLAN[2]} rounds per layer, landing {PROMPT_PLAN[3]} "
                  f"tick(s) later; {MAX_FLIGHT} read slots{' (K31_MERGE_CPU: no HBM buffers)' if self.cpu_merge else ''}"
-                 f"{'' if MAX_FLIGHT >= PROMPT_PLAN[1] else ': fewer than the budget, the rest wait'}")
+                 f"{'' if MAX_FLIGHT >= PROMPT_PLAN[1] else ': fewer than the budget, the rest wait'}"
+                 f"{'; from each prompt forward its own scores (K31_RES_PROMPT_NOW)' if PROMPT_NOW else ''}")
         self.me = me
         self.plan_wait, self.plan_late = [], {}
         self.n_late, self.ticks_late = [0, 0, 0], [0, 0, 0]
@@ -1289,17 +1312,24 @@ class Residency:
             self.sect, self.sect_log = {}, {}
         t = time.perf_counter()
         # K31_RES_PROMPT: this forward's prompt rows (counted alike on both stations); the decision at this tick reads the
-        # previous forward's scores, so it is a prompt decision when that forward read a prompt chunk
+        # previous forward's scores, so it is a prompt decision when that forward read a prompt chunk (K31_RES_PROMPT_NOW:
+        # this forward's own, when this forward read one: det_source)
         tot = getattr(self, "eager_total", 0)                        # (getattr: objects the tests build by hand)
         rows_now = tot - getattr(self, "eager_mark", 0)
         self.eager_mark = tot
-        big = RES_PROMPT and S > 0 and getattr(self, "fwd_rows_prev", 0) >= PROMPT_PLAN[0]
+        dec, big, src = det_source(S, P, rows_now, getattr(self, "fwd_rows_prev", 0))
         self.fwd_rows_prev = rows_now
-        if RES_PROMPT and S > 0 and (S % P == 0 or big):
+        main = torch.cuda.current_stream(self.dev)
+        snapped = dec and src == S
+        if snapped:                                                  # K31_RES_PROMPT_NOW: this forward's own scores,
+            self._score_copy(main, S % RING)                         # snapshot after its last kernel; the host waits
+            self.det_ring_step[S % RING] = S                         # for the GPU to finish it (the reads started at
+            self.ring_ev[S % RING].synchronize()                     # the last decision are then done too)
+            t = self._lap("now", t)
+        elif RES_PROMPT and dec:
             prev = (S - 1) % RING                                    # (wait for the scores first: the reads started at
             if self.det_ring_step[prev] == S - 1 and self.ring_ev[prev] is not None:   # the last decision are then done
                 self.ring_ev[prev].synchronize()                     # and land now, for the forward after this one)
-        main = torch.cuda.current_stream(self.dev)
         gs = main
         if RES_STREAM:
             if self.rstream is None:
@@ -1316,11 +1346,15 @@ class Residency:
         landed = [0, 0, 0, 0]
         band = self._band_state() if DET_SOFT and any(k[0] == 2 for k in due) else None
         for k in due:
-            if DET_SOFT and k[0] in (0, 1, 2) and (not self._read_done(k, band) or
-                                                   (k[0] == 1 and 0 < LAND_MAX <= landed[1])):
-                self.plan_late.setdefault(k, self.det_apply[k])   # K31_RES_DET_SOFT: lands after its read (or ack)
-                self.det_apply[k] = S + 1
-                continue
+            if DET_SOFT and k[0] in (0, 1, 2):
+                why = 0 if not self._read_done(k, band) else 1 if k[0] == 1 and 0 < LAND_MAX <= landed[1] else -1
+                if why >= 0:
+                    if k[0] == 1:                                    # (the log line: put off unread / by LAND_MAX)
+                        nd = self.__dict__.setdefault("n_defer", [0, 0])
+                        nd[why] += 1
+                    self.plan_late.setdefault(k, self.det_apply[k])   # K31_RES_DET_SOFT: lands after its read (or ack)
+                    self.det_apply[k] = S + 1
+                    continue
             del self.det_apply[k]
             if k in self.plan_late:
                 i = (1, 0, 2)[k[0]]
@@ -1346,19 +1380,19 @@ class Residency:
         if PLAN:
             if self.plan.t != S:
                 raise RuntimeError(f"K31_RES_PLAN: the plan is at tick {self.plan.t}, the residency at {S}")
-            if not (S > 0 and (S % P == 0 or big)):
+            if not dec:
                 self.plan.step(0, None)                          # the plan's landings (bookkeeping only)
             self._plan_start_waiting(jobs, S)                    # swaps that waited for their victim's row
-        if S > 0 and (S % P == 0 or big):
-            prev = (S - 1) % RING
+        if dec:
+            prev = src % RING
             scores = None
-            if self.det_ring_step[prev] == S - 1 and self.ring_ev[prev] is not None:
-                self.ring_ev[prev].synchronize()                     # the scores after tick S - 1's forward
+            if self.det_ring_step[prev] == src and self.ring_ev[prev] is not None:
+                self.ring_ev[prev].synchronize()                     # the scores after forward src (S - 1, or S itself)
                 sc, cnt, acc = self.ring[prev]
                 scores = sc.numpy().copy()
                 self.last_scores = scores
                 self.last_stats = cnt.numpy().copy()
-                ntok = self.det_tok
+                ntok = self.det_tok + (tokens if snapped else 0)     # (K31_RES_PROMPT_NOW: this forward's tokens too)
                 if self.accepted:
                     a = int(acc[0])
                     ntok, self.acc_seen = a - self.acc_seen + self.eager_tokens, a
@@ -1476,10 +1510,11 @@ class Residency:
             self.bank_flight[(j, slot)] = (e, self.pool.submit(self._bank_job, j, e, slot, ev_b))   # order, and a
             self.det_apply[(0, j, slot)] = S + D                     # refill's lateness costs less than a row's
         t = self._lap("submit", t)
-        slot = S % RING                                              # this tick's scores, for the decision at S + 1
-        self._score_copy(main, slot)
-        self.det_ring_step[slot] = S
-        self.det_tok += tokens
+        if not snapped:                                              # this tick's scores, for the decision at S + 1
+            slot = S % RING                                          # (K31_RES_PROMPT_NOW: taken at the tick's start,
+            self._score_copy(main, slot)                             # and this forward's tokens already credited)
+            self.det_ring_step[slot] = S
+            self.det_tok += tokens
         if landed != [0, 0, 0, 0] or decided:
             self.det_log.append((S, landed[1], landed[0], landed[2], decided))
             if len(self.det_log) > 100000:
@@ -2046,6 +2081,50 @@ class Residency:
             self.bcredit[j] -= 1
         self.bcredit[cl] = np.minimum(self.bcredit[cl], np.where(np.isin(ar, do), self.bcredit[cl], 1.0))
 
+    def _log_landings(self, nt: int, nsub: int, pl) -> str:
+        """The residency line's landing counts since the last line: promotions landed per forward tick (det_log keeps
+        the ticks that landed or decided something; the prompt sub-ticks' landings are counted on their own), how many
+        were put off a tick because their read was not done or by K31_LAND_MAX, and when the station is more than
+        K31_RES_PLAN_FLIGHT swaps behind the plan, what holds them. nt: forward ticks since the last line; nsub: prompt
+        sub-ticks since the last line; pl: the plan."""
+        S0, dl = getattr(self, "det_log_S", -1), getattr(self, "det_log", [])
+        per = []
+        for x in reversed(dl):                                       # (the new entries only: this runs in a tick)
+            if x[0] <= S0:
+                break
+            per.append(x[1])
+        if dl:
+            self.det_log_S = dl[-1][0]
+        cap = LAND_MAX if LAND_MAX > 0 else 16
+        hit = sum(1 for v in per if v > 0)
+        msg = (f", promotions landed a tick: none in {max(nt - hit, 0)} ticks, 1-{cap - 1} in "
+               f"{sum(1 for v in per if 0 < v < cap)}, {cap} in {sum(1 for v in per if v == cap)}, more in "
+               f"{sum(1 for v in per if v > cap)} (most {max(per, default=0)})")
+        nd, nd0 = getattr(self, "n_defer", [0, 0]), getattr(self, "n_defer_log", [0, 0])
+        msg += f", put off a tick: {nd[0] - nd0[0]} not read yet, {nd[1] - nd0[1]} by K31_LAND_MAX={LAND_MAX}"
+        self.n_defer_log = list(nd)
+        wait = getattr(self, "plan_wait", [])
+        if len(wait) > PLAN_FLIGHT:
+            # what holds them: during prompts the backlog is the prompt budget's (K31_RES_PROMPT_FLIGHT a piece), and
+            # the drive is to blame only when its readers are busy (window PB3's 108K prompt: 5% busy, every landing
+            # buffer in use)
+            busy = getattr(getattr(self, "watch", None), "busy", None)
+            if busy is not None and busy >= 0.7:
+                why = f"this station's drive cannot keep up (readers {100 * busy:.0f}% busy)"
+            elif len(self.flight) >= MAX_FLIGHT:
+                why = (f"all K31_PROMOTE_FLIGHT={MAX_FLIGHT} landing buffers are in use"
+                       + (f" (readers {100 * busy:.0f}% busy: not the drive)" if busy is not None else ""))
+            else:
+                why = ("they wait for rows whose own promotions are still landing"
+                       + (f" (readers {100 * busy:.0f}% busy)" if busy is not None else ""))
+            if nsub > 0:
+                budget = f"prompt decisions of up to K31_RES_PROMPT_FLIGHT={PROMPT_PLAN[1]} swaps a piece"
+            else:
+                budget = f"K31_RES_PLAN_FLIGHT={PLAN_FLIGHT} at K31_RES_DET={DET[0]},{DET[1]}"
+            msg += (f", WARNING: {len(wait)} swaps behind the plan (the oldest was to land "
+                    f"{pl.t - wait[0][3]} ticks ago; {budget}): {why}")
+        return msg
+
     def _log(self):
         dt = time.time() - self.t_log
         nt = self.n_tick - self.n_tick_log
@@ -2075,6 +2154,7 @@ class Residency:
                     f"{len(self.plan_wait)} waiting for a victim's row or a buffer "
                     f"({self.n_plan_wait} waits), {self.n_plan_net} undone before their read, {self.n_plan_drop} dropped; "
                     f"hash {pl.last_hash:016x}")
+            nsub = getattr(self, "n_sub", 0) - getattr(self, "n_sub_log", 0)
             if PROMPT_SUB > 0:                                       # K31_RES_PROMPT_SUB's sub-ticks since the last line
                 ns, nl, nsame = self.n_sub, self.n_sub_land, getattr(self, "n_sub_same", 0)
                 msg += (f", {ns - getattr(self, 'n_sub_log', 0)} prompt sub-ticks (every {PROMPT_SUB} MoE layers, the host "
@@ -2082,10 +2162,7 @@ class Residency:
                         f"{nsame - getattr(self, 'n_sub_same_log', 0)} of them read in the same forward"
                         f"{' (K31_RES_PROMPT_SAME)' if PROMPT_SAME else ''}")
                 self.n_sub_log, self.n_sub_land_log, self.n_sub_same_log = ns, nl, nsame
-            if len(self.plan_wait) > PLAN_FLIGHT:
-                msg += (f", WARNING: {len(self.plan_wait)} swaps behind the plan (the oldest was to land "
-                        f"{pl.t - self.plan_wait[0][3]} ticks ago): this station's drive cannot keep up with "
-                        f"K31_RES_PLAN_FLIGHT={PLAN_FLIGHT} at K31_RES_DET={DET[0]},{DET[1]}")
+            msg += self._log_landings(nt, nsub, pl)
             if self.plan_trace:                          # K31_RES_PLAN_TRACE: tick/tokens/scores/hash per decision
                 _LOG("K31_RES_PLAN trace: " + " ".join(self.plan_trace))
                 self.plan_trace = []

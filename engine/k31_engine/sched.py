@@ -185,11 +185,66 @@ def wrap(orig, cap, rows, least: int = 0, live=None, free=None):
     return split
 
 
+# ------------------------------------------------------------------------------------------- the end of a prompt
+# K31_PROMPT_TAIL=split (start-up; docs/prefill.md "The end of a prompt"): vLLM ends a prompt's last piece at its last
+# 64-token hash boundary (the KDA state is cached there for later prefix hits) and reads the rest, ((n - 1) mod 64) + 1
+# rows, in a forward of its own. Up to 32 rows that forward replays a captured graph (about 0.2 s [est]); 33 to 64 rows
+# take the eager prompt path (0.75-0.79 s: window PF15R's prompts). With the switch such a rest goes as two steps of
+# ceil(r / 2) and floor(r / 2) rows (17 to 32 and 16 to 32), each from the graphs.
+# K31_PROMPT_JOIN=N (start-up, rows; 0 = off): the rest of a hybrid block after a full 8,192-row piece, when it is N
+# rows or fewer, is read with that piece in one forward of up to 8,192 + N rows: a forward's own cost is paid once (a
+# last piece of 1-3K rows took 1,077-1,280 ms in window PF15R, a full one about 1,300). The scheduler's budget, the
+# exchange's prompt slots and the band's request must hold the joined piece (engine/profiles/duo.env sets them from N);
+# every other piece keeps 8,192 rows, and a piece that other conversations wait for keeps K31_LS_PROMPT_ROWS.
+TAIL_MIN, TAIL_MAX = 33, 64
+JOIN_BASE = 8192                                     # (the profile's piece: K31_PROMPT_JOIN needs 8,192-row pieces)
+
+
+def shape_settings(env=None) -> tuple:
+    """(tail split on, join rows, the full piece a join adds to) from the environment."""
+    env = os.environ if env is None else env
+    return env.get("K31_PROMPT_TAIL", "") == "split", int(env.get("K31_PROMPT_JOIN", "0") or 0), JOIN_BASE
+
+
+def shape_wrap(orig, tail: bool, join: int, base: int = JOIN_BASE):
+    """The scheduler's split rule with the end of a prompt shaped (see above). vLLM's own rule still decides where a
+    piece may end: this wrapper only offers it fewer rows (the tail's first half, a base piece) or takes what it gives
+    the whole budget (a joined piece ends at one of its stops: a block boundary, the prompt's last hash boundary)."""
+    def split(self, request, num_new_tokens, num_new_local_computed_tokens=0, num_external_computed_tokens=0):
+        more = (num_new_local_computed_tokens, num_external_computed_tokens)
+        start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
+        left = max(request.num_prompt_tokens, request.num_tokens - 1) - start
+        if tail and TAIL_MIN <= left <= TAIL_MAX and num_new_tokens >= left:
+            got = orig(self, request, (left + 1) // 2, *more)        # the first half; the rest at the next step
+            if got > 0:
+                return got
+        if join > 0 and left > 0 and num_new_tokens > base:
+            whole = orig(self, request, num_new_tokens, *more)
+            if whole <= base or (whole < num_new_tokens and whole <= base + join):
+                return whole                                         # a piece as it is, or joined up to a stop
+            got = orig(self, request, base, *more)
+            return got if got > 0 else whole
+        return orig(self, request, num_new_tokens, *more)
+    return split
+
+
 def patch(module) -> None:
-    """vllm.v1.core.sched.scheduler: wrap Scheduler._mamba_block_aligned_split when the setting is on."""
-    cap, rows, least = settings()
+    """vllm.v1.core.sched.scheduler: wrap Scheduler._mamba_block_aligned_split when the settings are on (the end of a
+    prompt, then the first chunks)."""
     cls = getattr(module, "Scheduler", None)
-    if not cap or cls is None or getattr(cls, "_k31_first_chunk", False):
+    if cls is None:
+        return
+    tail, join, base = shape_settings()
+    if (tail or join > 0) and not getattr(cls, "_k31_shape", False):
+        cls._mamba_block_aligned_split = shape_wrap(cls._mamba_block_aligned_split, tail, join, base)
+        cls._k31_shape = True
+        _LOG("the end of a prompt: " + "; ".join(
+            ([f"a last forward of {TAIL_MIN}-{TAIL_MAX} rows as two steps of at most 32 (K31_PROMPT_TAIL=split)"]
+             if tail else []) +
+            ([f"the rest of a block after a piece of {base} rows read with it when it is {join} rows or fewer "
+              f"(K31_PROMPT_JOIN)"] if join > 0 else [])))
+    cap, rows, least = settings()
+    if not cap or getattr(cls, "_k31_first_chunk", False):
         return
     names = ("K31_PROMPT_FIRST_CHUNK", "K31_PROMPT_FIRST_ROWS", "K31_PROMPT_FIRST_MIN")
     cls._mamba_block_aligned_split = wrap(cls._mamba_block_aligned_split, cap, rows, least,

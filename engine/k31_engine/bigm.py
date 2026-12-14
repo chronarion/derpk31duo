@@ -443,6 +443,31 @@ def i8_linear(x: torch.Tensor, w, out: torch.Tensor = None, impl: str = None, cf
     return y
 
 
+def i8_rows_into(x: torch.Tensor, w, out: torch.Tensor, spans, after=None) -> torch.Tensor:
+    """i8_linear's "unpack" path for the row spans [(lo, hi), ...] of x, each into the same rows of out (BF16, rows of
+    N), the codes unpacked once: each span's rows get the bits of i8_linear(x[lo:hi], w, out[lo:hi], "unpack") (the
+    same cuBLAS call and the same scale kernel on those rows). after(i) runs once span i is enqueued (prows.py: the
+    prompt rows' Y blocks, each posted as soon as written)."""
+    M, K = x.shape
+    N = w.N
+    assert K == w.K and x.dtype == torch.bfloat16 and x.stride(1) == 1 and out.dtype == torch.bfloat16
+    assert out.shape[0] >= M and out.shape[1] == N and out.stride(1) == 1 and (out.shape[0] == 1 or out.stride(0) >= N)
+    codes = i8_unpack(w)
+    for i, (lo, hi) in enumerate(spans):
+        xb, yb, m = x[lo:hi], out[lo:hi], hi - lo
+        try:
+            y32 = torch.mm(xb, codes.t(), out_dtype=torch.float32)        # as i8_linear: float32 out, then scaled
+        except (TypeError, RuntimeError):
+            y32 = torch.mm(xb, codes.t()).float()
+        _scale_cols[(triton.cdiv(m, 32), triton.cdiv(N, 128))](y32, w.s, yb, m, N, yb.stride(0), BM=32, BN=128,
+                                                               num_warps=4)
+        del y32
+        if after is not None:
+            after(i)
+    del codes
+    return out
+
+
 def i8_unpack(w) -> torch.Tensor:
     """w8i.I8W -> row-major BF16 codes - 128 [N, K] (the inverse of w8i.quantize's packing, as w8i.unpack)."""
     N, K = w.N, w.K
