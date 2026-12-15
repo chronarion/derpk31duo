@@ -93,14 +93,14 @@ run f1mvk repo fast CONTEXT=1M VISION=1 KV_BYTES=20401094656
 { [ "$RC" != 0 ] && [ -z "$RUN" ] && said "beside the images' 2 GiB: set KV_BYTES=22548578304 (21 GiB)"; } \
   && pass "profile fast, CONTEXT=1M VISION=1 with 19 GiB given: refused, names 21 GiB (the images' 2 counted)" || fail "f1mvk (rc $RC): $(echo "$OUT" | tail -1)"
 run h256 repo duo
-{ [ "$RC" = 0 ] && has "--max-model-len 262144" && host_on && has "--kv-cache-memory-bytes 16213082112" && has "--memory 430g" \
-  && has '"kv_cache_dtype":"fp8"' && said "10 GiB pinned"; } \
-  && pass "profile duo (1.4): the FP8 drafter in host memory at 256K, 17,510 MiB (15,462 of KV beside the images: 58 blocks, 10 GiB pinned, the limit 430g)" \
+{ [ "$RC" = 0 ] && has "--max-model-len 262144" && host_on && has "--kv-cache-memory-bytes 16213082112" && has "--memory 482g" \
+  && has '"kv_cache_dtype":"fp8"' && said "10 GiB pinned; the engine's memory limit 430g"; } \
+  && pass "profile duo (1.4): the FP8 drafter in host memory at 256K, 17,510 MiB (15,462 of KV beside the images: 58 blocks, 10 GiB pinned, the limit 430g; 482g with 1.6's lo2 shelf)" \
   || fail "h256 (rc $RC): $(echo "$OUT" | grep -i drafter | tail -1)"
 run d12 repo duo K31_DRAFT_KV_HOST=0 KV_DRAFT=bf16 KV_BYTES=23622320128
 { [ "$RC" = 0 ] && has "--max-model-len 262144" && ! host_on && has "--kv-cache-memory-bytes 21474836480" \
-  && ! has '"kv_cache_dtype":"fp8"' && has "--memory 420g" && grep -q -- "--hbm-map /engine/profiles/hbm-map-duo.json " "$STUB_LOG"; } \
-  && pass "profile duo with 1.3's settings given (K31_DRAFT_KV_HOST=0 KV_DRAFT=bf16 KV_BYTES=22 GiB; the profile's map is 1.2's): no host region, 20 GiB of KV" \
+  && ! has '"kv_cache_dtype":"fp8"' && has "--memory 472g" && grep -q -- "--hbm-map /engine/profiles/hbm-map-duo.json " "$STUB_LOG"; } \
+  && pass "profile duo with 1.3's settings given (K31_DRAFT_KV_HOST=0 KV_DRAFT=bf16 KV_BYTES=22 GiB; the profile's map is 1.2's): no host region, 20 GiB of KV (the limit 420g; 472g with 1.6's lo2 shelf)" \
   || fail "d12 (rc $RC)"
 run i4 repo duo CONTEXT=1M KV_FORMAT=fp8i4
 { [ "$RC" = 0 ] && has '--attention-config {"indexer_kv_dtype":"mxfp4"}' && has "--max-model-len 1048576" && has "--memory 447g"; } \

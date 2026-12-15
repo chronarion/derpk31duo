@@ -42,6 +42,14 @@ stations with random arrivals, aborts, end-of-text tokens, token limits and empt
 identical batches (10,000 commands over 6 seeds). It found one hole before any GPU ran: a decode step that came out
 empty, with a request already started, looked idle to the station that had heard the next command.
 
+When the KV cache has no room for a prompt, the step runs vLLM's schedule a second time, for the answers. vLLM
+hands the first call what it gathered since the last step (requests that ended or were preempted, images to forget,
+blocks to zero), and until 1.6 that was lost with the first call's output: while a prompt waited for room,
+conversations that ended kept their places in the engine, and once those and the running ones passed eight, the
+next new conversation stopped both engines ("No free indices"). Since 1.6 the first output's content goes into the
+second by a rule for each of its fields, and anything the rules cannot merge goes out alone as an empty step; the
+batches are the same as before (`engine/tests/test_lsadmit_drop_cpu.py`).
+
 ## Prompt steps and answer steps apart
 
 While any conversation is answering, a step reads prompt rows only, and then 16 steps run answer rows only

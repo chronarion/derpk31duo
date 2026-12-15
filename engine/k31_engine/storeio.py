@@ -256,8 +256,9 @@ def advice(di: dict, gbs: float, first_ms: float = 0.0) -> str:
                        "single local PCIe Gen4/Gen5 NVMe drive works best")
     if "temp_c" in di and di["temp_c"] >= 70:
         tips.insert(0, f"the drive is hot ({di['temp_c']} C) and may be slowing itself down: improve its cooling")
-    tips.append("on some consumer drives, data that has been read very many times reads slower until it is "
-                "rewritten: copying the record store to a new folder (or re-running the store build) restores the speed")
+    tips.append("on some drives, data that has sat on the drive for a while can read much slower until it is "
+                "rewritten, whether or not it has been read often: copying the record store to a new folder (or "
+                "re-running the store build) restores the speed")
     if gbs < NOTE_GBS:
         tips.append("a PCIe Gen4 drive reads about half as fast as Gen5 here, a SATA drive far slower")
     if first_ms > 20 and di.get("apst_us") not in (None, "", "0"):

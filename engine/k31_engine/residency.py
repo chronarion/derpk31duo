@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from . import h2dk, storeio
+from . import h2dk, shelf, storeio
 
 RING = 4
 MAX_FLIGHT = int(os.environ.get("K31_PROMOTE_FLIGHT", "16"))      # promotions in flight over all layers
@@ -198,7 +198,34 @@ PROMPT_PLAN = (int(os.environ.get("K31_RES_PROMPT_ROWS", "512") or 512),
 # piece 2). Decode ticks decide as before (every K31_RES_DET period, from the forward before). In the plan hash
 # (owner.Plan(now=...)): both stations must run alike.
 PROMPT_NOW = RES_PROMPT and os.environ.get("K31_RES_PROMPT_NOW", "0") == "1"
+# K31_RES_PROMPT_PRICE=FILE (start-up; unset, empty or 0: off; with K31_RES_PLAN and K31_RES_PROMPT; since 1.6 the
+# duo's profile sets it at 262,144 tokens with 8,192-row pieces; docs/residency-plan.md,
+# "Prompt promotions by price"): a JSON table {"layers": {"<layer>": price}}, one integer of 1 .. 2^19 - 1 for every
+# MoE layer (engine/profiles/price-prompt-2bit.json: the sensitivity study's 2-bit error by layer, mean 1,024). A prompt
+# decision then takes its swaps in one order across layers, by price x the swap's score gain (owner.Plan, price),
+# several a layer; a prompt's last decision (the forward after which fewer than K31_RES_PROMPT_ROWS rows of the prompt
+# are left: the hook tells from the scheduler's output, the same on both stations) and decode decisions keep the rounds
+# of one swap a layer. In the plan hash: both stations must run alike.
+PRICE_FILE = os.environ.get("K31_RES_PROMPT_PRICE", "") if (RES_PROMPT and PLAN) else ""
+PRICE_FILE = "" if PRICE_FILE == "0" else PRICE_FILE
 _FP_MUL = None
+
+
+def price_table(path: str, idx) -> np.ndarray:
+    """K31_RES_PROMPT_PRICE's table for the layers idx (int64, in their order); raises on a missing layer or a value
+    outside 1 .. 2^19 - 1."""
+    import json
+    from . import owner as _ow
+    raw = json.load(open(path))
+    tab = raw.get("layers", raw)
+    out = []
+    for i in idx:
+        v = tab.get(str(int(i)))
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 < v < _ow.PRICE_MAX:
+            raise ValueError(f"K31_RES_PROMPT_PRICE={path}: layer {i}: {v!r}, not an integer in 1 .. "
+                             f"{_ow.PRICE_MAX - 1}")
+        out.append(v)
+    return np.array(out, dtype=np.int64)
 
 
 def det_source(S: int, P: int, rows_now: int, rows_prev: int, now: bool = None, rows: int = None) -> tuple:
@@ -360,10 +387,12 @@ class Residency:
         self.n_bswap = self.n_bswap_ok = self.n_bswap_skip = 0
         self.band_coming = np.zeros((n, 896), dtype=bool)   # score-fed entries posted or waiting, not yet acked
         self.band_ok = np.array([getattr(st, "band_ok", True) for st in self.st], dtype=bool)   # K31_POLICY band off
-        self.band_free = [[] for _ in range(n)]          # K31_HAND_FEED: band slots freed by promotions, per layer
+        self.band_free = [[] for _ in range(n)]          # band slots freed by promotions (K31_HAND_FEED) or by entries
+                                                         # not entered (_band_ack), per layer
         self.rec_ring, self.ring_free, self.ring_copy = None, [], []   # K31_BAND_RING (bound with the command ring)
         self.n_ring = self.n_ring_drive = self.n_ring_err = 0
         self.n_handfree = self.n_handfeed = self.n_handfeed_ok = 0
+        self.n_band_back = self.n_band_unfit = self.n_band_err = 0   # entries not entered (_band_ack): slots back
         self.cw = np.ones(n)
         if CREDIT_WEIGHTS:
             import json
@@ -565,9 +594,14 @@ class Residency:
             if ev_free is not None:
                 ev_free.synchronize()                    # the previous merge from this buffer pair has run
             d_hi, d_lo = self.bufs[buf]
-            nbytes = self._pread(loc, os.path.join(self.store, f"L{st.idx:02d}.lo2"), loc.lo, e * RL)
+            lo_rec = shelf.record(st.idx, e)             # (K31_SHELF_PROMOTE: the lo2 shelf holds it, pinned)
+            if lo_rec is None:
+                nbytes = self._pread(loc, os.path.join(self.store, f"L{st.idx:02d}.lo2"), loc.lo, e * RL)
+            else:
+                nbytes = 0
+                shelf.STATS["promote_shelf"] += 1
             with torch.cuda.stream(s):
-                d_lo.copy_(loc.lo, non_blocking=True)
+                d_lo.copy_(loc.lo if lo_rec is None else lo_rec, non_blocking=True)
                 if slot >= 0:                            # the slot is held (bank_ref) until this promotion lands
                     d_hi.copy_(st.bank_cpu[slot], non_blocking=True)
                 else:
@@ -596,13 +630,19 @@ class Residency:
             loc.hi = torch.empty(R, dtype=torch.uint8, pin_memory=True)
         if getattr(loc, "row", None) is None or loc.row.numel() < sh.bytes:
             loc.row = torch.empty(sh.bytes, dtype=torch.uint8, pin_memory=True)
-        nbytes = self._pread(loc, os.path.join(self.store, f"L{st.idx:02d}.lo2"), loc.lo, e * RL)
+        lo = shelf.record(st.idx, e)                     # (K31_SHELF_PROMOTE: the lo2 shelf holds it)
+        if lo is None:
+            lo = loc.lo
+            nbytes = self._pread(loc, os.path.join(self.store, f"L{st.idx:02d}.lo2"), lo, e * RL)
+        else:
+            nbytes = 0
+            shelf.STATS["promote_shelf"] += 1
         if slot >= 0:                                    # the slot is held (bank_ref) until this promotion lands
             hi = st.bank_cpu[slot]
         else:
             hi = loc.hi
             nbytes += self._pread(loc, os.path.join(self.store, f"L{st.idx:02d}.hi2"), hi, e * R)
-        sh.merge(hi.data_ptr(), loc.lo.data_ptr(), loc.row.data_ptr())
+        sh.merge(hi.data_ptr(), lo.data_ptr(), loc.row.data_ptr())
         if free is not None:
             s.wait_event(free)
         with torch.cuda.stream(s):
@@ -768,35 +808,7 @@ class Residency:
             self._band_post_ready()
         if self.band_cmd is not None and self.band_pending:          # band entries the sidecar has acknowledged
             for seq, status in self.band_cmd.poll():
-                j, v, s_b, victim, r = self.band_pending.pop(seq)
-                if r >= 0:
-                    self.ring_free.append(r)
-                self.band_coming[j, v] = False
-                if status == 1:
-                    self.band_slot[j, v] = s_b
-                    self.banded[j, v] = True
-                    band_upd.append((j, v, s_b))
-                    self.n_bswap_ok += 1
-                    if BANK_OWN:                         # its record stays, out of the device's map
-                        bupd.append((j, v, -1))
-                    if victim == -2:                     # hand-feed: the entrant's bank record is free for refills
-                        self.n_handfeed_ok += 1
-                        b = -1 if BANK_OWN else int(self.bank_slot[j, v])
-                        if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0:
-                            self.bank_slot[j, v] = -1
-                            self.bank_owner[j, b] = -1
-                            bupd.append((j, v, -1))
-                    if victim >= 0:
-                        self.n_feed_ok += 1              # (K31_BANK_OWN: the victim has a record of its own)
-                        b = -1 if BANK_OWN else int(self.bank_slot[j, v])   # the entrant's bank record is redundant now: the victim's
-                        if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0 and \
-                                not self.resident[j, victim] and not self.banded[j, victim] and \
-                                self.bank_slot[j, victim] < 0 and not self.bank_coming[j, victim]:
-                            self.feed_bjobs.append((j, victim, b))
-                elif victim >= 0:
-                    self.n_feed_fail += 1
-                elif victim == -2:                       # the entry failed: its band slot is free again
-                    self.band_free[j].append(s_b)
+                self._band_ack(*self.band_pending.pop(seq), status, bupd, band_upd)
         wb_issue = []                                                # write-backs to start after bupd is applied
         for key in [k for k, (_, f) in self.bank_flight.items() if f.done()]:  # 0. landed bank refills
             e, fut = self.bank_flight.pop(key)
@@ -844,10 +856,12 @@ class Residency:
                 band_upd.append((j, e, -1))
                 self._out_of_band(j, e, bupd)
                 self.n_handfree += 1
-            elif self.band_cmd is not None and v_out >= 0 and self.band_slot[j, e] >= 0 and not self.banded[j, v_out]:
+            elif self.band_cmd is not None and v_out >= 0 and self.band_slot[j, e] >= 0 and not self.banded[j, v_out] and \
+                    not self.band_coming[j, v_out]:              # (one entry an expert at a time: see _band_ack)
                 if self._band_busy() < BAND_SWAP_FLIGHT:
                     s_b = int(self.band_slot[j, e])              # the promoted expert's band slot -> the evicted one,
                     self.band_wait.append([None, j, int(v_out), s_b])   # entered once no queued step can read it
+                    self.band_coming[j, v_out] = True            # (a feed must not pick it meanwhile)
                     self.band_slot[j, e] = -1
                     self.banded[j, e] = False
                     band_upd.append((j, e, -1))
@@ -1085,8 +1099,15 @@ class Residency:
         if MAX_FLIGHT < PLAN_FLIGHT:
             raise RuntimeError(f"K31_RES_PLAN: K31_PROMOTE_FLIGHT={MAX_FLIGHT} read buffers for a plan of {PLAN_FLIGHT} "
                                f"pending swaps (K31_RES_PLAN_FLIGHT): give the station at least as many")
+        price = price_table(PRICE_FILE, self.idx) if PRICE_FILE else None
         self.plan = _ow.Plan(owners, start, self.P, self.cw, P=DET[0], D=DET[1], max_pending=PLAN_FLIGHT,
-                             prompt=PROMPT_PLAN if RES_PROMPT else None, now=PROMPT_NOW)
+                             prompt=PROMPT_PLAN if RES_PROMPT else None, now=PROMPT_NOW, price=price)
+        if price is not None:
+            late = [k for k, i in enumerate(self.idx) if int(i) >= 48]
+            share = 100 * price[late].sum() / price.sum()
+            _LOG(f"K31_RES_PROMPT_PRICE: a prompt decision's swaps in one order across layers, by price x gain "
+                 f"({PRICE_FILE}: {price.min()}-{price.max()}, layers 48 and later {share:.1f}% of the price); a "
+                 f"prompt's last decision and decode decisions by rounds as before")
         if RES_PROMPT:
             _LOG(f"K31_RES_PROMPT: the plan also decides after every forward of {PROMPT_PLAN[0]} prompt rows or more: "
                  f"{PROMPT_PLAN[1]} swaps pending per universe, {PROMPT_PLAN[2]} rounds per layer, landing {PROMPT_PLAN[3]} "
@@ -1319,6 +1340,12 @@ class Residency:
         self.eager_mark = tot
         dec, big, src = det_source(S, P, rows_now, getattr(self, "fwd_rows_prev", 0))
         self.fwd_rows_prev = rows_now
+        # K31_RES_PROMPT_PRICE: whether the forward whose scores this decision reads left fewer than K31_RES_PROMPT_ROWS
+        # rows of its prompt (the hook sets prompt_last from the scheduler's output before each forward's tick)
+        last_now = bool(getattr(self, "prompt_last", False))
+        self.prompt_last = False
+        last = last_now if src == S else bool(getattr(self, "fwd_last_prev", False))
+        self.fwd_last_prev = last_now
         main = torch.cuda.current_stream(self.dev)
         snapped = dec and src == S
         if snapped:                                                  # K31_RES_PROMPT_NOW: this forward's own scores,
@@ -1403,7 +1430,7 @@ class Residency:
             if PLAN:                                                 # both universes decide; this station
                 if scores is None:                                   # realizes its own
                     raise RuntimeError(f"K31_RES_PLAN: no scores for the decision at tick {S}")
-                out = self.plan.step(ntok, scores, big=big)
+                out = self.plan.step(ntok, scores, big=big, last=last)
                 if PLAN_TRACE:
                     self.plan_trace.append(f"{S}/{ntok}/{_fingerprint(scores):08x}/{self.plan.last_hash & 0xFFFFFFFF:08x}")
                 self.plan_wait += [(j, e, v, land) for (u, j, e, v, land) in out["decided"] if u == self.me]
@@ -1595,10 +1622,12 @@ class Residency:
             band_upd.append((j, e, -1))
             self._out_of_band(j, e, bupd)
             self.n_handfree += 1
-        elif self.band_cmd is not None and v_out >= 0 and self.band_slot[j, e] >= 0 and not self.banded[j, v_out]:
+        elif self.band_cmd is not None and v_out >= 0 and self.band_slot[j, e] >= 0 and not self.banded[j, v_out] and \
+                not self.band_coming[j, v_out]:                  # (one entry an expert at a time: det_apply's key)
             if self._band_busy() < BAND_SWAP_FLIGHT:
                 s_b = int(self.band_slot[j, e])
                 self.band_wait.append([None, j, int(v_out), s_b])
+                self.band_coming[j, v_out] = True
                 self.det_apply[(2, j, int(v_out))] = self.det_step - 1 + DET[1]
                 self.band_slot[j, e] = -1
                 self.banded[j, e] = False
@@ -1688,35 +1717,7 @@ class Residency:
                 return
             time.sleep(20e-6)
         status = self.det_acks.pop(seq)
-        jj, v, s_b, victim, r = self.band_pending.pop(seq)
-        if r >= 0:
-            self.ring_free.append(r)
-        self.band_coming[jj, v] = False
-        if status == 1:
-            self.band_slot[jj, v] = s_b
-            self.banded[jj, v] = True
-            band_upd.append((jj, v, s_b))
-            self.n_bswap_ok += 1
-            if BANK_OWN:
-                bupd.append((jj, v, -1))
-            if victim == -2:
-                self.n_handfeed_ok += 1
-                b = -1 if BANK_OWN else int(self.bank_slot[jj, v])
-                if b >= 0 and not self.bank_busy[jj, b] and self.bank_ref[jj, b] == 0:
-                    self.bank_slot[jj, v] = -1
-                    self.bank_owner[jj, b] = -1
-                    bupd.append((jj, v, -1))
-            if victim >= 0:
-                self.n_feed_ok += 1
-                b = -1 if BANK_OWN else int(self.bank_slot[jj, v])
-                if b >= 0 and not self.bank_busy[jj, b] and self.bank_ref[jj, b] == 0 and \
-                        not self.resident[jj, victim] and not self.banded[jj, victim] and \
-                        self.bank_slot[jj, victim] < 0 and not self.bank_coming[jj, victim]:
-                    self.feed_bjobs.append((jj, victim, b))
-        elif victim >= 0:
-            self.n_feed_fail += 1
-        elif victim == -2:
-            self.band_free[jj].append(s_b)
+        self._band_ack(*self.band_pending.pop(seq), status, bupd, band_upd)
 
     def _det_land_wb(self, j: int, slot: int, bupd: list) -> None:
         for i, (jj, v, sl, ev_w, wb) in enumerate(self.wb_flight):
@@ -1941,6 +1942,51 @@ class Residency:
         elif self.rec_ring is not None:
             self.n_ring_drive += 1
 
+    def _band_ack(self, j: int, v: int, s_b: int, victim: int, r: int, status: int, bupd: list, band_upd: list) -> None:
+        """The sidecar's acknowledgement of a band entry: expert v of layer j into slot s_b, posted against `victim` (a
+        member it replaces: a feed), -1 (a promoted member's slot: a band swap) or -2 (a free slot: a hand-feed); r: its
+        record ring row or -1. Status 1: v joins the band map. 2 (its record does not fit the band's scale code) or 3 (the
+        entry failed, a read error say): v stays out of the map, as the slot does (its victim left the map before the
+        post, and the sidecar may have written part of it), and the slot goes to the layer's free list, which the next
+        feed fills first (K31_HAND_FEED's pass, which runs for these slots without it too). Until 12-14 a feed's or a
+        swap's slot was lost here: in window D3W's B48 arm read errors took ~8,800 of each station's 10,204 band slots
+        and the band served 2.6% of the picks instead of 17%. An expert has at most one entry out at a time (band_coming:
+        set by the feeds and, since 12-14, by the band swaps, which K31_HAND_FEED=0 uses): a second one would take a
+        second slot of which one is lost at the acks, and K31_RES_DET keys its landing by (layer, expert)."""
+        if r >= 0:
+            self.ring_free.append(r)
+        self.band_coming[j, v] = False
+        if status == 1:
+            self.band_slot[j, v] = s_b
+            self.banded[j, v] = True
+            band_upd.append((j, v, s_b))
+            self.n_bswap_ok += 1
+            if BANK_OWN:                                 # its record stays, out of the device's map
+                bupd.append((j, v, -1))
+            if victim == -2:                             # hand-feed: the entrant's bank record is free for refills
+                self.n_handfeed_ok += 1
+                b = -1 if BANK_OWN else int(self.bank_slot[j, v])
+                if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0:
+                    self.bank_slot[j, v] = -1
+                    self.bank_owner[j, b] = -1
+                    bupd.append((j, v, -1))
+            if victim >= 0:
+                self.n_feed_ok += 1                      # (K31_BANK_OWN: the victim has a record of its own)
+                b = -1 if BANK_OWN else int(self.bank_slot[j, v])   # the entrant's bank record is redundant now: the victim's
+                if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0 and \
+                        not self.resident[j, victim] and not self.banded[j, victim] and \
+                        self.bank_slot[j, victim] < 0 and not self.bank_coming[j, victim]:
+                    self.feed_bjobs.append((j, victim, b))
+            return
+        self.band_free[j].append(s_b)
+        self.n_band_back += 1
+        if status == 2:
+            self.n_band_unfit += 1
+        else:
+            self.n_band_err += 1
+        if victim >= 0:
+            self.n_feed_fail += 1
+
     def _ring_copy(self, j: int, b: int, r: int) -> None:
         np.copyto(self.rec_ring[r], self.st[j].bank_cpu[b].numpy())
 
@@ -1954,7 +2000,8 @@ class Residency:
         row, no band slot and no entry in flight, against the weakest-scored band member, if it scores BAND_FEED_MARGIN
         times more. The victim is unmapped now; the entry waits in band_wait for this tick's map-write event."""
         room = BAND_SWAP_FLIGHT - self._band_busy()
-        if HAND_FEED and room > 0:                  # free slots first: the layer's best bank candidate, no victim
+        if room > 0 and (HAND_FEED or any(self.band_free)):   # free slots first: the layer's best bank candidate, no
+            # victim (without K31_HAND_FEED the free slots are those of entries not entered: _band_ack)
             fl = np.array([j for j in range(len(self.band_free)) if self.band_free[j] and self.band_ok[j]], dtype=np.int64)
             if fl.size:
                 S = scores[fl]
@@ -2154,6 +2201,9 @@ class Residency:
                     f"{len(self.plan_wait)} waiting for a victim's row or a buffer "
                     f"({self.n_plan_wait} waits), {self.n_plan_net} undone before their read, {self.n_plan_drop} dropped; "
                     f"hash {pl.last_hash:016x}")
+            if getattr(pl, "price", None) is not None:              # K31_RES_PROMPT_PRICE: decisions since the start
+                msg += (f", prompt decisions {pl.n_prompt}: {pl.n_price} by price, {pl.n_last} a prompt's last by rounds "
+                        f"(the hook's flag: {getattr(getattr(self, 'pend_src', None), 'n_unknown', 0)} unknown requests)")
             nsub = getattr(self, "n_sub", 0) - getattr(self, "n_sub_log", 0)
             if PROMPT_SUB > 0:                                       # K31_RES_PROMPT_SUB's sub-ticks since the last line
                 ns, nl, nsame = self.n_sub, self.n_sub_land, getattr(self, "n_sub_same", 0)
@@ -2221,6 +2271,9 @@ class Residency:
             if HAND_FEED:
                 msg += (f"; hand-feed {self.n_handfree} band slots freed by promotions, {self.n_handfeed} posted, "
                         f"{self.n_handfeed_ok} entered, {sum(len(f) for f in self.band_free)} free")
+            if self.n_band_back:
+                msg += (f"; band entries not entered: {self.n_band_back} ({self.n_band_unfit} unfit, {self.n_band_err} "
+                        f"failed), their slots back on the free list ({sum(len(f) for f in self.band_free)} free now)")
             if self.rec_ring is not None:
                 msg += (f"; record ring: {self.n_ring} entries from the bank, {self.n_ring_drive} from the drive, "
                         f"{len(self.ring_copy)} copying" + (f", {self.n_ring_err} copy errors" if self.n_ring_err else ""))

@@ -210,6 +210,17 @@ async def main():
         st4 = r.status
     check("what the lockstep cannot run is refused", (st, st2, st3, st4) == (400, 400, 404, 400) and len(A.reqs) == 25,
           (st, st2, st3, st4))
+    # the thinking effort "medium" (pi's and Hermes' default), which Kimi K3.1's chat template refuses: "high" on both
+    st, *_ = await ask(s, url, {"messages": m("effort"), "max_tokens": 5, "reasoning_effort": "medium",
+                                "chat_template_kwargs": {"thinking_effort": "medium"}})
+    got = [(e.reqs[-1][2].get("reasoning_effort"),
+            (e.reqs[-1][2].get("chat_template_kwargs") or {}).get("thinking_effort")) for e in (A, B)]
+    h = await health()
+    check("thinking effort medium: both engines get high, in both fields, and it is counted", st == 200 and
+          got == [("high", "high"), ("high", "high")] and h["counters"].get("effort_mapped") == 1, (st, got))
+    st, *_ = await ask(s, url, {"messages": m("effort low"), "max_tokens": 5, "reasoning_effort": "low"})
+    check("thinking effort low: as sent", st == 200 and A.reqs[-1][2].get("reasoning_effort") == "low" and
+          (await health())["counters"].get("effort_mapped") == 1, A.reqs[-1][2].get("reasoning_effort"))
 
     st, text, reas, fin, _ = await ask(s, url, {"messages": m("hello"), "stream": True, "max_tokens": 50})
     d = A.reqs[-1][2]

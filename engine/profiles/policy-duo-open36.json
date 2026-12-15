@@ -1,0 +1,84 @@
+{
+ "note": "policy-joint15.json with the resident caps off in layers 36-92 (layers 1-35 as joint15): such a layer reads a resident row on every rank (hit 0-15); its staged ranks, the band, its cap and the mean substitute are joint15's. For the duo (round 18D 4.1 item 3, window W2); settings only.",
+ "version": 1,
+ "env": {
+  "K31_BAND_FEED": "0.25",
+  "BAND_READAHEAD": "8"
+ },
+ "policies": {
+  "open-st00": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-0",
+   "mean": "0-15"
+  },
+  "open-st01": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-1",
+   "mean": "0-15"
+  },
+  "open-st02": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-2",
+   "mean": "0-15"
+  },
+  "open-st03": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-3",
+   "mean": "0-15"
+  },
+  "open-stnone": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "none",
+   "mean": "0-15"
+  },
+  "s0r6": {
+   "hit": "0-5",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "none",
+   "mean": "0-15"
+  },
+  "s0r8": {
+   "hit": "0-7",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "none",
+   "mean": "0-15"
+  },
+  "s1r6": {
+   "hit": "0-5",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-0",
+   "mean": "0-15"
+  },
+  "s1r8": {
+   "hit": "0-7",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-0",
+   "mean": "0-15"
+  }
+ },
+ "default": "open-st00",
+ "layers": {
+  "1-2,5-11,15-16,18-20,23": "s1r6",
+  "3-4,35": "s1r8",
+  "12,14,17,21-22,24-26,28-30,32-34": "s0r6",
+  "13,27,31": "s0r8",
+  "36-37,75,84-85,91": "open-stnone",
+  "52-54,56-59": "open-st02",
+  "55": "open-st01",
+  "92": "open-st03"
+ }
+}

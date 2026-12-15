@@ -231,7 +231,7 @@ def run_seq(seed, sizes, T_list, H, share, lanes, bufs, xside, spec, rate, forwa
             sp, self.spec = self.spec, None
             if sp is None or sp["idx"] != st.idx:
                 return {}
-            return {b: p for p, b in enumerate(sp["slots"])}
+            return {b: (p, -1) for p, b in enumerate(sp["slots"])}
         celane.Pool.claim = claim_all
 
     def stager_of(st):

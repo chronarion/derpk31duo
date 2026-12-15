@@ -38,7 +38,19 @@ marked requests are ended at once.
 Stop strings: the front takes them off its requests and sends an abort when its text shows one (a stop string found by
 an engine's API server would end the request at a different step on each station). The engines stop on token-level
 conditions alone (EOS, stop_token_ids, max_tokens), which both reach at the same forward. A request an abort command
-ends gets its last message (finish reason "abort") from the engine core, as vLLM's own aborts of every request do."""
+ends gets its last message (finish reason "abort") from the engine core, as vLLM's own aborts of every request do.
+
+A prompt step that runs no rows (the KV cache has no room for its prompt): the decodes run instead, by a second call of
+vLLM's schedule in the same step. vLLM's schedule puts what it has gathered for the worker into the output it returns
+and starts afresh (the requests that ended or were preempted since the last step, the encoder entries it evicted, the
+blocks to zero); 1.0 to 1.5 returned only the second output, so the first one's were lost: a request that ended while a
+prompt waited for room kept its slot in the model runner (when the lost slots and the running requests passed
+--max-num-seqs, the next new request stopped both engines: "No free indices"), a request preempted in that call kept its
+slot until it came back, an evicted image's encoder output stayed in GPU memory. Now the first output's content goes
+into the second by a rule for every field of vLLM's SchedulerOutput (CARRY); an output holding anything the rules cannot
+merge (a KV connector's orders, copy-on-write copies: none in the duo) goes out alone as an empty step, and the next
+call for the same forward runs the decodes. Both stations do the same. The batches are 1.5's
+(tests/test_lsadmit_drop_cpu.py)."""
 import os
 import re
 import sys
@@ -161,8 +173,10 @@ class State:
         self.between = 1 << 30                 # (a first prompt needs no decode steps before it)
         self.sched = None                      # vLLM's scheduler (its queues' lengths: state())
         self.ended = []                        # requests that abort commands ended, not yet told to their clients
-        self.n = {"prompt": 0, "decode": 0, "adds": 0, "aborts": 0, "untagged": 0, "orphans": 0, "ends": 0, "late": 0}
+        self.n = {"prompt": 0, "decode": 0, "adds": 0, "aborts": 0, "untagged": 0, "orphans": 0, "ends": 0, "late": 0,
+                  "no_room": 0, "carried": 0, "alone": 0}
         self.orphans = set()                   # requests that vLLM's API server asked to abort while in the lockstep
+        self.retry = None                      # the forward whose prompt step went out alone: its decodes come next
 
 
 def _aborted():
@@ -183,11 +197,81 @@ def ready(req) -> bool:
     return so is not None and so.grammar is not None
 
 
+# What the output of a prompt step that ran no rows holds for the model runner, by field of vLLM's SchedulerOutput
+# (vllm/v1/core/sched/output.py; tests/test_lsadmit_drop_cpu.py fails when the image's class has a field not named
+# here):
+#   union  ids the model runner lets go of (V2: finish_requests frees sorted(finished | preempted)): both sets joined
+#   first  lists the model runner applies before anything of the step runs (encoder entries freed, blocks zeroed): the
+#          first output's, then the second's
+#   last   made by each call for its own batch: the second call's
+#   empty  vLLM fills them only for requests that run, and none ran (if one is not empty, the output goes out alone)
+#   alone  a KV or encoder connector's orders, copy-on-write copies (none in the duo): never merged; an output holding
+#          any goes out alone. So does an output with a field this table does not name.
+CARRY = {
+    "finished_req_ids": "union", "preempted_req_ids": "union",
+    "free_encoder_mm_hashes": "first", "new_block_ids_to_zero": "first",
+    "scheduled_encoder_input_stats": "last", "num_spec_tokens_to_schedule": "last", "num_common_prefix_blocks": "last",
+    "skip_drafts": "last",
+    "scheduled_new_reqs": "empty", "scheduled_cached_reqs": "empty", "num_scheduled_tokens": "empty",
+    "total_num_scheduled_tokens": "empty", "scheduled_spec_decode_tokens": "empty", "scheduled_encoder_inputs": "empty",
+    "encoder_input_updates": "empty", "has_structured_output_requests": "empty",
+    "pending_structured_output_tokens": "empty", "num_invalid_spec_tokens": "empty", "has_sync_kv_loads": "empty",
+    "kv_connector_block_state": "empty",
+    "kv_cache_block_copies": "alone", "kv_connector_metadata": "alone", "aux_output_connector_metadata": "alone",
+    "ec_connector_metadata": "alone", "ec_manager_metadata": "alone",
+}
+_FIELDS: dict = {}
+
+
+def _fields(out) -> tuple:
+    t = type(out)
+    f = _FIELDS.get(t)
+    if f is None:
+        import dataclasses
+        f = _FIELDS[t] = tuple(x.name for x in dataclasses.fields(t)) if dataclasses.is_dataclass(t) else \
+            tuple(vars(out))
+    return f
+
+
+def _empty(v) -> bool:
+    if v is None or isinstance(v, bool):
+        return not v
+    if isinstance(v, int):
+        return v == 0
+    ids = getattr(v, "req_ids", None)                      # (CachedRequestData)
+    if ids is not None and not isinstance(v, (list, tuple, set, frozenset, dict)):
+        return len(ids) == 0
+    try:
+        return len(v) == 0
+    except TypeError:
+        return False
+
+
+def mergeable(out) -> bool:
+    """Whether the output of a prompt step that ran no rows can go into the decodes' output (CARRY)."""
+    return all(CARRY.get(name) in ("union", "first", "last") or _empty(getattr(out, name, None))
+               for name in _fields(out))
+
+
+def carry(first, out) -> bool:
+    """`first`'s content for the model runner into `out` (CARRY's union and first rules); whether it had any."""
+    did = False
+    for name, rule in CARRY.items():
+        v = getattr(first, name, None)
+        if rule not in ("union", "first") or _empty(v):
+            continue
+        w = getattr(out, name, None)
+        setattr(out, name, set(v) | set(w or ()) if rule == "union" else list(v) + list(w or ()))
+        did = True
+    return did
+
+
 def schedule(self, st: State, orig, a, kw):
     """Scheduler.schedule with this module's rules. `self`: vLLM's scheduler (or a model of it)."""
     st.watch(self)                             # (a broken lockstep: home, before this batch is made)
     src = st.source()
     if src is None:                            # not in the lockstep: vLLM's own batch
+        st.retry = None
         if st.orphans:                         # (marked in the lockstep: this station's own business now)
             hit = [x for x in st.orphans if x in getattr(self, "requests", {})]
             st.orphans.clear()
@@ -241,10 +325,22 @@ def schedule(self, st: State, orig, a, kw):
     w = self.waiting
     may = [r for r in w if adm.allowed(r.request_id) and ready(r)]
     kind = what(len(P), len(D), len(may), st.between)
-    out = _run(self, st, orig, a, kw, kind, run, P, D, w, may)
+    if kind == "prompt" and st.retry == f:         # this forward's prompt step went out alone (an empty step): the
+        kind = "decode"                            # decodes now, as the second call below would have run them
+        out = _run(self, st, orig, a, kw, kind, run, [], run, w, [])
+    else:
+        out = _run(self, st, orig, a, kw, kind, run, P, D, w, may)
+    st.retry = None
     if kind == "prompt" and not _tokens(out):      # no prompt rows could run (no room): the decodes instead
-        kind = "decode"
+        st.n["no_room"] += 1
+        if not mergeable(out):                     # (it goes out as it is; the next call for this forward: the decodes)
+            st.n["alone"] += 1
+            st.retry = f
+            return out
+        first, kind = out, "decode"
         out = _run(self, st, orig, a, kw, kind, list(self.running), [], list(self.running), self.waiting, [])
+        if carry(first, out):                      # (what vLLM gave the first output for the model runner)
+            st.n["carried"] += 1
     if _tokens(out):
         st.n[kind if kind in st.n else "decode"] += 1
         if kind == "prompt" or (kind == "all" and (P or may)):

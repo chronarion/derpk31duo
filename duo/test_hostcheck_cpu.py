@@ -155,6 +155,7 @@ def config(root, data):
 def hc(root, bindir, *args, page=65536, extra=None):
     env = dict(os.environ, DUO_SYSROOT=root, PATH=bindir + ":/usr/bin:/bin", DUO_PAGESIZE=str(page))
     env.pop("CONTEXT", None)
+    env.pop("SHELF_GB", None)
     env.update(extra or {})
     r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "hostcheck.py")] + list(args), env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
@@ -235,6 +236,46 @@ def main():
         w(t, "/cfg/ctx.env", "CONTEXT=1M\n")
         check(has(mem(455, "--config", cfg, "--config", os.path.join(t, "cfg/ctx.env")), "PROBLEM", "465 GiB"),
               "455 GiB with CONTEXT=1M in config.local.env: a PROBLEM")
+        # ---- the lo2 shelf (SHELF_GB, 1.6): the room beside the engine's limit, a note for auto, a PROBLEM for a size
+        # beyond it or a word; nothing without it
+        def shelf(gib, extra, *cfgs):
+            w(t, "/proc/meminfo", "MemTotal:       %d kB\n" % (gib << 20))
+            r = hc(t, bt, "quick", "--skip", "cable,gpus,direct,data", *(cfgs or ("--config", nocfg)), extra=extra)
+            return r[1], r[2]
+
+        ln, fa = shelf(494, None)
+        check(not any("shelf" in l for l in ln) and fa.get("shelf_room_gib") == "64",
+              "no SHELF_GB (1.6's default, auto) on 494 GiB: room for the full 52 GiB, no line (fact shelf_room_gib 64)")
+        ln, fa = shelf(470, None)
+        check(has(ln, "note", "on by default", "leaves 40 GiB of this station's 470 GiB", "smaller", "SHELF_GB=0")
+              and fa.get("shelf_room_gib") == "40" and not has(ln, "PROBLEM", "shelf"),
+              "no SHELF_GB on 470 GiB: a note, the shelf will be smaller (room 40 GiB)")
+        ln, fa = shelf(494, {"CONTEXT": "1M"})
+        check(not any("shelf" in l for l in ln) and "shelf_room_gib" not in fa,
+              "no SHELF_GB with CONTEXT=1M: off there by default, nothing about the shelf")
+        ln, fa = shelf(494, {"K31_PROMPT_PIECE": "16384"})
+        check(not any("shelf" in l for l in ln) and "shelf_room_gib" not in fa,
+              "no SHELF_GB with 16,384-token pieces: off there by default, nothing about the shelf")
+        ln, fa = shelf(494, {"SHELF_GB": "0"})
+        check(not any("shelf" in l for l in ln) and "shelf_room_gib" not in fa, "SHELF_GB=0: nothing about the shelf")
+        ln, fa = shelf(494, {"SHELF_GB": "auto"})
+        check(has(ln, "note", "SHELF_GB=auto", "leaves 64 GiB of this station's 494 GiB", "up to 52 GiB", "pair.env")
+              and fa.get("shelf_room_gib") == "64" and not has(ln, "PROBLEM", "shelf"),
+              "SHELF_GB=auto on 494 GiB: a note, up to 52 GiB, room 64 GiB (fact shelf_room_gib)")
+        ln, fa = shelf(494, {"SHELF_GB": "auto", "CONTEXT": "1M"})
+        check(has(ln, "PROBLEM", "SHELF_GB=auto", "not offered with CONTEXT=1M") and "shelf_room_gib" not in fa,
+              "SHELF_GB=auto with CONTEXT=1M: a PROBLEM (the engines refuse it)")
+        ln, fa = shelf(494, {"SHELF_GB": "52", "K31_PROMPT_PIECE": "16384"})
+        check(has(ln, "PROBLEM", "SHELF_GB=52", "K31_PROMPT_PIECE=16384"), "SHELF_GB=52 with 16,384-token pieces: a PROBLEM")
+        ln, _ = shelf(494, {"SHELF_GB": "52"})
+        check(not any(l.startswith("PROBLEM") and "shelf" in l for l in ln), "SHELF_GB=52 on 494 GiB: fits")
+        ln, _ = shelf(494, {"SHELF_GB": "70"})
+        check(has(ln, "PROBLEM", "SHELF_GB=70", "SHELF_GB=64 or less"), "SHELF_GB=70 on 494 GiB: a PROBLEM naming 64")
+        ln, _ = shelf(494, {"SHELF_GB": "lots"})
+        check(has(ln, "PROBLEM", "SHELF_GB=lots", "whole number"), "SHELF_GB=lots: a PROBLEM")
+        w(t, "/cfg/shelf.env", "SHELF_GB=auto\n")
+        ln, fa = shelf(494, None, "--config", cfg, "--config", os.path.join(t, "cfg/shelf.env"))
+        check(has(ln, "note", "SHELF_GB=auto") and fa.get("shelf_room_gib") == "64", "SHELF_GB=auto in config.local.env: read")
         w(t, "/proc/meminfo", "MemTotal:       518000000 kB\nMemFree:        400000000 kB\n")     # (as host() wrote it)
 
         # ---- the stock host: a warning for each difference, no PROBLEM

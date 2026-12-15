@@ -553,6 +553,58 @@ __global__ void __launch_bounds__(THREADS) merge_fast_kernel(const uint8_t* __re
   }
 }
 
+// ------------------------------------------------------------------------------------------------- merge map
+// The lo2 shelf (docs/prefill.md "The lo2 shelf"): a unit's staged records whose lo2 halves the copy lane carried too ->
+// their exact rows in one launch, merge_kernel's bytes. Record j: its hi2 record (either format: only its code bytes are
+// read) at hi0 + m.hi[j] * hi_bytes, its lo2 record (hi2-k1 layout: the low bit planes and the unlowered scale bytes) at
+// lo0 + m.lo[j] * lo_bytes, its row m.dst[j]. blockIdx.y = the record (the expand's grid); blocks along x stride over
+// its 16-byte units with four loads of each record in flight per thread (merge_fast_kernel's work), read once.
+struct MMap { uint16_t hi[128]; uint16_t lo[128]; uint16_t dst[128]; };
+__global__ void __launch_bounds__(THREADS) merge_map_kernel(const uint8_t* __restrict__ hi0, long long hi_bytes,
+    const uint8_t* __restrict__ lo0, long long lo_bytes, Dst dst, MMap m, Geo g) {
+  constexpr int U = 4;
+  const int j = blockIdx.y;
+  const uint4* hi = reinterpret_cast<const uint4*>(hi0 + (long long)m.hi[j] * hi_bytes);
+  const uint4* lo = reinterpret_cast<const uint4*>(lo0 + (long long)m.lo[j] * lo_bytes);
+  const long long row = m.dst[j];
+  const long long c13 = g.c13b, codes = g.codesb, s13 = g.s13b;
+  const long long total16 = (codes + s13 + g.s2b) >> 4, code16 = codes >> 4, step = (long long)gridDim.x * THREADS;
+  uint8_t* const d13 = dst.base[0] + row * dst.stride[0];
+  uint8_t* const d2 = dst.base[1] + row * dst.stride[1];
+  uint8_t* const ds13 = dst.base[2] + row * dst.stride[2];
+  uint8_t* const ds2 = dst.base[3] + row * dst.stride[3];
+  const int six = g.sf6, n13 = g.n[0], n2 = g.n[1], kq13 = g.kq[0], kq2 = g.kq[1];
+  for (long long i0 = (long long)blockIdx.x * THREADS + threadIdx.x; i0 < total16; i0 += U * step) {
+    uint4 h[U], l[U];
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const long long i = i0 + u * step;
+      if (i < total16) l[u] = __ldcs(lo + i);
+      if (i < code16) h[u] = __ldcs(hi + i);
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const long long i = i0 + u * step, off = i * 16;
+      if (i < code16) {
+        const uint2 a = nib2(h[u].x, l[u].x), b = nib2(h[u].y, l[u].y), c = nib2(h[u].z, l[u].z), d = nib2(h[u].w, l[u].w);
+        uint4* o = reinterpret_cast<uint4*>(off < c13 ? d13 + 2 * off : d2 + 2 * (off - c13));
+        o[0] = make_uint4(a.x, a.y, b.x, b.y);
+        o[1] = make_uint4(c.x, c.y, d.x, d.y);
+      } else if (i < total16) {
+        const long long so = off - codes;
+        if (!six) {
+          *reinterpret_cast<uint4*>(so < s13 ? ds13 + so : ds2 + (so - s13)) = l[u];
+        } else {
+          const bool t = so >= s13;
+          const long long w = (t ? so - s13 : so) >> 2;
+          const int N = t ? n2 : n13, kq = (int)(w / N);
+          put16(t ? ds2 : ds13, 1, t ? kq2 : kq13, kq, (int)(w - (long long)kq * N), w, l[u]);
+        }
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------- extract
 // A native row -> its hi2 record: the top two bits of every nibble, and the scale bytes lowered by one (zero stays
 // zero), as hi2-k1 bytes or hi2-k2 units (the canonical encoder of recfmt.py: a row's base is its lowest byte, or for
@@ -876,6 +928,31 @@ void merge_fast(int64_t hi, int64_t lo, std::vector<int64_t> bases, std::vector<
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// the lo2 shelf: n records' exact rows from their hi2 and lo2 records (merge_map_kernel); his / los: the records' slots
+// in the two scratch areas, rows: their rows
+void merge_map(int64_t hi, int64_t hi_bytes, int64_t lo, int64_t lo_bytes, std::vector<int64_t> his,
+               std::vector<int64_t> los, std::vector<int64_t> rows, std::vector<int64_t> bases,
+               std::vector<int64_t> strides, std::vector<int64_t> geo, int64_t blocks) {
+  const int64_t n = (int64_t)rows.size();
+  if (n <= 0) return;
+  TORCH_CHECK(n <= 128 && (int64_t)his.size() == n && (int64_t)los.size() == n,
+              "at most 128 records per launch, each with a hi2 slot, a lo2 slot and a row");
+  TORCH_CHECK(hi %% 16 == 0 && lo %% 16 == 0 && hi_bytes %% 16 == 0 && lo_bytes %% 16 == 0, "16-byte aligned records");
+  TORCH_CHECK(strides.size() == 4, "the rows' pitches");
+  MMap m;
+  for (int64_t i = 0; i < n; i++) {
+    TORCH_CHECK(his[i] >= 0 && his[i] < 65536 && los[i] >= 0 && los[i] < 65536 && rows[i] >= 0 && rows[i] < 65536,
+                "map entry");
+    m.hi[i] = (uint16_t)his[i]; m.lo[i] = (uint16_t)los[i]; m.dst[i] = (uint16_t)rows[i];
+  }
+  for (int64_t i = n; i < 128; i++) { m.hi[i] = 0; m.lo[i] = 0; m.dst[i] = 0; }
+  const int64_t bx = std::max<int64_t>(1, (blocks + n - 1) / n);
+  merge_map_kernel<<<dim3((unsigned)bx, (unsigned)n), THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint8_t*>(hi), (long long)hi_bytes, reinterpret_cast<const uint8_t*>(lo), (long long)lo_bytes,
+      dst_of(bases, strides), m, geo_of(geo));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void extract(int64_t out, std::vector<int64_t> bases, std::vector<int64_t> geo, int64_t rec_bytes, int64_t blocks) {
   TORCH_CHECK(geo.size() == 12 && geo[4] == KQ13 && geo[5] == KQ2, "this build encodes scale units of other K groups");
   extract_kernel<<<(int)blocks, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
@@ -885,7 +962,7 @@ void extract(int64_t out, std::vector<int64_t> bases, std::vector<int64_t> geo, 
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage", &stage); m.def("stage_many", &stage_many); m.def("expand", &expand); m.def("merge", &merge); m.def("extract", &extract);
-  m.def("merge_fast", &merge_fast);
+  m.def("merge_fast", &merge_fast); m.def("merge_map", &merge_map);
 }
 """
 _MOD = []
@@ -1044,6 +1121,16 @@ def merge(hi_ptr: int, lo_ptr: int, mod, row: int, layout: dict, blocks: int = 3
     bases, six = _row(mod, row)
     m = _module()
     (m.merge_fast if MERGE_FAST else m.merge)(hi_ptr, lo_ptr, bases, geo(layout, False, six), blocks)
+
+
+def merge_map(hi_ptr: int, hi_bytes: int, lo_ptr: int, lo_bytes: int, his: list, los: list, dst_rows: list, mod,
+              layout: dict, blocks: int) -> None:
+    """The lo2 shelf's bulk merge: up to 128 records in one launch, record j's hi2 record (either format) at hi_ptr +
+    his[j] x hi_bytes and its lo2 record at lo_ptr + los[j] x lo_bytes (device memory: the copy lane's scratch) -> the
+    exact native row dst_rows[j] (merge's bytes); `blocks` in all, as the expand takes them (K31_PROMPT_CELANE_XBLOCKS)."""
+    b, p, six = rows(mod)
+    _module().merge_map(hi_ptr, hi_bytes, lo_ptr, lo_bytes, list(his), list(los), list(dst_rows), b, p,
+                        geo(layout, False, six), blocks)
 
 
 def extract_hi2(mod, row: int, layout: dict, out: torch.Tensor, blocks: int = 152) -> None:

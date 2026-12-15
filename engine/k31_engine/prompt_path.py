@@ -158,8 +158,8 @@ def noband(T: int, resv) -> bool:
 
 
 def _static(st, T: int, resv, dev, nb: bool = False):
-    """K31_PROMPT_STATIC: (the copy-engine lane, the bank slots in staging order, each expert's place in it), or None:
-    this chunk takes plan_rounds."""
+    """K31_PROMPT_STATIC: (the copy-engine lane, the bank slots in staging order, each expert's place in it, the lo2
+    shelf's choice {bank slot: shelf slot} or {}), or None: this chunk takes plan_rounds."""
     if not flags.on("K31_PROMPT_STATIC") or T < flags.num("K31_PROMPT_STATIC_ROWS", 2048) or not flags.on("K31_PROMPT_SPEC") \
             or flags.on("K31_PROMPT_AHEAD") or flags.num("K31_PROMPT_CELANE", 0.0) < 1.0 or pprof.tiers_on() \
             or flags.get("K31_PROMPT_BANK", "all") != "all" or flags.num("K31_PROMPT_RANKS", K) < K:
@@ -169,7 +169,7 @@ def _static(st, T: int, resv, dev, nb: bool = False):
     if lane is None:
         return None
     celane.set_mode(lane, True)
-    o = lane.pool.order(st, resv, nb)
+    o = lane.pool.order(st, resv, nb, with_lo=True)
     return None if o is None else (lane, *o)
 
 
@@ -307,9 +307,9 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
         use_band = keep > 0.0                                        # but for the slots K31_PROMPT_BAND_KEEP keeps)
         bmap = celane.kept_map(st.band_map, keep) if use_band else None
     nb = nb and static is not None
-    kept = place = nat = by_round = slot = None
+    kept = place = nat = by_round = slot = lo = None
     if static is not None:
-        lane, kept_h, places = static
+        lane, kept_h, places, lo = static                            # (lo: the lo2 shelf's records, shelf.py)
         n_kept = len(kept_h)
         by_round, cut_rows, slot = plan_static(topk_ids, st.row_map, bmap, places,
                                                max(1, -(-n_kept // STAGE_ROWS)))
@@ -355,7 +355,7 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
         celane.set_mode(lane, spec)
         if spec:                                         # the scratch as a pool with copies ahead of the plan
             y = celane.rounds_pool(orig, mod, st, hidden_states, topk_weights, shared_experts, kept, kept_h, place,
-                                   nat, n_kept, topk_ids.dtype, lane, resv=resv, by_round=by_round)
+                                   nat, n_kept, topk_ids.dtype, lane, resv=resv, by_round=by_round, lo=lo)
             # the next layer's first units ahead of its plan (before a late tick: the copies start as slots free
             # up; what the tick changes in the bank is caught at the claim). Only when this forward has enough rows
             # to pick most of a layer's records (K31_PROMPT_SPEC_ROWS, default 256): a short forward needs a third

@@ -93,6 +93,7 @@ repeats the quick ones (files only, well under a second) at the top of its log (
 | the same vLLM image on both | `PROBLEM` | `docker pull vllm/vllm-openai:kimi-k31` on both |
 | the clock synchronized, and the two clocks within a second | `warn`: the logs do not line up | `sudo timedatectl set-ntp true` |
 | 450 GiB of memory (465 with `CONTEXT=1M`) | `PROBLEM` under it | |
+| room for the shelf (since 1.6): 52 GiB beside the engine's memory limit | `note` under it: a smaller shelf, long prompts less close; `PROBLEM` for a `SHELF_GB` given with `CONTEXT=1M` or 16,384-token pieces | free memory, or `SHELF_GB=0` ([CPU memory](#cpu-memory-and-the-shelf)) |
 | the model files of `config.env`; the record store's 92 layers; the files of `MANIFEST.sha256` | `PROBLEM` if missing | download again: it fetches only what is missing |
 | a record store that holds only part of the experts (its other records are holes) | `note`: that station serves together, not alone; `PROBLEM` if `ALONE` lets it go on alone | `ALONE` in `pair.env`: the check says which value fits |
 | the model drive's read speed (2 seconds of reads, skipped while an engine runs) | `warn` under 3 GB/s, `note` under 6: experts arrive late, slower and less close | a local Gen5 NVMe drive, nothing else using it |
@@ -136,18 +137,26 @@ curl -s http://127.0.0.1:8113/v1/chat/completions -H 'Content-Type: application/
 The service fetches a linked image itself (once, for both stations); a link it cannot fetch is answered with HTTP 400.
 An image can also come inline, as a `data:image/png;base64,...` URL.
 
+## Thinking effort
+
+`reasoning_effort` takes `none` (no thinking), `low`, `high` and `max`. `medium`, which agent tools such as pi and
+Hermes Agent send by default, is served as `high` (the model's chat template has no `medium`); `/duo/health` counts such
+requests (`effort_mapped`).
+
 ## GPU memory
 
-At rest each station's GB300 has about 13.5 GiB free (1.4: 15.2; 1.3: 10.8): the model, the keys and values (a fixed
-amount, set at the start), the vision tower, the places where experts being read in land and, since 1.5, room for its
-larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt take the rest. Since 1.4 the
-keys and values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a station, set
-aside in under a second at the start). Reading a long prompt takes working memory for a few seconds and gives it back
+At rest each station's GB300 has about 10.7 GiB free (1.5: 13.5; 1.4: 15.2; 1.3: 10.8): the model, the keys and values
+(a fixed amount, set at the start), the vision tower, the places where experts being read in land and, since 1.5, room
+for its larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt take the rest, and since
+1.6 the shelf keeps 2.2 GiB of it from the first long prompt on ([below](#cpu-memory-and-the-shelf)). Since 1.4 the keys
+and values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a station, set aside
+in under a second at the start). Reading a long prompt takes working memory for a few seconds and gives it back
 afterwards, and 1.5 takes 1 to 3 GiB more of it than 1.4: a joined last piece is larger, the step that picks what the
 attention looks at has more working memory, and the shared rows need room. One prompt at a time, side by side on
-2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against 10.2 with 1.4.1's settings. Measured on
-2026-12-12 with 1.4 and images on (not again with 1.5), the least free memory on either station while several prompts
-were read at once was:
+2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against 10.2 with 1.4.1's settings. With 1.6, side
+by side on 2026-12-15, 4.6 to 5.1 GiB stayed free at the lowest station (two starts), against 8.2 with 1.5's settings;
+about 2 GiB of the difference is the shelf's, which `SHELF_GB=0` gives back. Measured on 2026-12-12 with 1.4 and images
+on (not again with 1.5 or 1.6), the least free memory on either station while several prompts were read at once was:
 
 | at once | 1.4 | 1.3 |
 |---|---|---|
@@ -161,14 +170,33 @@ free, 8 large images (4000x3000, about 15,500 tokens each) at once peaked within
 length, and 8 small images left 6.9 GiB free. With `VISION=0` the keys and values get their 2 GiB back and the vision
 tower's 0.83 GiB is not loaded, so about 1.2 GiB less stays free (from the start's memory; not measured at the peak).
 
+## CPU memory and the shelf
+
+Since 1.6 each station keeps the two low bits of its own experts that only CPU memory holds, in the layers where a 2-bit
+copy costs the most, so that the pieces of a long prompt read those experts as the official model has them
+(`SHELF_GB=auto`, the lo2 shelf). The engine sizes it once its start is over, to what the host then has while 20 GiB
+stay available, up to 52 GiB (layers 72-92 first, then from 48 on), and its memory limit grows by as much. On the
+release panel's stations each shelf held 52.0 GiB, and 40 to 44 GiB of CPU memory stayed available after the start. A
+host with less memory gets a smaller shelf of whole layers, from 72 on: `./duo.sh check` says so beforehand, and the
+engine's log at the start (`lo2 shelf: ... GiB of 52`); long prompts then gain less closeness. `./duo.sh up` ends with
+each station's shelf line. `SHELF_GB=0` turns it off; `SHELF_GB=N` asks for exactly N GiB, and the start stops with a
+plain line if that does not fit. With `CONTEXT=1M` and with 16,384-token pieces the shelf is off (a line at the start
+says so), and a `SHELF_GB` given there is refused. Inside 1.6, measured on 2026-12-15 with its copies off in one start
+each, it buys little: without it the 32K prompts' first tokens came 1.4% later and their pieces took 3.6% longer (at
+128K no difference), and the long texts' KLD moved within run-to-run noise (0.0272 with it, 0.0276 without). It costs
+2.2 GiB of GPU memory, a scratch of 258 records (2,286 MiB) for the halves a piece carries, made at the first piece that
+carries any and kept from then on, and the pinned CPU memory above. It stays on by default, as measured; `SHELF_GB=0`
+gives both back.
+
 ## Long conversations
 
 With `CONTEXT=1M` each engine keeps the keys and values of the small model that guesses words ahead in pinned CPU memory
 in 16 bits, as 1.3 did: 24 GiB a station (26 GiB with `KV_FORMAT=fp8i4`; 12 GiB with `KV_DRAFT=fp8`), set aside in about
-a second at the start, and the engine's memory limit is 445 GiB (447), against the default's 430. On 2026-12-12 each
-station still had 72 to 74 GiB of CPU memory available after the start, and a start took 12 minutes (11 without). GPU
-memory with 1.5: 8.8 GiB free at rest, at least 2.2 GiB while a prompt of a million tokens is read (1.4.1: 9.4 and
-3.6; side by side on 2026-12-13). 1.5's joined last pieces are refused with `CONTEXT=1M`: they would not fit.
+a second at the start, and the engine's memory limit is 445 GiB (447), against the default's 430 and its shelf's up to
+52 GiB (off with `CONTEXT=1M`). On 2026-12-12 each station still had 72 to 74 GiB of CPU memory available after the
+start, and a start took 12 minutes (11 without). GPU memory with 1.5: 8.8 GiB free at rest, at least 2.2 GiB while a
+prompt of a million tokens is read (1.4.1: 9.4 and 3.6; side by side on 2026-12-13). 1.5's joined last pieces are
+refused with `CONTEXT=1M`: they would not fit.
 
 A station that goes on alone reads the conversations under way again. For a long one that takes minutes:
 `K31_DUO_FAILOVER_KEEP=N` (N > 0) has it start from its own cache, less each conversation's last N blocks of 16,384
@@ -239,10 +267,15 @@ A station goes on alone only if its own record store holds every expert. If one 
 | `inputs unlike` above 0 | the stations compute differently: different model files, images or builds | `./duo.sh sync`, the same vLLM image on both, compare the files' sizes |
 | after one station went on alone and the two joined again, `left the lockstep` keeps growing and the service's log says `the sampling head's exchange failed` | before 1.4.1: the stations' message slots for the sampling head out of step after joining again | upgrade to 1.4.1; until then `./duo.sh restart` |
 | slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
-| `./duo.sh up` stops at once, and the lines it shows name a `K31_...` setting that "needs" something or "is not offered" | a combination 1.5 does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=dsa`) on one cable; with `CONTEXT=1M` a joined last piece, 16,384-token pieces or more promotions; 16,384-token pieces with more promotions or with `K31_RES_PROMPT_NOW=0` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
+| `./duo.sh up` stops at once, and the lines it shows name a setting that "needs" something or "is not offered" | a combination this release does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=dsa`) on one cable; with `CONTEXT=1M` a joined last piece, 16,384-token pieces, more promotions or a `SHELF_GB`; 16,384-token pieces with more promotions, with `K31_RES_PROMPT_NOW=0` or with a `SHELF_GB` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
 | an engine stops at its start: `K31_LS: the peer's configuration ... is not this station's`, or `the peer's rows region ... is not this station's` | the two engines run different settings or versions: a `K31_...` line in one station's `config.local.env`, or one station not yet updated | `./duo.sh sync`; give engine settings in the environment of `./duo.sh up`, which passes them to both |
-| an engine stops while reading a long prompt, its log says `CUDA out of memory` | another program holds GPU memory: since 1.5 a prompt takes 1 to 3 GiB more while it is read, and with `CONTEXT=1M` only about 2 GiB stay free at a million tokens | stop the other program; `K31_PROMPT_JOIN=0 K31_INDEXER_LOGITS_MB=512 ./duo.sh up` gives back most of the difference |
+| an engine stops while reading a long prompt, its log says `CUDA out of memory` | another program holds GPU memory: since 1.5 a prompt takes 1 to 3 GiB more while it is read and 1.6 another 3 to 3.6 (about 2 of them the shelf's), and with `CONTEXT=1M` only about 2 GiB stay free at a million tokens | stop the other program; `SHELF_GB=0 K31_PROMPT_JOIN=0 K31_INDEXER_LOGITS_MB=512 ./duo.sh up` gives back most of the difference |
 | prompts read slower than the README says | one cable: the rows split of 1.5 needs a second one | [a second cable](#a-second-cable) |
+| the engine's log says `lo2 shelf: ... GiB of 52` or `none of 52 GiB fits` | too little CPU memory was available at the start for the whole shelf: another program, or a host under 512 GB | free CPU memory and start again, or `SHELF_GB=0` ([CPU memory](#cpu-memory-and-the-shelf)) |
+| an engine stops at its start: `K31_SHELF: the lo2 shelf (SHELF_GB=...) does not fit in host memory now` | `SHELF_GB` asks for more than the host has available | the line names a size that fits; `SHELF_GB=auto` sizes it to the host |
+| `./duo.sh up` stops: `KV_HOST_GB=...: a KV store in CPU memory is not available with two stations yet` | `KV_HOST_GB` set in the environment (derpk31pro's setting) | leave it unset |
+| both engines stop with `No free indices` | before 1.6: conversations that ended while a prompt waited for room in the cache kept their places | upgrade to 1.6; until then `./duo.sh restart` |
+| requests with `reasoning_effort` `medium` fail with HTTP 500 | before 1.6: the model takes `low`, `high` and `max` only | upgrade to 1.6, or send `high` |
 
 Where the logs are: `./duo.sh logs ...` while it runs; `state/logs/` on each station afterwards.
 

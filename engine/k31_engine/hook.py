@@ -3034,6 +3034,7 @@ def _patch_runner(module) -> None:
 
     rewarm = os.environ.get("K31_REWARM", "0") == "1" and RING > 0 and DEFER
     eager = [False]
+    _PEND = [None]                                               # K31_RES_PROMPT_PRICE (plast.PromptEnds)
 
     def _prompt_step(so) -> bool:
         """A request of this step brings more rows than a verify block: the end of a prompt, if it is short."""
@@ -3090,6 +3091,12 @@ def _patch_runner(module) -> None:
             _SPLIT["decode"] = bool(per) and ntok <= SPLIT_MAX and max(per) <= _SPLIT["P"]
         if _ROWS[0]:                                             # K31_PROMPT_ROWS_SPLIT: this forward's decisions
             _ROWS[0].new_forward()                               # are made afresh (prows.py)
+        if _RES and _RESP.PRICE_FILE and forward:                # K31_RES_PROMPT_PRICE: whether this forward leaves
+            if _PEND[0] is None:                                 # fewer than K31_RES_PROMPT_ROWS rows of its prompt
+                from . import plast                              # (the plan's last decision of a prompt keeps the
+                _PEND[0] = plast.PromptEnds(_RESP.PROMPT_PLAN[0])   # rounds; plast.py), from the scheduler's output
+                _RES[0].pend_src = _PEND[0]                      # (its counts in the residency's line)
+            _RES[0].prompt_last = _PEND[0].update(so)
         _IN_EXEC[0] = True                                       # the prompt path may tick the residency (serving
         try:                                                     # steps only: never the start-up's profile run,
             out = orig_exec(self, *args, **kwargs)               # whose promotions would land during graph capture)
@@ -4205,6 +4212,19 @@ def _warm_sizes(worker) -> None:
     _LOG(f"K31_WARM_SIZES: {len(done)} dummy prompt forwards in {time.time() - t0:.1f} s ({', '.join(done)})")
 
 
+def _shelf_fill() -> None:
+    """K31_SHELF=1 (shelf.py): the lo2 shelf, filled once vLLM's start-up is over (the KV cache, the drafter's pinned keys
+    and values and the CUDA graphs are in place, so the host's available memory is what serving will have)."""
+    from . import shelf
+    if not shelf.ON:
+        return
+    if MODE != "staged" or not LAYERS:
+        _LOG("K31_SHELF: the lo2 shelf needs the staged mode (K31_MODE=staged): left off")
+        return
+    layout = next(iter(LAYERS.values())).layout
+    shelf.start(LAYERS, layout, HI2, selfcheck=SELFCHECK)
+
+
 def _patch_worker(module) -> None:
     """The residency starts ticking when the worker's start-up (profile run, kernel warm-up steps, graph capture; or
     the eager path) is over: residency.start_serving, also when start-up fails part-way."""
@@ -4217,6 +4237,7 @@ def _patch_worker(module) -> None:
         try:
             out = f(self, *a, **kw)
             _warm_sizes(self)                                        # K31_WARM_SIZES (local, before serving)
+            _shelf_fill()                                            # K31_SHELF (shelf.py), before serving
             return out
         finally:
             if _RES:

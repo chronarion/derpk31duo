@@ -13,7 +13,7 @@ REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile for the variables in this list (snapshot
 # before sourcing, re-applied after); any other variable that config.env or the profile sets beats the environment
 # (`k31.sh port` prints where a server would listen)
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|PORT|HOST|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|CAPTURE_SIZES|ALLOC_CONF|HI2_DIR|KV_HOST_GB|SHELF_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 [ -f "$REPO/config.local.env" ] && . "$REPO/config.local.env"     # (one station's own settings, after the shared ones)
 PROFILE=${2:-default}
@@ -242,6 +242,7 @@ if [ -n "${KV_BYTES:-}" ] && { [ "${CONTEXT:-}" = 1M ] || [ "${CONTEXT:-}" = 1m 
 fi
 log() { echo "[k31 $(date +%T)] $*"; }
 [ -n "${CONTEXT_NOTE:-}" ] && [ "${1:-}" = up ] && log "$CONTEXT_NOTE"
+[ -n "${PRICE_NOTE:-}" ] && [ "${1:-}" = up ] && log "$PRICE_NOTE"      # (duo.env: the price order off by default)
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
 # read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
@@ -507,6 +508,61 @@ up() {
         log "KV store in host memory: KV_HOST_GB=$KV_HOST_GB (no memory limit for the engine)"
       fi ;;
   esac
+  # SHELF_GB (derpk31duo 1.6; k31_engine/shelf.py, docs/prefill.md "The lo2 shelf"): the second halves (lo2 records) of
+  # the station's bank-only experts in layers 72-83, 84-92 and 48-59, then 60-71, pinned in host memory, so that prompt
+  # pieces read those experts exact. auto: sized once vLLM's start-up is over to the most that leaves 20 GiB of host
+  # memory available (K31_SHELF_RESERVE_GB) and fits the engine's memory limit, up to 52 GiB (K31_SHELF_AUTO_GB: the
+  # first three blocks hold 51.6 GiB on a duo station; all four would take 73, not measured); N: exactly N GiB (the
+  # start stops with a plain message if it does not fit); 0 or unset: off. The duo's profile sets auto when SHELF_GB is
+  # not given, but for CONTEXT=1M and 16,384-row pieces (off there, with SHELF_NOTE's line). The engine's memory limit
+  # grows by the shelf's size, and never past the host's memory.
+  unset K31_SHELF K31_SHELF_GB K31_SHELF_AUTO
+  _eng=0; [ -n "$ENGINE_MEM" ] && _eng=$(mem_bytes "$ENGINE_MEM")
+  [ -n "${SHELF_NOTE:-}" ] && log "$SHELF_NOTE"
+  _sh=${SHELF_GB:-0}
+  case "$_sh" in
+    0) ;;
+    auto)
+      _cap=${K31_SHELF_AUTO_GB:-52}
+      [[ "$_cap" =~ ^[0-9]+$ ]] || { log "K31_SHELF_AUTO_GB=$_cap: a whole number of GiB"; return 1; }
+      if [ $_eng -gt 0 ] && [ $_total -gt 0 ]; then
+        _room=$(( (_total - _eng) >> 30 )); [ $_room -lt 0 ] && _room=0
+        [ $_room -lt $_cap ] && _cap=$_room
+      fi
+      if [ $_cap -lt 1 ]; then
+        log "lo2 shelf: off. The engine's memory limit ($ENGINE_MEM) leaves no room for it in this host's $((_total >> 30)) GiB. SHELF_GB=N sets a size."
+      else
+        export K31_SHELF=1 K31_SHELF_GB=$_cap K31_SHELF_AUTO=1
+        _ml=""
+        if [ $_eng -gt 0 ]; then
+          _new=$(( _eng + (_cap << 30) ))
+          _ml="; the engine's memory limit $ENGINE_MEM + $_cap GiB"
+          if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
+          _ml="$_ml = $ENGINE_MEM"
+        fi
+        log "lo2 shelf: automatic, up to $_cap GiB (sized once the start-up is over)$_ml"
+      fi ;;
+    *[!0-9]*) log "SHELF_GB=$SHELF_GB: a whole number of GiB, auto (sized to the host) or 0 (off)"; return 1 ;;
+    *)
+      _sg=$((10#$_sh))
+      export K31_SHELF=1 K31_SHELF_GB=$_sg K31_SHELF_AUTO=0
+      if [ $_eng -gt 0 ]; then
+        _new=$(( _eng + (_sg << 30) ))
+        if [ $_total -gt 0 ] && [ $_new -gt $_total ]; then
+          _fit=$(( (_total - _eng) >> 30 ))
+          log "SHELF_GB=$_sg does not fit: the engine's memory limit would become $((_new >> 30)) GiB ($ENGINE_MEM + $_sg GiB), more than this host's $((_total >> 30)) GiB; $([ $_fit -gt 0 ] && echo "SHELF_GB=$_fit or less fits beside it" || echo "there is no room for it: SHELF_GB=0"), or SHELF_GB=auto sizes it to the host."
+          return 1
+        fi
+        log "lo2 shelf: SHELF_GB=$_sg; the engine's memory limit $ENGINE_MEM + $_sg GiB = $((_new >> 30))g"
+        if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
+      else
+        if [ $_total -gt 0 ] && [ $(( (_sg + 20) << 30 )) -gt $_total ]; then
+          log "SHELF_GB=$_sg does not fit in this host's $((_total >> 30)) GiB with 20 GiB to spare; SHELF_GB=0 turns it off."
+          return 1
+        fi
+        log "lo2 shelf: SHELF_GB=$_sg (no memory limit for the engine)"
+      fi ;;
+  esac
   band_up || { log "the band sidecar did not start"; return 1; }
   # K31_LOAD_STRATEGY=prefetch (off by default): vLLM reads the checkpoint's shards into the page cache with 8 threads
   # while it loads them (vLLM does that by itself only on network file systems); for drives whose read-ahead holds
@@ -565,6 +621,12 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
       if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)
         _kvl=$(docker logs $NAME 2>&1 | grep -aE "K31_KV_HOST (KV store in host memory|the KV store in host memory is off)" | tail -1)
         [ -n "$_kvl" ] && log "${_kvl#*K31_KV_HOST }"
+      fi
+      if [ -n "${K31_SHELF:-}" ]; then       # what the lo2 shelf got (the engine's own lines)
+        _shl=$(docker logs $NAME 2>&1 | grep -aE "^K31 lo2 shelf: [0-9,]+ records" | tail -1)
+        [ -n "$_shl" ] && log "${_shl#K31 }"
+        _shl=$(docker logs $NAME 2>&1 | grep -aE "^K31 lo2 shelf: ([0-9.]+ GiB of [0-9.]+|none of [0-9.]+ GiB)" | tail -1)
+        [ -n "$_shl" ] && log "${_shl#K31 }"
       fi
       return 0
     fi

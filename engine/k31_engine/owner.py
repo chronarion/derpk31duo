@@ -178,6 +178,8 @@ def decay_table(n: int) -> np.ndarray:
 
 
 Q_MAX = 1 << 18                  # q's clamp (weights up to 4): q^2 <= 2^36, a decayed score stays under 2^43
+PRICE_MAX = 1 << 19              # a layer's price (K31_RES_PROMPT_PRICE) under 2^19: price x gain stays under 2^62
+PRICE_TAG, SHELF_TAG = 0x50524943, 0x5348454C   # (the hash's markers before the price table and the shelf)
 
 
 def q_weights(w) -> np.ndarray:
@@ -221,12 +223,23 @@ class Plan:
     now (K31_RES_PROMPT_NOW, with prompt): the station feeds a prompt tick the scores of that tick's own forward instead of
     the forward's before it (Residency._tick_det, residency.det_source): the same rule, one forward sooner. The plan cannot
     tell the two apart from its inputs, so the switch is part of the hash: two stations configured apart differ from the
-    first forward."""
+    first forward.
+    price (K31_RES_PROMPT_PRICE, with prompt): int64 [layers], each > 0 (the 2-bit error's price of a layer's
+    picks). A prompt decision then takes one order across layers instead of rounds of one swap a layer: every candidate
+    swap of every layer with credit, the layer's k-th best-scored entrant against its k-th worst-scored member (ties:
+    lower ids) while the entrant scores more, valued price[layer] x (entrant's score - victim's score); the best of
+    them up to the pending room, larger values first (ties: lower layer, then lower k), several a layer, each within
+    the layer's credit. A prompt's last decision (step(..., last=True): the forward after which fewer than prompt[0]
+    rows of a prompt are left, so the answer's rows are what that decision serves) and every period decision keep the
+    rule above. The table is part of the hash; None: as before, and the hash as before.
+    shelf (set_shelf, for the lo2 shelf): bool [2, layers, 896], experts each universe serves exactly at prompt ticks
+    without a row; a price decision does not promote them. Part of the hash when set: both stations must pass the
+    same."""
 
     UNIT = 1024
 
     def __init__(self, owners: Owners, start, promote: float, cw=None, P: int = 8, D: int = 32,
-                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None, now: bool = False):
+                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None, now: bool = False, price=None):
         self.o = owners
         n = len(owners.layers)
         self.P, self.D, self.max_pending, self.rounds, self.epoch = int(P), int(D), int(max_pending), int(rounds), epoch
@@ -234,7 +247,17 @@ class Plan:
         if self.prompt is not None and (len(self.prompt) != 4 or min(self.prompt) < 1):
             raise ValueError(f"Plan: prompt={prompt}: (rows, pending, rounds, lead), each at least 1")
         self.n_prompt = 0                                # (decisions made at a prompt tick)
+        self.n_price = self.n_last = 0                   # (of them: by price; a prompt's last, by the rule above)
         self.now = bool(now) and self.prompt is not None # (K31_RES_PROMPT_NOW: in the hash)
+        self.price = None                                # (K31_RES_PROMPT_PRICE: in the hash when set)
+        if price is not None:
+            pr = np.asarray(price, dtype=np.int64)
+            if self.prompt is None:
+                raise ValueError("Plan: a price table needs the prompt plan (K31_RES_PROMPT)")
+            if pr.shape != (n,) or (pr <= 0).any() or (pr >= PRICE_MAX).any():
+                raise ValueError(f"Plan: the price table must hold {n} integers in 1 .. {PRICE_MAX - 1}")
+            self.price = pr
+        self.shelf = None                                # (set_shelf: in the hash when set)
         cw = np.ones(n) if cw is None else np.asarray(cw, dtype=np.float64)
         # per layer and token, the credit in 1/1024 swap: rounded once, from the session's configuration
         self.inc = np.array([int(round(promote * c * self.UNIT)) for c in cw.tolist()], dtype=np.int64)
@@ -262,10 +285,11 @@ class Plan:
     def exact(self, u: int) -> np.ndarray:
         return self.members[u] | self.leaving[u]
 
-    def step(self, ntok: int, scores=None, big: bool = False) -> dict:
+    def step(self, ntok: int, scores=None, big: bool = False, last: bool = False) -> dict:
         """One tick. ntok: the tokens accepted since the last tick; scores: int64 [layers, 896] as of the tick before
-        (needed when need_scores(big)); big: the previous forward read at least prompt[0] prompt rows (K31_RES_PROMPT).
-        Returns {"landed": [(u, j, e, v)], "decided": [(u, j, e, v, landing tick)]}."""
+        (needed when need_scores(big)); big: the previous forward read at least prompt[0] prompt rows (K31_RES_PROMPT);
+        last: that forward left fewer than prompt[0] rows of its prompt (the prompt's last decision: the rule above, not
+        the price order). Returns {"landed": [(u, j, e, v)], "decided": [(u, j, e, v, landing tick)]}."""
         S = self.t
         landed = []
         if self.pending and any(p[0] <= S for p in self.pending):   # (prompt swaps may land before earlier ones)
@@ -291,9 +315,13 @@ class Plan:
                 self.on_decide(self, sc)
             cap, rounds, lead = (self.prompt[1], self.prompt[2], self.prompt[3]) if pbig else \
                 (self.max_pending, self.rounds, self.D)
+            byprice = pbig and self.price is not None and not last
             for u in (0, 1):
-                decided += self._decide(u, sc, self.tok, rounds, cap, lead)
+                decided += self._decide_price(u, sc, self.tok, cap, lead) if byprice else \
+                    self._decide(u, sc, self.tok, rounds, cap, lead)
             self.n_prompt += int(pbig)
+            self.n_price += int(byprice)
+            self.n_last += int(pbig and self.price is not None and bool(last))
             self.tok = 0
             self.last_hash = self.hash()
         self.t += 1
@@ -348,15 +376,103 @@ class Plan:
         self.n_decided[u] += len(out)
         return out
 
+    def price_candidates(self, u: int, scores: np.ndarray, room: int, shelf=None) -> list:
+        """The price decision's candidates of universe u, best first: [(value, j, k, entrant, victim)], at most `room`.
+        Layer j offers, for k = 0, 1, ...: its k-th best-scored expert that is owned, not a member, not coming, not on
+        the shelf (ties: lower id) against its k-th worst-scored member (ties: lower id), while the entrant scores more
+        and k is under the layer's credit in swaps. value = price[j] x (entrant's score - victim's score); the order is
+        value descending, then layer, then k: integer keys, the same on any host."""
+        cl = np.nonzero(self.credit[u] >= self.UNIT)[0]
+        if room <= 0 or cl.size == 0:
+            return []
+        ids = np.arange(E, dtype=np.int64)
+        vals, js, ks, es, vs = [], [], [], [], []
+        for j in cl.tolist():
+            row = np.asarray(scores[j])
+            held = self.members[u, j] | self.coming[u, j] | ~self.owned[u, j]
+            if shelf is not None:
+                held = held | shelf[u, j]
+            ent = ids[~held]
+            mem = ids[self.members[u, j]]
+            m = min(ent.size, mem.size, int(self.credit[u, j]) // self.UNIT, int(room))
+            if m <= 0:
+                continue
+            ent = ent[np.lexsort((ent, -row[ent]))][:m]          # best first, ties to the lower id
+            mem = mem[np.lexsort((mem, row[mem]))][:m]           # worst first, ties to the lower id
+            gain = row[ent] - row[mem]
+            kv = int(np.argmin(gain > 0)) if (gain <= 0).any() else m   # (gains fall with k: a prefix is positive)
+            if kv <= 0:
+                continue
+            vals.append(gain[:kv] * self.price[j] if np.issubdtype(gain.dtype, np.integer)
+                        else gain[:kv] * float(self.price[j]))
+            js.append(np.full(kv, j, dtype=np.int64))
+            ks.append(np.arange(kv, dtype=np.int64))
+            es.append(ent[:kv])
+            vs.append(mem[:kv])
+        if not vals:
+            return []
+        val, j_, k_, e_, v_ = (np.concatenate(x) for x in (vals, js, ks, es, vs))
+        order = np.lexsort((k_, j_, -val))[:int(room)]          # value descending, then layer, then k
+        return [(val[i], int(j_[i]), int(k_[i]), int(e_[i]), int(v_[i])) for i in order.tolist()]
+
+    def _decide_price(self, u: int, scores: np.ndarray, ntok: int, cap: int, lead: int) -> list:
+        """A prompt decision by price (see the class): credits as _decide's, then the best candidates across layers."""
+        inc = self.inc * int(ntok)
+        self.credit[u] = np.minimum(self.credit[u] + inc, np.maximum(self.UNIT, inc) + self.UNIT)
+        npend = sum(1 for p in self.pending if p[1] == u)
+        room = int(cap) - npend
+        cl = np.nonzero(self.credit[u] >= self.UNIT)[0]
+        if room <= 0 or cl.size == 0:                       # (as _swaps: nothing decided, the credits as they are)
+            return []
+        cands = self.price_candidates(u, scores, room, self.shelf)
+        out = []
+        for _, j, _, e, v in cands:
+            self.members[u, j, v] = False
+            self.leaving[u, j, v] = True
+            self.coming[u, j, e] = True
+            self.pending.append((self.t + lead, u, j, e, v))
+            self.credit[u, j] -= self.UNIT
+            out.append((u, j, e, v, self.t + lead))
+        offer = np.zeros(self.credit.shape[1], dtype=bool)  # (as _swaps: a layer with a swap still on offer keeps its
+        sc = np.asarray(scores)                             # credit, the others cap at one swap)
+        for j in cl.tolist():
+            held = self.members[u, j] | self.coming[u, j] | ~self.owned[u, j]
+            if self.shelf is not None:
+                held = held | self.shelf[u, j]
+            if (~held).any() and self.members[u, j].any():
+                offer[j] = sc[j][~held].max() > sc[j][self.members[u, j]].min()
+        self.credit[u][cl] = np.minimum(self.credit[u][cl], np.where(offer[cl], self.credit[u][cl], self.UNIT))
+        self.n_decided[u] += len(out)
+        return out
+
+    def set_shelf(self, mask) -> None:
+        """The lo2 shelf's hook: bool [2, layers, 896], the experts each universe serves exactly at prompt ticks without
+        a row (both stations must pass the same mask: it joins the hash). None removes it."""
+        if mask is None:
+            self.shelf = None
+        else:
+            m = np.asarray(mask, dtype=bool)
+            if m.shape != self.members.shape:
+                raise ValueError(f"Plan.set_shelf: a mask of shape {self.members.shape}")
+            self.shelf = m.copy()
+        self.last_hash = self.hash()
+
     def hash(self) -> int:
         """64-bit FNV-1a over the tick, the epoch, the session's constants (period, lead, pending cap, rounds, the credit
         rates and weights: two stations configured apart differ from the first forward), both universes' members and
-        coming sets (bit-packed), the credits and the pending list: what the trailer carries."""
+        coming sets (bit-packed), the credits and the pending list: what the trailer carries; then, when set, the price
+        table and the shelf (without them the hash is the one before they existed)."""
         pend = np.array(self.pending, dtype=np.int64).reshape(-1, 5)
         const = np.array([self.P, self.D, self.max_pending, self.rounds] + list(self.prompt or ()) +
                          ([1] if getattr(self, "now", False) else []), dtype="<i8")
+        extra = []
+        if getattr(self, "price", None) is not None:
+            extra += [np.array([PRICE_TAG], dtype="<i8"), self.price.astype("<i8")]
+        if getattr(self, "shelf", None) is not None:
+            extra += [np.array([SHELF_TAG], dtype="<i8"), np.packbits(self.shelf)]
         return fnv64(np.array([self.t, self.epoch], dtype="<i8"), const, self.inc.astype("<i8"), self.cwi.astype("<i8"),
-                     np.packbits(self.members), np.packbits(self.coming), self.credit.astype("<i8"), pend.astype("<i8"))
+                     np.packbits(self.members), np.packbits(self.coming), self.credit.astype("<i8"), pend.astype("<i8"),
+                     *extra)
 
 
 def plan_start(owners: Owners, order, slots) -> np.ndarray:

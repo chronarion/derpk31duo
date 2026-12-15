@@ -1,0 +1,52 @@
+{
+ "note": "policy-joint15.json with the resident caps off in every layer: such a layer reads a resident row on every rank (hit 0-15); its staged ranks, the band, its cap and the mean substitute are joint15's. For the duo (round 18D 4.1 item 3, window W2); settings only.",
+ "version": 1,
+ "env": {
+  "K31_BAND_FEED": "0.25",
+  "BAND_READAHEAD": "8"
+ },
+ "policies": {
+  "open-st00": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-0",
+   "mean": "0-15"
+  },
+  "open-st01": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-1",
+   "mean": "0-15"
+  },
+  "open-st02": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-2",
+   "mean": "0-15"
+  },
+  "open-st03": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "0-3",
+   "mean": "0-15"
+  },
+  "open-stnone": {
+   "hit": "0-15",
+   "band": "0-15",
+   "band_cap": 8,
+   "stage": "none",
+   "mean": "0-15"
+  }
+ },
+ "default": "open-st00",
+ "layers": {
+  "12-14,17,21-22,24-34,36-37,75,84-85,91": "open-stnone",
+  "52-54,56-59": "open-st02",
+  "55": "open-st01",
+  "92": "open-st03"
+ }
+}

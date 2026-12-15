@@ -18,7 +18,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$REPO" || exit 1
 PROFILE=${PROFILE:-duo}
 # (the environment wins over pair.env)
-_env=$(export -p | grep -E '^declare -x (OTHER|OTHER_DIR|LINK_HERE|LINK_OTHER|LINK2_HERE|LINK2_OTHER|ROLE|SERVE_HOST|SERVE_PORT|ALONE|ENGINE_PORT|SSH|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT|DUO_TEST_SKEW|DUO_IMAGE_MAX_MB|DUO_IMAGE_FETCH_S)=' || true)
+_env=$(export -p | grep -E '^declare -x (OTHER|OTHER_DIR|LINK_HERE|LINK_OTHER|LINK2_HERE|LINK2_OTHER|ROLE|SERVE_HOST|SERVE_PORT|ALONE|ENGINE_PORT|SSH|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT|SHELF_GB|DUO_TEST_SKEW|DUO_IMAGE_MAX_MB|DUO_IMAGE_FETCH_S)=' || true)
 [ -f pair.env ] && . ./pair.env
 eval "$_env"
 OTHER=${OTHER:-} OTHER_DIR=${OTHER_DIR:-derpk31duo}
@@ -31,9 +31,14 @@ ALONE=${ALONE:-both}                           # which stations may serve alone:
 ENGINE_PORT=${ENGINE_PORT:-18114}              # and the three above it: the engines' control port, two for meeting
 CTL_PORT=$((ENGINE_PORT + 1)) MEET_PORT=$((ENGINE_PORT + 2))
 NAME=derpk31duo
-# images (VISION=1 in pair.env or the environment; docs/configuration.md, "Images"), the context (CONTEXT=1M) and the
-# KV cache's formats (KV_FORMAT, KV_DRAFT; docs/long-context.md): both engines get the same settings
-for _v in VISION VISION_GB VISION_IMAGES VISION_PATCHES CONTEXT KV_FORMAT KV_DRAFT; do [ -n "${!_v:-}" ] && export "${_v?}"; done
+# images (VISION=1 in pair.env or the environment; docs/configuration.md, "Images"), the context (CONTEXT=1M), the
+# KV cache's formats (KV_FORMAT, KV_DRAFT; docs/long-context.md) and the lo2 shelf (SHELF_GB; docs/prefill.md): both
+# engines get the same settings
+for _v in VISION VISION_GB VISION_IMAGES VISION_PATCHES CONTEXT KV_FORMAT KV_DRAFT SHELF_GB; do [ -n "${!_v:-}" ] && export "${_v?}"; done
+# the engines' switches pair.env sets (K31_*): exported, so that this station's engine gets them and up passes them to
+# the other station's (a plain NAME=value in pair.env stayed in this shell: neither engine got it). Not KV_HOST_GB: no
+# KV store in CPU memory with two stations yet (duo.env refuses one from the environment)
+for _v in $(compgen -v | grep -E '^K31_[A-Z0-9_]+$'); do export "${_v?}"; done
 IMG=${IMG:-vllm/vllm-openai:kimi-k31}
 SSH=${SSH:-ssh -o BatchMode=yes -o ConnectTimeout=8}
 STATE=$REPO/state
@@ -356,7 +361,7 @@ up() {
     local fwd="" kv
     while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(K31_[A-Z0-9_]+|PROFILE|CPUS|MAX_SEQS|MAXLEN|DRAFTS|KV_BYTES)=' \
       | grep -vE '^K31_(DUO_DEV|DUO_GID|LS_DEV2|LS_GID2|LS_VSPLIT_DEV)=')     # (each station's own RDMA port: found there)
-    while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=')
+    while IFS= read -r kv; do fwd="$fwd $(printf %q "$kv")"; done < <(env | grep -E '^(VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT|SHELF_GB)=')
     # (braces: in "cd DIR && CMD &" the shell forks for the whole list, and that fork keeps the ssh session's output
     #  open until the engine's start ends; the other station's start then waited for this one, which waited for ssh)
     there "{ nohup setsid env$fwd ./duo.sh _engine up $(other_role) $LINK_OTHER $LINK_HERE $LINK2_OTHER > /dev/null 2>&1 < /dev/null & } ; sleep 1; echo started" \
@@ -385,7 +390,7 @@ up() {
   say "both engines are up; a few requests of the service's own now (the first time they compile GPU code for up to 15 minutes)"
   while [ $(( $(date +%s) - t1 )) -lt 1800 ]; do
     curl -s -m 4 "$(service_url)/duo/health" 2> /dev/null | grep -q '"ready": true' && {
-      say "ready on $(service_url) after $(( ($(date +%s) - t0) / 60 )) min"; paths; return 0; }
+      say "ready on $(service_url) after $(( ($(date +%s) - t0) / 60 )) min"; paths; shelves; return 0; }
     sleep 3
   done
   status
@@ -410,6 +415,17 @@ dd_said() {     # dd_said < ENGINE-LOG: the engine's last line on how it registe
 paths() {       # which path each engine took for its GPU memory (the engines' logs)
   say "  this station's engine:  $(docker logs $NAME 2>&1 | dd_said)"
   say "  the other station's:    $(there "docker logs $NAME 2>&1 | grep -a 'GPU memory: K31_LS_DD=' | tail -1" 2> /dev/null | dd_said)"
+}
+shelves() {     # the lo2 shelf: what each station's got (the engines' own lines; each station sizes its own)
+  if [ -z "${SHELF_GB:-}" ]; then              # (not given: on by default, but for CONTEXT=1M and 16,384-row pieces)
+    case "${CONTEXT:-}" in 1M|1m) return 0 ;; esac
+    [ "${K31_PROMPT_PIECE:-8192}" = 8192 ] || return 0
+  elif [ "$SHELF_GB" = 0 ]; then
+    return 0
+  fi
+  local re='K31 lo2 shelf: [0-9,]+ records|K31 lo2 shelf: [0-9.]+ GiB of |K31 lo2 shelf: none of |K31_SHELF: '
+  say "  lo2 shelf, this station:  $(docker logs $NAME 2>&1 | grep -aE "$re" | tail -1 | sed 's/^.*K31 //' | cut -c1-200)"
+  say "  lo2 shelf, the other one: $(there "docker logs $NAME 2>&1 | grep -aE '$re' | tail -1" 2> /dev/null | sed 's/^.*K31 //' | cut -c1-200)"
 }
 front_up() {
   local homes

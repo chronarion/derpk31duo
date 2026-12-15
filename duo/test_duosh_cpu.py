@@ -49,7 +49,7 @@ def station(top, name, tuned=True, half=False, driver="615.71.09", here=True):
         T.w(code, "/" + f, f + "\n")
     for d in ("third_party", "docs"):
         os.makedirs(os.path.join(code, d), exist_ok=True)
-    T.w(code, "/engine/k31.sh", '#!/bin/bash\nenv | grep -E "^(K31_|NAME=|BAND_SEG=|HOST=|PORT=|VISION)" | sort > "$(dirname "$0")/../k31-env.txt"\n'
+    T.w(code, "/engine/k31.sh", '#!/bin/bash\nenv | grep -E "^(K31_|NAME=|BAND_SEG=|HOST=|PORT=|VISION|KV_HOST_GB=)" | sort > "$(dirname "$0")/../k31-env.txt"\n'
         'echo "k31.sh $*"\nexit 0\n', 0o755)
     root = os.path.join(home, "host")
     T.host(root, tuned=tuned)
@@ -177,6 +177,26 @@ def main():
         rc, out = duo(ca, ra, ba, "check")
         check(rc == 0 and "KV_DRAFT differs" not in out, "check: CONTEXT=1M in pair.env reaches both stations' checks, "
               "whose default is then bf16 -> KV_DRAFT=bf16 in one config.env agrees", out)
+        T.w(ca, "/config.env", cfg_a)
+        pair_env(ca, alone="both")
+        # a K31_ setting in pair.env (a plain NAME=value there, not exported) reaches both engines; KV_HOST_GB does not (no
+        # KV store in CPU memory with two stations yet: duo.env refuses one from the environment)
+        with open(os.path.join(ca, "pair.env"), "a") as fp:
+            fp.write("K31_LS_DECODE_BETWEEN=8\nKV_HOST_GB=44\n")
+        rc, out = duo(ca, ra, ba, "_engine", "up", "A", T.A1, T.B1, T.A2)
+        env = open(os.path.join(ca, "k31-env.txt")).read() if os.path.exists(os.path.join(ca, "k31-env.txt")) else ""
+        check(rc == 0 and "K31_LS_DECODE_BETWEEN=8\n" in env, "_engine up: a K31_ setting in pair.env (a plain NAME=value, "
+              "not exported) reaches k31.sh", env)
+        check(rc == 0 and "KV_HOST_GB" not in env, "_engine up: KV_HOST_GB in pair.env stays in duo.sh (not exported)", env)
+        src = open(os.path.join(ca, "duo.sh")).read()
+        fw = re.search(r"env \| grep -E '(\^\(K31_\[A-Z0-9_\]\+\|[A-Z_|]+\)=)'", src)
+        ex = re.search(r"compgen -v \| grep -E '([^']+)'\); do export", src)
+        names = ("K31_LS_DECODE_BETWEEN", "K31_X9", "KV_HOST_GB", "HOST_RESERVE_GB", "PROFILE", "OTHER")
+        exported = [n for n in names if ex is not None and re.fullmatch(ex.group(1), n)]
+        check(fw is not None and exported == ["K31_LS_DECODE_BETWEEN", "K31_X9"]
+              and all(re.match(fw.group(1), n + "=1") for n in exported),
+              "up: pair.env's exports are its K31_ settings only, and they go to the other station's engine too",
+              f"{fw.group(1) if fw else None} / {ex.group(1) if ex else None}: {exported}")
         T.w(ca, "/config.env", cfg_a)
         pair_env(ca, alone="both")
         # an engine's start: the ports found from the addresses

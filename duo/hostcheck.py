@@ -34,6 +34,9 @@ import rdmaaddr  # noqa: E402
 
 ROOT = os.environ.get("DUO_SYSROOT", "/")
 CONTEXT = ""        # CONTEXT (1M: conversations of up to 1,048,576 tokens), from the environment or config.env (main)
+SHELF = ""          # SHELF_GB (the lo2 shelf: auto, a number of GiB, 0: off; unset: the default), from the environment
+                    # or config.env
+PIECE = ""          # K31_PROMPT_PIECE (8192, or 16384: no shelf by default), from the environment or config.env
 OUT: list = []                                  # (level, text)
 FACTS: dict = {}
 
@@ -297,6 +300,49 @@ def user_name() -> str:
         return os.environ.get("USER", str(os.getuid()))
 
 
+def check_shelf(mt: int, eng: int) -> None:
+    """SHELF_GB (the lo2 shelf, docs/prefill.md; since 1.6 auto when not given, at 262,144 tokens with 8,192-token
+    pieces, and off by default with CONTEXT=1M or 16,384-token pieces, where a size or auto is refused): k31.sh raises
+    the engine's memory limit by the shelf's size, never past the host's memory; the engine sizes an automatic shelf at
+    start-up to what the host then has beside a 20 GiB reserve (52 GiB at most). An exact size beyond the room stops the
+    start. fact shelf_room_gib: the room here."""
+    v = (SHELF or "").strip().lower()
+    big = CONTEXT.lower() == "1m"
+    wide = (PIECE or "8192").strip() != "8192"
+    if v == "0" or not mt:
+        return
+    if v == "":                                  # the default
+        if big or wide:
+            return                               # (off there)
+        v, given = "auto", False
+    else:
+        given = True
+        if big or wide:
+            say("PROBLEM", f"SHELF_GB={SHELF}: the lo2 shelf is not offered with "
+                           f"{'CONTEXT=1M' if big else 'K31_PROMPT_PIECE=' + PIECE.strip()} yet (the engines refuse to "
+                           f"start): leave SHELF_GB unset there (the shelf is then off) or set SHELF_GB=0")
+            return
+    room = max(0, mt - eng)
+    fact("shelf_room_gib", room)
+    if v == "auto" and not given:                # (the default: a line only when the host holds less than the full shelf)
+        if room < 52:
+            say("note", f"the lo2 shelf (on by default, up to 52 GiB): the engine's memory limit leaves {room} GiB of "
+                        f"this station's {mt} GiB, so its shelf will be smaller: whole layers from 72 on, as much as "
+                        f"keeps 20 GiB available; long prompts gain less closeness. SHELF_GB=0 turns it off")
+    elif v == "auto":
+        say("note", f"the lo2 shelf (SHELF_GB=auto): the engine's memory limit leaves "
+                    f"{room} GiB of this station's {mt} GiB; the engine takes up to {min(52, room)} GiB of it at "
+                    f"start-up, as much as keeps 20 GiB available (51.6 GiB holds layers 72-92 and 48-59 on a duo "
+                    f"station; less holds whole layers from 72 on). The other station sizes its own: a host with less "
+                    f"memory gets a smaller shelf. A number of GiB in pair.env (SHELF_GB=N) gives both the same")
+    elif v.isdigit():
+        if int(v) > room:
+            say("PROBLEM", f"SHELF_GB={v}: the lo2 shelf does not fit beside the engine's {eng} GB in this station's "
+                           f"{mt} GiB of memory: SHELF_GB={room} or less, or SHELF_GB=auto (sized to the host)")
+    else:
+        say("PROBLEM", f"SHELF_GB={SHELF}: a whole number of GiB, auto (sized to the host) or 0 (off)")
+
+
 def check_host() -> None:
     cmd = rd("/proc/cmdline")
     groups = ls("/sys/kernel/iommu_groups")
@@ -340,6 +386,7 @@ def check_host() -> None:
     if mt and mt < need:
         say("PROBLEM", f"{mt} GiB of memory: each engine needs about {eng} GB of host memory"
                        f"{' with CONTEXT=1M' if big else ''} and 20 GB beside it ({need} GiB)")
+    check_shelf(mt, eng)
     user = user_name()
     linger = os.path.exists(P(f"/var/lib/systemd/linger/{user}"))
     if os.getuid() >= 1000 and logind_removeipc() and not linger:
@@ -395,7 +442,7 @@ def read_config(paths: list) -> dict:
     paths = [p for p in paths if p and os.path.exists(p)]
     if not paths:
         return {}
-    keys = ("MODEL", "HI2_DIR", "DRAFT", "MEANS_DIR", "STATE", "CONTEXT")
+    keys = ("MODEL", "HI2_DIR", "DRAFT", "MEANS_DIR", "STATE", "CONTEXT", "SHELF_GB")
     script = "set -a; " + "".join(f". {shlex.quote(p)} > /dev/null 2>&1; " for p in paths) + \
         "; ".join(f'echo "{k}=${{{k}:-}}"' for k in keys)
     rc, o = run(["bash", "-c", script], timeout=5)
@@ -570,7 +617,7 @@ def check_data(configs: list, full: bool, engine_running: bool) -> None:
 
 # --------------------------------------------------------------------------------------------- main
 def main(argv) -> int:
-    global ROOT, CONTEXT
+    global ROOT, CONTEXT, SHELF, PIECE
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mode", choices=("full", "quick"))
     ap.add_argument("--link", default="")
@@ -585,8 +632,13 @@ def main(argv) -> int:
     full = a.mode == "full"
     skip = set(a.skip.split(",")) - {""}
     CONTEXT = os.environ.get("CONTEXT", "")                 # (as duo.sh exports it; else config.env's, for the host check)
-    if not CONTEXT and "host" not in skip:
-        CONTEXT = read_config(a.config or ["config.env"]).get("CONTEXT", "")
+    SHELF = os.environ.get("SHELF_GB", "")                  # (the same)
+    PIECE = os.environ.get("K31_PROMPT_PIECE", "")          # (the same: duo.sh exports pair.env's K31_*)
+    if (not CONTEXT or not SHELF or not PIECE) and "host" not in skip:
+        cf = read_config(a.config or ["config.env"])
+        CONTEXT = CONTEXT or cf.get("CONTEXT", "")
+        SHELF = SHELF or cf.get("SHELF_GB", "")
+        PIECE = PIECE or cf.get("K31_PROMPT_PIECE", "")
     steps = [("gpus", check_gpus), ("host", check_host)]
     if full:
         steps += [("docker", check_docker), ("clock", check_clock)]

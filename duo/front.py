@@ -22,6 +22,9 @@ requests, each in its own time; their receives wait longer until then: K31_DUO_W
 Served: POST /v1/chat/completions and /v1/completions (one prompt, one answer each), POST /tokenize and /detokenize,
 every GET (from one engine).
 
+Thinking effort: "medium" (pi's and Hermes Agent's default) is sent to both engines as "high" (EFFORT_MEDIUM_AS); Kimi
+K3.1's chat template takes low, high and max, and failed a "medium" request with HTTP 500.
+
 Images (engines started with VISION=1): an image a request links to (http or https) is fetched once, here, and goes to
 both engines inside the request as a data URL, so both stations read the same bytes (each fetching it could see
 different ones, or fail alone). At most DUO_IMAGE_MAX_MB (20) an image, DUO_IMAGE_FETCH_S (20) seconds to fetch it; a
@@ -48,6 +51,10 @@ HOLD_S = 60.0                # after a mismatch: how long new requests wait for 
 IMAGE_MAX = int(float(os.environ.get("DUO_IMAGE_MAX_MB", "20")) * (1 << 20))
 IMAGE_FETCH_S = float(os.environ.get("DUO_IMAGE_FETCH_S", "20"))
 TEST_SKEW = os.environ.get("DUO_TEST_SKEW", "0") == "1"
+# The thinking effort "medium" (pi's and Hermes Agent's default) goes to both engines as this. Kimi K3.1's chat template
+# (the checkpoint's encoding_k3.py) takes low, high and max; vLLM's renderer lets "medium" through and the template's
+# assertion then failed the request with HTTP 500 on both stations.
+EFFORT_MEDIUM_AS = "high"
 
 
 class Refused(RuntimeError):
@@ -181,7 +188,7 @@ class Front:
         self.eng = {"A": {}, "B": {}}          # the engines' control states, as last read
         # same / differ: requests whose two copies said the same / did not (read to their ends in the lockstep)
         self.n = {"requests": 0, "commands": 0, "aborts": 0, "stops": 0, "spliced": 0, "failed": 0, "epochs": 0,
-                  "left_lockstep": 0, "same": 0, "differ": 0}
+                  "left_lockstep": 0, "same": 0, "differ": 0, "effort_mapped": 0}
         self.log = []
         self.sess = None
 
@@ -381,6 +388,8 @@ class Front:
         why = await self.inline_images(d)
         if why:
             return error(400, why)
+        if effort(d):
+            self.n["effort_mapped"] += 1
         if TEST_SKEW and request.headers.get("X-Duo-Test-Skew"):
             d["_k31_skew"] = True
         if self.state == "START" or not self.ready and self.state == "LOCK":
@@ -580,6 +589,20 @@ class Front:
 def error(status: int, msg: str, headers=None) -> web.Response:
     return web.json_response({"error": {"message": msg, "type": "InternalError" if status >= 500 else
                                         "BadRequestError"}}, status=status, headers=headers)
+
+
+def effort(d: dict) -> bool:
+    """A request's thinking effort "medium" (reasoning_effort, or chat_template_kwargs' thinking_effort) as
+    EFFORT_MEDIUM_AS. Whether it changed the request."""
+    hit = False
+    if d.get("reasoning_effort") == "medium":
+        d["reasoning_effort"] = EFFORT_MEDIUM_AS
+        hit = True
+    k = d.get("chat_template_kwargs")
+    if isinstance(k, dict) and k.get("thinking_effort") == "medium":
+        k["thinking_effort"] = EFFORT_MEDIUM_AS
+        hit = True
+    return hit
 
 
 def refusal(d: dict):

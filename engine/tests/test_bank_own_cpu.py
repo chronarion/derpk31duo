@@ -5,9 +5,13 @@ After every tick, as the next forward would see it:
   1. every device map entry (rows, bank, band) names a place that holds that expert's weights, completely written;
   2. K31_BANK_OWN: each own expert is in the bank map exactly when it is not in the band's; nothing was extracted,
      written back or refilled; every promotion's 2-bit record came from the bank;
-  3. no map write names an expert twice (an indexed write with an entry twice is undefined).
+  3. no map write names an expert twice (an indexed write with an entry twice is undefined);
+  4. every band slot is mapped, free or held by one entry in flight, exactly once: a band entry that is not entered
+     (unfit: status 2, or failed: status 3, both simulated) gives its slot back (residency._band_ack, 12-14: before, a
+     feed's or a swap's slot was lost for good).
 The exclusive bank of one station (K31_BANK_OWN=0) runs the same checks, as a control. K31_MERGE_CPU (docs/merge-cpu.md):
-the jobs write the rows themselves, at any time from their submission on; the same checks.
+the jobs write the rows themselves, at any time from their submission on; the same checks. K31_HAND_FEED=0: promoted band
+members hand their slot to the evicted expert (band swaps, victim -1) instead of freeing it; the same checks.
   python3 tests/test_bank_own_cpu.py            (in the image, no GPU; "BANK OWN: ALL PASS")"""
 import contextlib
 import os
@@ -119,11 +123,13 @@ class Ptr:
 class Sim:
     """One station: N layers, its own half of the experts by the lockstep's owner table."""
 
-    def __init__(self, seed, own_bank, det, fail=0.0, dup_fix=True, late=0.3, cpu=False):
+    def __init__(self, seed, own_bank, det, fail=0.0, dup_fix=True, late=0.3, cpu=False, hand=True):
         self.rng = np.random.default_rng(seed)
         self.fail, self.late = fail, late
         self.bad, self.dups, self.n_extract, self.n_merge, self.n_hi_drive = [], 0, 0, 0, 0
+        self.lost = []                                          # band slots not accounted for (check 4)
         R.BANK_OWN = own_bank
+        R.HAND_FEED = hand
         R.DET = det
         R.DET_SOFT = True
         R._last = _LAST if dup_fix else (lambda u: u)
@@ -182,7 +188,8 @@ class Sim:
                   "n_handfeed", "n_handfeed_ok", "n_feed", "n_feed_ok", "n_feed_fail", "n_feed_refill", "n_feed_drop",
                   "n_bank", "n_wb", "n_wb_evict", "n_acc", "acc_seen", "eager_tokens", "ring_head", "ring_tail",
                   "n_done", "n_bytes", "n_read_err", "det_step", "det_tok", "n_tick", "tick_s", "n_done_log",
-                  "bytes_log", "job_s", "n_plan_wait", "n_plan_drop", "n_plan_net", "ring_rows"):
+                  "bytes_log", "job_s", "n_plan_wait", "n_plan_drop", "n_plan_net", "ring_rows", "n_band_back",
+                  "n_band_unfit", "n_band_err"):
             setattr(r, k, 0)
         r.cw, r.fcredit, r.bcredit, r.credit = np.ones(N), np.zeros(N), np.zeros(N), np.zeros(N)
         r.bank_flight, r.flight, r.wb_flight, r.wb_held = {}, {}, [], []
@@ -289,7 +296,7 @@ class Sim:
                 del self.cmds[s]
                 if ok:
                     self.band[j][slot] = e
-                out.append((s, 1 if ok else 2))
+                out.append((s, 1 if ok else int(self.rng.integers(2, 4))))   # not entered: unfit (2) or failed (3)
         return out
 
     def in_flight(self):
@@ -329,6 +336,13 @@ class Sim:
                     self.expect(False, f"{name} map, layer {j}: {wrong[:3]} -> {[int(m[j, e]) for e in wrong[:3]]} holding "
                                        f"{[places[j].get(int(m[j, e])) for e in wrong[:3]]}")
         r = self.r
+        for j in range(N):                                      # 4. each band slot mapped, free or in flight, once
+            held = [int(x) for x in r.band_slot[j][r.band_slot[j] >= 0]] + [int(x) for x in r.band_free[j]] + \
+                [int(w[3]) for w in r.band_wait if int(w[1]) == j] + \
+                [int(v[2]) for v in r.band_pending.values() if int(v[0]) == j] + \
+                [int(c[1][3]) for c in r.ring_copy if int(c[1][1]) == j]
+            if sorted(held) != list(range(NBAND)) and len(self.lost) < 2000:
+                self.lost.append((NOW[0], j, NBAND - len(set(held)), len(held) - len(set(held))))
         if r.bank_own:
             band, bank = self.dev["band"] >= 0, self.dev["bank"] >= 0
             self.expect(bool((bank == (self.mine & ~band)).all()), "the bank map is not the own experts outside the band")
@@ -375,10 +389,12 @@ class _Wb:
 _LAST = R._last
 
 
-def run(name, seed, own_bank, det, fail, ticks=TICKS, dup_fix=True, quiet=False, cpu=False):
+def run(name, seed, own_bank, det, fail, ticks=TICKS, dup_fix=True, quiet=False, cpu=False, hand=True):
+    if os.environ.get("T_ONLY") and os.environ["T_ONLY"] not in name:      # (T_ONLY=text: only the runs it names)
+        return None, ""
     NOW[0] = 0
     Event.lag = 0 if det else 1
-    sim = SIM[0] = Sim(seed, own_bank, det, fail, dup_fix, cpu=cpu)
+    sim = SIM[0] = Sim(seed, own_bank, det, fail, dup_fix, cpu=cpu, hand=hand)
     for _ in range(ticks):
         sim.step()
         if len(sim.bad) > 50 and not quiet:
@@ -386,15 +402,21 @@ def run(name, seed, own_bank, det, fail, ticks=TICKS, dup_fix=True, quiet=False,
     r = sim.r
     d = (f"({NOW[0]} ticks: {sim.n_row if cpu else sim.n_merge} promotions, {r.n_handfeed_ok} + {r.n_feed_ok} band entries, {sim.n_extract} extracts, "
          f"{r.n_bank} refills, {sim.n_hi_drive} 2-bit halves from the drive, {r.n_read_err} failed reads, {sim.dups} "
-         f"entries twice in a map write)")
+         f"entries twice in a map write, {r.n_band_back} band entries not entered ({r.n_band_unfit} unfit, "
+         f"{r.n_band_err} failed), {r.n_bswap_ok} entered)")
     if quiet:
         return sim, d
     check(f"{name}: every mapped place holds its expert's weights", not sim.bad, f"{d} {sim.bad[:4]}")
     check(f"{name}: busy enough to mean something", (sim.n_row if cpu else sim.n_merge) > ticks // 4 and
-          r.n_handfeed_ok + r.n_feed_ok > ticks // 8)
+          (r.n_handfeed_ok + r.n_feed_ok if hand else r.n_bswap_ok) > ticks // 8)
     if cpu:
         check(f"{name}: no merge kernel", sim.n_merge == 0, str(sim.n_merge))
     check(f"{name}: no map write names an expert twice", sim.dups == 0, str(sim.dups))
+    check(f"{name}: every band slot mapped, free or in flight, once, after every tick", not sim.lost,
+          f"(ticks, layer, lost, twice): {sim.lost[:4]}")
+    if fail > 0:
+        check(f"{name}: entries not entered, both kinds (their slots came back)", r.n_band_unfit > 0 and r.n_band_err > 0,
+              f"{r.n_band_unfit} unfit, {r.n_band_err} failed")
     if own_bank:
         check(f"{name}: no extract, no refill, no 2-bit half from the drive",
               sim.n_extract == 0 and r.n_bank == 0 and sim.n_hi_drive == 0 and not r.bank_busy[:, :min(r.Gl)].any(), d)
@@ -410,8 +432,10 @@ for det in (None, (3, 3)):
     run(f"K31_MERGE_CPU, {tag}", 5, True, det, 0.0, cpu=True)
     run(f"K31_MERGE_CPU, {tag}, failing reads", 6, True, det, 0.03, cpu=True)
     run(f"the exclusive bank, {tag} (control)", 3, False, det, 0.0)
-sim, d = run("", 4, False, None, 0.0, quiet=True, dup_fix=False)
-print(f"     (what _last() prevents in _tick: {sim.dups} experts named twice in one map write in {NOW[0]} ticks and {sim.n_merge} "
+    run(f"K31_HAND_FEED=0 (band swaps), {tag}, failing reads and entries", 7, True, det, 0.03, hand=False)
+sim, d = run("", 4, False, None, 0.0, quiet=True, dup_fix=False) if not os.environ.get("T_ONLY") else (None, "")
+if sim is not None:
+    print(f"     (what _last() prevents in _tick: {sim.dups} experts named twice in one map write in {NOW[0]} ticks and {sim.n_merge} "
       f"promotions; with the first of the two taking effect, {len(sim.bad)} wrong map entries seen, first {sim.bad[:2]})")
 print("BANK OWN: " + ("ALL PASS" if not fails else f"{len(fails)} FAILED: {fails}"), flush=True)
 sys.exit(1 if fails else 0)

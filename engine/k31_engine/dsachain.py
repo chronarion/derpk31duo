@@ -132,11 +132,14 @@ class Chain:
         self.g_parts: dict = {}
         self.wa, self.wg = None, {}                        # part W: qkv_a's rows, g_proj's by (first head, heads)
         self.wq8 = None                                    # part X: wq's (not with MXFP4 index keys, KV_FORMAT=fp8i4:
-        # csrc/dsaq.cu writes the FP8 key and query; dsa_fused.prologue writes the MXFP4 ones)
-        if "X" in PARTS and wq is not None and not getattr(ix, "use_fp4_cache", False):
+        # csrc/dsaq.cu writes the FP8 key and query; dsa_fused.prologue writes the MXFP4 ones, and X stands aside)
+        self.mx_keys = bool(getattr(ix, "use_fp4_cache", False))
+        if "X" in PARTS and wq is not None and not self.mx_keys:
             from . import w8i
             self.wq8 = w8i.I8W(wq, 4)
             ix.wq_index._k31_bf16 = None                   # (its BF16 copy has done its work)
+        elif wq is not None:                               # (MXFP4 keys: X stands aside and fp6.py's copy, 12.6 MB a
+            ix.wq_index._k31_bf16 = None                   # layer, has no use: 302 MB of HBM back before capture)
 
     def indexer_for(self, shapes, rows: int, dev):
         """vLLM's fused indexer (scores, top-k) whose top-k gives rows of the MLA cache."""
@@ -351,7 +354,9 @@ def build(wrappers, shapes, dev, lut, not_for) -> list:
         c = Chain(w, shapes, rows, dev)
         why = c.why_not()
         for part, name, what in (("Q", "qb8", "q_b in int8"), ("X", "wq8", "a BF16 copy of wq's weights (fp6.py)")):
-            if why is None and part in PARTS and getattr(c, name) is None:
+            # (part X stands aside with MXFP4 index keys, KV_FORMAT=fp8i4: from 1.3 to 1.5 its absence refused the whole
+            # chain there, and fp8i4 ran every DSA layer on dsa_fused's path; window W1M4K 12-12, 24 layers refused)
+            if why is None and part in PARTS and getattr(c, name) is None and not (part == "X" and c.mx_keys):
                 why = f"part {part} needs {what}"
         if why is None:
             chains.append(c)
