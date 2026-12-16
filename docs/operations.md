@@ -280,6 +280,7 @@ A station goes on alone only if its own record store holds every expert. If one 
 | an engine waits at its start (`accept A on port`, `connect to B`) | the other engine is not that far yet, or a firewall drops connections on the direct link | wait; allow ports 18114 to 18117 on the link's addresses |
 | `messages lost` grows by one now and then | something on one station holds its GPU or CPU up for over a second | look for other work on the stations; a larger `K31_LS_TIMEOUT_MS` hides it |
 | `inputs unlike` above 0 | the stations compute differently: different model files, images or builds | `./duo.sh sync`, the same vLLM image on both, compare the files' sizes |
+| before 1.7.1: `inputs unlike` and `left the lockstep` go up now and then, at a conversation's next turn, and the next prompts read slower for a while | a prompt one token longer than a multiple of 64 tokens: its answer filled the cache with copies of a later state under the prompt's own place, and the next turn started from one of them (the stations' inputs then differ: they part, the cache is emptied, and the conversations under way are read again); the copies also pushed other conversations' saved prompts out of the cache | upgrade to 1.7.1 |
 | after one station went on alone and the two joined again, `left the lockstep` keeps growing and the service's log says `the sampling head's exchange failed` | before 1.4.1: the stations' message slots for the sampling head out of step after joining again | upgrade to 1.4.1; until then `./duo.sh restart` |
 | slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
 | `./duo.sh up` stops at once, and the lines it shows name a setting that "needs" something or "is not offered" | a combination this release does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=1` or `dsa`) on one cable, or `kda` alone; with `CONTEXT=1M` a joined last piece, 16,384-token pieces, more promotions or a `SHELF_GB`; 16,384-token pieces with more promotions, with `K31_RES_PROMPT_NOW=0` or with a `SHELF_GB` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
@@ -306,8 +307,8 @@ git pull
 ./duo.sh up        # copies the new code to the other station and builds it on both
 ```
 
-From 1.6 to 1.7, also fetch the model data's new `inproj/` folder (13 GB) into the model data's folder on one station,
-then copy it to the other:
+From 1.7 to 1.7.1 that is all. From 1.6 to 1.7 or 1.7.1, also fetch the model data's new `inproj/` folder (13 GB)
+into the model data's folder on one station, then copy it to the other:
 
 ```bash
 hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include "inproj/*" --local-dir /models/k31-derpk31pro

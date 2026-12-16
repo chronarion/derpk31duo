@@ -17,6 +17,7 @@ heads' entries are stale and never read: every decode row's other half comes fro
 from a state that prompt steps wrote). The one reader of a state that decode wrote would be a later request resuming
 from a block saved while decode crossed a block boundary, so such blocks are not registered in the prefix cache
 (patch_manager): the next turn resumes from the last block its prompts filled."""
+import os
 import re
 import sys
 
@@ -145,18 +146,51 @@ def patch(module) -> None:
     cls._recoverssm_verify = _recoverssm_verify
 
 
+# K31_KDA_TAIL_ONCE=1 (patch_manager): the state at a prompt's last 64-token boundary is registered in the prefix cache
+# from the step that ends there and from no later one. 0: as up to 1.7.
+TAIL_ONCE = os.environ.get("K31_KDA_TAIL_ONCE", "1") == "1"
+
+
 def patch_manager(module) -> None:
     """vllm.v1.core.single_type_kv_cache_manager: the KDA state blocks that fill during decode stay out of the prefix
     cache (each station holds only its own heads' states of them). So does a block that ends with the prompt: the
-    prompt's last tokens may run as a verify row (vLLM's prefill_runs_as_decode), by heads."""
+    prompt's last tokens may run as a verify row (vLLM's prefill_runs_as_decode), by heads.
+
+    That cap (what is cached stops at the prompt's last token but one) keeps every later step of the request at the
+    prompt's length less one, and vLLM registers the running state block at the prompt's last 64-token boundary p in
+    any step whose count equals p (its partial tail, meant for the step that ends there). When the prompt ends one token
+    after p (a length of 64k + 1), every step from the rest's on registered the running block at p again, and the next
+    step copied it to a block of its own (the copy-on-write of a partial hit): two copies of a KDA state block (one per
+    cache group) and two new cached blocks a step for the whole answer, each holding a later state than p's under p's
+    key, behind the right one; they push every other prefix out of the cache within tens of steps, then the right one
+    (tests/test_tail_once_cpu.py, on vLLM's own manager). With K31_KDA_TAIL_ONCE=1 a step that reaches the prompt's end
+    (its count cut by the cap) registers no partial tail."""
     cls = module.MambaManager
     orig = cls.cache_blocks
     if getattr(orig, "_k31_heads", False):
         return
 
     def cache_blocks(self, request, num_tokens, *args, **kwargs):
-        return orig(self, request, min(num_tokens, max(0, request.num_prompt_tokens - 1)), *args, **kwargs)
+        cap = max(0, request.num_prompt_tokens - 1)
+        if TAIL_ONCE and num_tokens > cap:
+            self.__dict__["_k31_no_tail"] = True             # (this step reaches the prompt's end: past p)
+            try:
+                return orig(self, request, cap, *args, **kwargs)
+            finally:
+                self.__dict__["_k31_no_tail"] = False
+        return orig(self, request, min(num_tokens, cap), *args, **kwargs)
 
     cache_blocks._k31_heads = True
     cls.cache_blocks = cache_blocks
-    _LOG("K31_LS_KDA_HEADS: KDA state blocks filled during decode are not registered in the prefix cache")
+    orig_tail = cls._cache_partial_tail_block
+
+    def _cache_partial_tail_block(self, request, num_tokens, *args, **kwargs):
+        if self.__dict__.get("_k31_no_tail") and request.request_id not in getattr(self, "_checkpoints", {}):
+            return None
+        return orig_tail(self, request, num_tokens, *args, **kwargs)
+
+    _cache_partial_tail_block._k31_heads = True
+    cls._cache_partial_tail_block = _cache_partial_tail_block
+    _LOG("K31_LS_KDA_HEADS: KDA state blocks filled during decode are not registered in the prefix cache"
+         + ("; a prompt's last 64-token boundary only from the step that ends there (K31_KDA_TAIL_ONCE)"
+            if TAIL_ONCE else ""))

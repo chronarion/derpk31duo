@@ -27,6 +27,18 @@ Two stations are closer to the official model than one station's `default`: whil
 over long texts, including the rows read as part of a prompt. 1.2 gets there by moving the experts a long prompt needs
 into GPU memory while the prompt is being read; 1.5 moves more of them, sooner.
 
+1.7.1 fixes a fault that every release since 1.0 had. When a prompt was one token longer than a multiple of 64 tokens
+(between 1.0% and 1.7% of the prompts in the agent sessions it was checked on), every step of its answer put a new copy
+of the linear-attention layers' state into the cache, at the place where the conversation's next turn picks up. Within a
+few dozen steps these copies pushed other conversations' saved prompts out of the cache, and then the prompt's own
+state. The conversation's next turn then started from one of the copies, a state from later in the answer: two stations
+found that their results differed, parted, emptied the cache and read the conversations under way again, so no wrong
+text went out but replies were slow for a while; a station serving alone went on from the wrong state. 1.7.1 saves that
+state once, from the step that ends there. Side by side with 1.7 on 2026-12-16, another conversation's saved prompt was
+still in the cache after such a prompt and its 256-token answer, where 1.7 had dropped it; answers and prompts run as
+fast as in 1.7 (the release panel on 2026-12-16: answer steps a second within 1.2% of 1.7's at one to eight
+conversations; prompts right after the start no slower, within the few percent single prompts move between starts).
+
 1.7 reads prompts faster and writes answers closer to the official model. With two cables the stations now also share
 out the linear-attention layers' work on each piece of a prompt, and each engine loads the first projection of those
 layers made ahead of time from their own inputs ([how it works](#how-it-works)). Side by side with 1.6's settings on
