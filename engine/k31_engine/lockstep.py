@@ -133,8 +133,10 @@ RING_K = int(os.environ.get("K31_LS_RING", "16") or 16)
 # behind the lean bell's descriptors, and the proxy posts the message once they are all there (band_finish_parts)
 FIN_PARTS = os.environ.get("K31_FIN_PARTS", "0") == "1"
 H = 3584                               # the routed latent width
-MAGIC = 0x4C534B33                     # "LSK3" (a slot per call of a layer; the stations tell each other how CUDA
-                                       # loads their kernels)
+MAGIC = 0x4C534B34                     # "LSK4" (a slot per call of a layer; the stations tell each other how CUDA
+                                       # loads their kernels, and which KDA input projection folder they loaded)
+HELLO = "<IIIIIIIIQIQ"                  # the handshake: MAGIC, layers, chunks, wire, slot, calls, role, loading, owner
+                                       # table checksum, switches, the K31_INPROJ_DIR folder (inprojfile.digest())
 # a decode split runs a batch of 9-40 rows as up to 8 calls per MoE layer: each call has its own send and landing
 # slots (with one slot per layer, a station ahead of its peer sent call k + 1 into the slot before the peer had read
 # call k there, and the peer took it for call k: L4 / L5's input checksum mismatches)
@@ -183,6 +185,20 @@ def _keep_off(core: int) -> int:
 def _signed64(v: int) -> int:
     """A uint64 as the int64 with the same bits (torch has no uint64 tensors)."""
     return v - (1 << 64) if v >= (1 << 63) else v
+
+
+def hello_check(th: tuple, want: tuple) -> None:
+    """The peer's handshake (its `loading` taken out) against this station's; a plain refusal when they differ."""
+    if th == want:
+        return
+    if th[:-1] == want[:-1]:
+        raise RuntimeError(f"K31_LS: the peer loaded another KDA input projection than this station "
+                           f"(K31_INPROJ_DIR, its manifest {th[-1]:016x}, this station's {want[-1]:016x}; 0 = none, "
+                           f"the plain cast): both stations must load the same folder, or neither")
+    raise RuntimeError(f"K31_LS: the peer's configuration {th} is not this station's {want} (version, layers, "
+                       f"chunks, wire, slot, calls per layer, role, owner table checksum, lean / staged "
+                       f"up-projection / shared halves / KDA heads / prompt rows (K31_PROMPT_ROWS_SPLIT) "
+                       f"switches, KDA input projection folder)")
 
 
 class _LsSend(ctypes.Structure):
@@ -252,18 +268,16 @@ class LockStep:
         self.flags = (1 if LEAN else 0) | (2 if UPST else 0) | (4 if SHARED_HALF else 0) | (8 if KDA_HEADS else 0) | \
             (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0) | \
             (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0)
-        mine = struct.pack("<IIIIIIIIQI", MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me, self.loading,
-                           self.owner_cks, self.flags)
-        th = struct.unpack("<IIIIIIIIQI", self._swap(mine))
+        from . import inprojfile as _ipf                # K31_INPROJ_DIR: the same folder on both, or none on both
+        self.inproj = _ipf.digest()
+        mine = struct.pack(HELLO, MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me, self.loading,
+                           self.owner_cks, self.flags, self.inproj)
+        th = struct.unpack(HELLO, self._swap(mine))
         self.peer_loading = th[7]
         th = th[:7] + th[8:]
         want = (MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me if self.loop else 1 - self.me, self.owner_cks,
-                self.flags)
-        if th != want:
-            raise RuntimeError(f"K31_LS: the peer's configuration {th} is not this station's {want} (version, layers, "
-                               f"chunks, wire, slot, calls per layer, role, owner table checksum, lean / staged "
-                               f"up-projection / shared halves / KDA heads / prompt rows (K31_PROMPT_ROWS_SPLIT) "
-                               f"switches)")
+                self.flags, self.inproj)
+        hello_check(th, want)
         if self.loop:
             self.q, self.rem = lnk.qp_loopback(self.d1), duolink.Remote()
             self.rem.addr, self.rem.rkey = self.mr.addr, self.mr.rkey

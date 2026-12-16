@@ -82,7 +82,7 @@ def station(top, name, tuned=True, half=False, driver="615.71.09", here=True):
 def ssh_stub(bindir, other_home, other_root, other_bin):
     T.w(bindir, "/ssh", "#!/bin/bash\n# ssh [options] HOST COMMAND: the command in the other station's home, on its host\n"
         'while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -*) shift;; *) break;; esac; done\nshift\n'
-        f'cd {other_home} && exec env -u CONTEXT -u KV_FORMAT -u KV_DRAFT HOME={other_home} DUO_SYSROOT={other_root} '
+        f'cd {other_home} && exec env -u CONTEXT -u KV_FORMAT -u KV_DRAFT -u K31_INPROJ_DIR HOME={other_home} DUO_SYSROOT={other_root} '
         f'DUO_PAGESIZE=65536 '   # (as ssh: this station's settings reach the other only on the command line)
         f'PATH={other_bin}:/usr/bin:/bin bash -c "$*"\n', 0o755)
 
@@ -179,6 +179,82 @@ def main():
               "whose default is then bf16 -> KV_DRAFT=bf16 in one config.env agrees", out)
         T.w(ca, "/config.env", cfg_a)
         pair_env(ca, alone="both")
+        # the KDA input projections' folder (K31_INPROJ_DIR, 1.7): both stations load the same one (their manifests
+        # alike), or neither; pair.env's reaches the other station's check, as it reaches its engine
+        def folder(path, body):
+            os.makedirs(path, exist_ok=True)
+            T.w(path, "/manifest.json", body)
+            return path
+        cfg_b = open(os.path.join(cb, "config.env")).read()
+        ipa = folder(os.path.join(ha, "models", "inproj-c"), '{"format": "k31-inproj-v1", "rule": "c"}\n')
+        ipb = folder(os.path.join(hb, "models", "inproj-c"), '{"format": "k31-inproj-v1", "rule": "c"}\n')
+        T.w(ca, "/config.env", cfg_a + f"K31_INPROJ_DIR={ipa}\n")
+        T.w(cb, "/config.env", cfg_b + f"K31_INPROJ_DIR={ipb}\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and "different KDA input projections" not in out and out.count("ok the KDA input projections come from") == 2,
+              "check: K31_INPROJ_DIR, the same manifest on both stations (each in its own path) -> ok on both", out)
+        T.w(ipb, "/manifest.json", '{"format": "k31-inproj-v1", "rule": "b"}\n')
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc != 0 and "PROBLEM the stations would load different KDA input projections" in out,
+              "check: K31_INPROJ_DIR, another manifest on the other station -> PROBLEM", out)
+        T.w(cb, "/config.env", cfg_b)
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and "warn the KDA input projections' folder is on this station only" in out
+              and "both engines run the plain cast until both stations have it" in out and "PROBLEM" not in out,
+              "check: K31_INPROJ_DIR here, no folder there -> warn (up runs both on the plain cast), no PROBLEM", out)
+        T.w(cb, "/config.env", cfg_b + f"K31_INPROJ_DIR={hb}/models/nothing-here\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc != 0 and f"PROBLEM K31_INPROJ_DIR={hb}/models/nothing-here: no readable manifest.json there" in out
+              and "different KDA input projections" not in out,
+              "check: K31_INPROJ_DIR without its manifest on the other station -> that station's PROBLEM", out)
+        shared = folder(os.path.join(top, "shared", "inproj-c"), '{"format": "k31-inproj-v1", "rule": "c"}\n')
+        T.w(ca, "/config.env", cfg_a)
+        T.w(cb, "/config.env", cfg_b)
+        with open(os.path.join(ca, "pair.env"), "a") as fp:
+            fp.write(f"K31_INPROJ_DIR={shared}\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and out.count(f"ok the KDA input projections come from {shared}") == 2,
+              "check: K31_INPROJ_DIR in pair.env -> both stations' checks look there", out)
+        rc, out = duo(ca, ra, ba, "_engine", "up", "A", T.A1, T.B1, "")
+        env = open(os.path.join(ca, "k31-env.txt")).read() if os.path.exists(os.path.join(ca, "k31-env.txt")) else ""
+        check(rc == 0 and f"K31_INPROJ_DIR={shared}\n" in env, "_engine up: K31_INPROJ_DIR from pair.env reaches k31.sh", env)
+        pair_env(ca, alone="both")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and out.count("note no inproj/ beside the stripped model") == 2
+              and f"({ha}/models/inproj)" in out and f"({hb}/models/inproj)" in out
+              and 'hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include "inproj/*" --local-dir ' in out
+              and "warn the KDA input projections" not in out,
+              "check: no K31_INPROJ_DIR and no inproj/ beside the stripped model on either station -> a note on each "
+              "with the download, passes", out)
+        # since 1.7 the folder beside the stripped model is taken by default: the same on both -> on; on one station
+        # only -> warn and up turns it off on both; another one there -> PROBLEM; K31_INPROJ_DIR=0 in pair.env -> off on both
+        da = folder(os.path.join(ha, "models", "inproj"), '{"format": "k31-inproj-v1", "rule": "c"}\n')
+        db = folder(os.path.join(hb, "models", "inproj"), '{"format": "k31-inproj-v1", "rule": "c"}\n')
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and f"ok the KDA input projections come from {da}" in out and f"ok the KDA input projections come from {db}" in out
+              and "warn the KDA input projections" not in out,
+              "check: inproj/ beside the stripped model on both, the same manifest -> taken on both by default", out)
+        T.w(db, "/manifest.json", '{"format": "k31-inproj-v1", "rule": "b"}\n')
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc != 0 and "PROBLEM the stations would load different KDA input projections" in out,
+              "check: inproj/ beside the stripped model on both, other manifests -> PROBLEM", out)
+        shutil.rmtree(db)
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and "warn the KDA input projections' folder is on this station only" in out
+              and f"({hb}/models/inproj)" in out,
+              "check: inproj/ beside the stripped model here only -> warn, passes", out)
+        with open(os.path.join(ca, "pair.env"), "a") as fp:
+            fp.write("K31_INPROJ_DIR=0\n")
+        rc, out = duo(ca, ra, ba, "check")
+        check(rc == 0 and out.count("ok the KDA input projections: the plain cast (K31_INPROJ_DIR off)") == 2
+              and "warn the KDA input projections" not in out,
+              "check: K31_INPROJ_DIR=0 in pair.env -> off on both stations (it reaches the other's check)", out)
+        shutil.rmtree(da)
+        pair_env(ca, alone="both")
+        src = open(os.path.join(ca, "duo.sh")).read()
+        check(re.search(r'warnings "\$STATE/check.log"\n(?:  #[^\n]*\n)*  if \[ -n "\$\{INPROJ_ONE:-\}" \]; then export K31_INPROJ_DIR=0; fi', src)
+              is not None, "up: after check's warnings, the folder on one station only -> K31_INPROJ_DIR=0 exported "
+              "(both engines, the other's start too)", "")
         # a K31_ setting in pair.env (a plain NAME=value there, not exported) reaches both engines; KV_HOST_GB does not (no
         # KV store in CPU memory with two stations yet: duo.env refuses one from the environment)
         with open(os.path.join(ca, "pair.env"), "a") as fp:

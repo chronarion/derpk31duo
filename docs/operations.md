@@ -62,7 +62,10 @@ Also optional: between the cards' other two ports, with addresses of its own (`1
 as above), which go into `pair.env` as `LINK2_HERE` and `LINK2_OTHER`. Half of each prompt message then crosses it, and
 since 1.5 the stations share out the sparse attention's work on each piece of a prompt over it
 (`K31_PROMPT_ROWS_SPLIT`): measured against the same two cables without that split on 2026-12-13, first tokens came 1 to
-6% sooner at 23,500 to 109,000 tokens, 12% at 512K and 24% at a million. With one cable 1.5 runs without the split.
+6% sooner at 23,500 to 109,000 tokens, 12% at 512K and 24% at a million. Since 1.7 they share out the
+linear-attention layers' work too: measured against the sparse layers alone on 2026-12-15, a 32K prompt's pieces
+took 14% less time and first tokens came 11 to 14% sooner (with `CONTEXT=1M` the sparse layers alone: not measured
+there). With one cable the stations run without the split.
 Answers do not get faster: their messages are too small.
 
 ### What `./duo.sh check` looks at
@@ -93,6 +96,7 @@ repeats the quick ones (files only, well under a second) at the top of its log (
 | the same vLLM image on both | `PROBLEM` | `docker pull vllm/vllm-openai:kimi-k31` on both |
 | the clock synchronized, and the two clocks within a second | `warn`: the logs do not line up | `sudo timedatectl set-ntp true` |
 | 450 GiB of memory (465 with `CONTEXT=1M`) | `PROBLEM` under it | |
+| the KDA input projections' folder (`inproj/` beside the stripped model, or `K31_INPROJ_DIR`), on both stations | `note` when it is not there (1.6's rounding); `warn` on one station only (both run 1.6's rounding); `PROBLEM` for different folders on the two stations, or a named one without `manifest.json` | the line's download; `./duo.sh sync --data` copies it to the other station |
 | room for the shelf (since 1.6): 52 GiB beside the engine's memory limit | `note` under it: a smaller shelf, long prompts less close; `PROBLEM` for a `SHELF_GB` given with `CONTEXT=1M` or 16,384-token pieces | free memory, or `SHELF_GB=0` ([CPU memory](#cpu-memory-and-the-shelf)) |
 | the model files of `config.env`; the record store's 92 layers; the files of `MANIFEST.sha256` | `PROBLEM` if missing | download again: it fetches only what is missing |
 | a record store that holds only part of the experts (its other records are holes) | `note`: that station serves together, not alone; `PROBLEM` if `ALONE` lets it go on alone | `ALONE` in `pair.env`: the check says which value fits |
@@ -123,6 +127,15 @@ official checkpoint (1.56 TB) can be deleted from that station.
 Both stations must hold the same files. The engines compare what they compute in every step, so a difference shows up
 at once, as `inputs unlike the other station's` in `./duo.sh status`.
 
+Since 1.7 the model data's `inproj/` folder (13 GB: the first projection of each linear-attention layer, made ahead
+of time) is read once at each start: each engine checks every file against the folder's `manifest.json`, and a sample
+of the model's own weights against it. A damaged or partial copy, or a folder made for another checkpoint, stops the
+start with a message that names the file or the layer: download it again (`hf download` fetches only what is
+missing). The engines look for it beside the stripped model (`K31_INPROJ_DIR` names another place; `0` turns it off).
+Without it they start with 1.6's rounding and say how to get it. The two stations must load the same folder or
+neither: `./duo.sh check` compares them (different folders: `PROBLEM`; the folder on one station only: `warn`, and
+`./duo.sh up` then runs both with 1.6's rounding until the other has it), and the engines refuse to pair otherwise.
+
 ## Images
 
 On by default; `VISION=0` in `pair.env` before `./duo.sh up` turns it off ([the settings](configuration.md#images-vision-on-by-default)).
@@ -145,18 +158,20 @@ requests (`effort_mapped`).
 
 ## GPU memory
 
-At rest each station's GB300 has about 10.7 GiB free (1.5: 13.5; 1.4: 15.2; 1.3: 10.8): the model, the keys and values
-(a fixed amount, set at the start), the vision tower, the places where experts being read in land and, since 1.5, room
-for its larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt take the rest, and since
-1.6 the shelf keeps 2.2 GiB of it from the first long prompt on ([below](#cpu-memory-and-the-shelf)). Since 1.4 the keys
-and values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a station, set aside
-in under a second at the start). Reading a long prompt takes working memory for a few seconds and gives it back
-afterwards, and 1.5 takes 1 to 3 GiB more of it than 1.4: a joined last piece is larger, the step that picks what the
-attention looks at has more working memory, and the shared rows need room. One prompt at a time, side by side on
-2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against 10.2 with 1.4.1's settings. With 1.6, side
-by side on 2026-12-15, 4.6 to 5.1 GiB stayed free at the lowest station (two starts), against 8.2 with 1.5's settings;
-about 2 GiB of the difference is the shelf's, which `SHELF_GB=0` gives back. Measured on 2026-12-12 with 1.4 and images
-on (not again with 1.5 or 1.6), the least free memory on either station while several prompts were read at once was:
+At rest each station's GB300 has about 11.3 GiB free (1.6: 10.7; 1.5: 13.5; 1.4: 15.2; 1.3: 10.8): the model, the keys
+and values (a fixed amount, set at the start), the vision tower, the places where experts being read in land and, since
+1.5, room for its larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt take the rest,
+and since 1.6 the shelf keeps 2.2 GiB of it from the first long prompt on ([below](#cpu-memory-and-the-shelf)). Since
+1.4 the keys and values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a
+station, set aside in under a second at the start). Reading a long prompt takes working memory for a few seconds and
+gives it back afterwards, and 1.5 takes 1 to 3 GiB more of it than 1.4: a joined last piece is larger, the step that
+picks what the attention looks at has more working memory, and the shared rows need room. One prompt at a time, side by
+side on 2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against 10.2 with 1.4.1's settings. With
+1.6, side by side on 2026-12-15, 4.6 to 5.1 GiB stayed free at the lowest station (two starts), against 8.2 with 1.5's
+settings; about 2 GiB of the difference is the shelf's, which `SHELF_GB=0` gives back. With 1.7, side by side on
+2026-12-15, 5.8 GiB stayed free at the lowest station, against 4.9 with 1.6's settings. Measured on 2026-12-12 with 1.4
+and images on (not again with 1.5 or 1.6), the least free memory on either station while several prompts were read at
+once was:
 
 | at once | 1.4 | 1.3 |
 |---|---|---|
@@ -176,7 +191,7 @@ Since 1.6 each station keeps the two low bits of its own experts that only CPU m
 copy costs the most, so that the pieces of a long prompt read those experts as the official model has them
 (`SHELF_GB=auto`, the lo2 shelf). The engine sizes it once its start is over, to what the host then has while 20 GiB
 stay available, up to 52 GiB (layers 72-92 first, then from 48 on), and its memory limit grows by as much. On the
-release panel's stations each shelf held 52.0 GiB, and 40 to 44 GiB of CPU memory stayed available after the start. A
+release panel's stations each shelf held 52.0 GiB, and 40 to 41 GiB of CPU memory stayed available after the start. A
 host with less memory gets a smaller shelf of whole layers, from 72 on: `./duo.sh check` says so beforehand, and the
 engine's log at the start (`lo2 shelf: ... GiB of 52`); long prompts then gain less closeness. `./duo.sh up` ends with
 each station's shelf line. `SHELF_GB=0` turns it off; `SHELF_GB=N` asks for exactly N GiB, and the start stops with a
@@ -267,7 +282,7 @@ A station goes on alone only if its own record store holds every expert. If one 
 | `inputs unlike` above 0 | the stations compute differently: different model files, images or builds | `./duo.sh sync`, the same vLLM image on both, compare the files' sizes |
 | after one station went on alone and the two joined again, `left the lockstep` keeps growing and the service's log says `the sampling head's exchange failed` | before 1.4.1: the stations' message slots for the sampling head out of step after joining again | upgrade to 1.4.1; until then `./duo.sh restart` |
 | slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
-| `./duo.sh up` stops at once, and the lines it shows name a setting that "needs" something or "is not offered" | a combination this release does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=dsa`) on one cable; with `CONTEXT=1M` a joined last piece, 16,384-token pieces, more promotions or a `SHELF_GB`; 16,384-token pieces with more promotions, with `K31_RES_PROMPT_NOW=0` or with a `SHELF_GB` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
+| `./duo.sh up` stops at once, and the lines it shows name a setting that "needs" something or "is not offered" | a combination this release does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=1` or `dsa`) on one cable, or `kda` alone; with `CONTEXT=1M` a joined last piece, 16,384-token pieces, more promotions or a `SHELF_GB`; 16,384-token pieces with more promotions, with `K31_RES_PROMPT_NOW=0` or with a `SHELF_GB` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
 | an engine stops at its start: `K31_LS: the peer's configuration ... is not this station's`, or `the peer's rows region ... is not this station's` | the two engines run different settings or versions: a `K31_...` line in one station's `config.local.env`, or one station not yet updated | `./duo.sh sync`; give engine settings in the environment of `./duo.sh up`, which passes them to both |
 | an engine stops while reading a long prompt, its log says `CUDA out of memory` | another program holds GPU memory: since 1.5 a prompt takes 1 to 3 GiB more while it is read and 1.6 another 3 to 3.6 (about 2 of them the shelf's), and with `CONTEXT=1M` only about 2 GiB stay free at a million tokens | stop the other program; `SHELF_GB=0 K31_PROMPT_JOIN=0 K31_INDEXER_LOGITS_MB=512 ./duo.sh up` gives back most of the difference |
 | prompts read slower than the README says | one cable: the rows split of 1.5 needs a second one | [a second cable](#a-second-cable) |
@@ -276,6 +291,7 @@ A station goes on alone only if its own record store holds every expert. If one 
 | `./duo.sh up` stops: `KV_HOST_GB=...: a KV store in CPU memory is not available with two stations yet` | `KV_HOST_GB` set in the environment (derpk31pro's setting) | leave it unset |
 | both engines stop with `No free indices` | before 1.6: conversations that ended while a prompt waited for room in the cache kept their places | upgrade to 1.6; until then `./duo.sh restart` |
 | requests with `reasoning_effort` `medium` fail with HTTP 500 | before 1.6: the model takes `low`, `high` and `max` only | upgrade to 1.6, or send `high` |
+| an engine stops at its start with a message about the KDA input projections' folder (a file's size or checksum, or a layer) | a damaged or partial copy of `inproj/`, or one made for another checkpoint | download it again (`hf download` fetches only what is missing), or `K31_INPROJ_DIR=0` for 1.6's rounding |
 
 Where the logs are: `./duo.sh logs ...` while it runs; `state/logs/` on each station afterwards.
 
@@ -289,6 +305,16 @@ service`, `logs here` and `logs other`, in an [issue](https://github.com/chronar
 git pull
 ./duo.sh up        # copies the new code to the other station and builds it on both
 ```
+
+From 1.6 to 1.7, also fetch the model data's new `inproj/` folder (13 GB) into the model data's folder on one station,
+then copy it to the other:
+
+```bash
+hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include "inproj/*" --local-dir /models/k31-derpk31pro
+./duo.sh sync --data
+```
+
+Without it 1.7 starts as 1.6 did, and its log and `./duo.sh check` say how to get it.
 
 ## Who can reach it
 

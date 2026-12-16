@@ -243,6 +243,7 @@ fi
 log() { echo "[k31 $(date +%T)] $*"; }
 [ -n "${CONTEXT_NOTE:-}" ] && [ "${1:-}" = up ] && log "$CONTEXT_NOTE"
 [ -n "${PRICE_NOTE:-}" ] && [ "${1:-}" = up ] && log "$PRICE_NOTE"      # (duo.env: the price order off by default)
+[ -n "${ROWS_NOTE:-}" ] && [ "${1:-}" = up ] && log "$ROWS_NOTE"        # (duo.env: the KDA layers' rows split off by default)
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
 # read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
@@ -438,6 +439,36 @@ up() {
   if [ "${K31_LS_KDA_HEADS:-0}" = 1 ]; then
     GEMM_ARGS="-v $D/overlay/gemm_1d1d/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh:ro"
   fi
+  # K31_INPROJ_DIR (docs/inproj-file.md, k31_engine/inprojfile.py): a folder with the KDA input projections' MXFP4 codes
+  # made ahead of time (manifest.json and one file per layer), instead of the plain cast at load. Mounted read-only at
+  # /inproj; its manifest's SHA-256 goes to the engine as K31_INPROJ_SHA (the stations compare it, and the engine checks
+  # every file against the manifest as it loads). Unset (since 1.7): inproj/ beside the stripped model (the model data's
+  # own folder from Hugging Face, MODEL's parent) when it is there; otherwise the plain cast, as in 1.6, and one line on
+  # how to get the folder: a missing folder never stops a start. Empty or 0: the plain cast. A folder given by name
+  # without manifest.json stops the start, and so does one that fails the engine's checks. (duo.sh up turns it off on
+  # both stations when only one of them has the folder: the stations must load the same one, or neither.)
+  INPROJ_ARGS=""
+  unset K31_INPROJ_SHA
+  [ "${K31_INPROJ_DIR-}" = 0 ] && K31_INPROJ_DIR=
+  if [ -z "${K31_INPROJ_DIR+x}" ]; then
+    _ipd="$(dirname "$MODEL")/inproj"
+    if [ -f "$_ipd/manifest.json" ]; then
+      K31_INPROJ_DIR=$_ipd
+    else
+      log "the KDA input projections: the plain cast, as in 1.6 (no inproj/ beside the stripped model, at $_ipd). That folder brings answers closer to the official model at the same speed: hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include \"inproj/*\" --local-dir $(dirname "$MODEL")"
+    fi
+  elif [ -z "$K31_INPROJ_DIR" ]; then
+    log "the KDA input projections: the plain cast (K31_INPROJ_DIR off)"
+  fi
+  if [ -n "${K31_INPROJ_DIR:-}" ]; then
+    _ipd=$K31_INPROJ_DIR
+    [ -f "$_ipd/manifest.json" ] || { log "K31_INPROJ_DIR=$_ipd: no manifest.json there (the folder of the KDA input projections' codes: download it again, or set K31_INPROJ_DIR=0 for the plain cast)"; return 1; }
+    _ipd=$(cd "$_ipd" && pwd -P) && _ips=$(sha256sum "$_ipd/manifest.json" | cut -d' ' -f1) && [ ${#_ips} = 64 ] \
+      || { log "K31_INPROJ_DIR=$K31_INPROJ_DIR: cannot read its manifest.json"; return 1; }
+    INPROJ_ARGS="-v $_ipd:/inproj:ro"
+    export K31_INPROJ_DIR=/inproj K31_INPROJ_SHA=$_ips
+    log "the KDA input projections from $_ipd (manifest ${_ips:0:16}; the engine checks every file as it loads)"
+  fi
   KV_ARGS=()
   ENGINE_MEM=${MEM_LIMIT:-}
   _total=$(meminfo_kb MemTotal); _total=$(( ${_total:-0} * 1024 ))
@@ -592,7 +623,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     -e K31_MERGE_BLOCKS=${K31_MERGE_BLOCKS:-152} -e K31_TIMING=${K31_TIMING:-1} \
     ${OVERLAY:+-v $OVERLAY:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro} \
     ${MEGAMOE_FORK:+-v $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro -v $FORK_INC/scheduler/mega_moe.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh:ro} \
-    $GEMM_ARGS -e PYTHONPATH=/engine/hook:/engine -e K31_ENGINE=1 -e K31_MODE=${K31_MODE:-hbm} ${NATIVE:+-e K31_NATIVE=/native} \
+    $GEMM_ARGS $INPROJ_ARGS -e PYTHONPATH=/engine/hook:/engine -e K31_ENGINE=1 -e K31_MODE=${K31_MODE:-hbm} ${NATIVE:+-e K31_NATIVE=/native} \
     -e K31_RANK=${K31_RANK:-/rank/rank-native.json} -e K31_HBM=${K31_HBM:-115} ${K31_ROWMAP:+-e K31_ROWMAP=$K31_ROWMAP} \
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO -e PYTHONUNBUFFERED=1 ${EXTRA:-} $DUO_ARGS \
     ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \

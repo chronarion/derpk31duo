@@ -2754,6 +2754,8 @@ def _patch_runner(module) -> None:
 
     def load_model(self, *args, **kwargs):
         out = orig(self, *args, **kwargs)
+        from . import inprojfile                 # K31_INPROJ_DIR: every layer of its folder used, or the start stops
+        inprojfile.finish(_LOG)
         _bind(self)
         if DSA_FUSED:                            # per-instance forwards on the target's DSA layers (dsa_fused.py)
             from . import dsa_fused

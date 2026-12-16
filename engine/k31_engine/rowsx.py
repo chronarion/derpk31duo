@@ -103,15 +103,16 @@ class Rows:
         if getattr(ls, "q2", None) is not None:                         # K31_LS_DEV2: the second cable
             cables.append((ls.q2, lnk.reg_gpu(ls.d2, self.base, self.size)))
         self.mrs = [mr for _, mr in cables]
-        fmt = "<IIQQ" + "QI" * len(cables)
-        mine = struct.pack(fmt, MAGIC, len(cables), self.cap, self.size,
+        from . import prows
+        fmt = "<IIIQQ" + "QI" * len(cables)
+        mine = struct.pack(fmt, MAGIC, len(cables), prows.rules_word(), self.cap, self.size,
                            *[x for _, mr in cables for x in (self.base, mr.rkey)])
         th = struct.unpack(fmt, ls._swap(mine))
-        if th[:4] != (MAGIC, len(cables), self.cap, self.size):
-            raise RuntimeError(f"K31_PROMPT_ROWS_SPLIT: the peer's rows region (cables, rows, bytes) "
-                               f"{th[1:4]} is not this station's {(len(cables), self.cap, self.size)} (K31_LS_TBIG, "
-                               f"K31_LS_DEV2 and the KDA sizes must be alike)")
-        theirs = [(th[4 + 2 * i], th[5 + 2 * i]) for i in range(len(cables))]
+        if th[:5] != (MAGIC, len(cables), prows.rules_word(), self.cap, self.size):
+            raise RuntimeError(f"K31_PROMPT_ROWS_SPLIT: the peer's rows region (cables, settings checksum, rows, bytes) "
+                               f"{th[1:5]} is not this station's {(len(cables), prows.rules_word(), self.cap, self.size)}"
+                               f" (K31_LS_TBIG, K31_LS_DEV2 and every K31_PROMPT_ROWS_* setting must be alike)")
+        theirs = [(th[5 + 2 * i], th[6 + 2 * i]) for i in range(len(cables))]
         self.stride = duolink.BELL_BYTES + duolink.DESC_BYTES * RING_K + duolink.FLAG_BYTES
         self.bells_h, self.bells_d = lnk.host_alloc(len(cables) * self.stride)
         self._chans = [duolink.Chan(q, ctypes.pointer(mr), addr, rkey, self.bells_h + c * self.stride, RING_K)

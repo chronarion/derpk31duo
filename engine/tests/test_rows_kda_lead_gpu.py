@@ -53,7 +53,7 @@ H, D, HID, LB, EPS = 96, 128, 7168, -5.0, 1e-5
 DIM = H * D
 N_IN = 4 * DIM + D + H
 TS = [int(v) for v in (os.environ.get("TS") or "8192 16384 2112 2304 4032 6080 7104").split()]
-DIAG_TS = [int(v) for v in (os.environ.get("DIAG_TS") or "5000 5008 4996").split()]
+DIAG_TS = [int(v) for v in os.environ.get("DIAG_TS", "5000 5008 4996").split()]    # (set empty: none)
 CONV = os.environ.get("CONV", "bf16")
 CONV_DT = bf16 if CONV == "bf16" else torch.float32
 fails = []
@@ -121,7 +121,11 @@ DT_BIAS = randn(DIM)
 NORM_W = (1 + 0.1 * randn(D)).to(bf16)
 DIM_FIRST = is_conv_state_dim_first()
 LINES = 4
-CONV_RAW = torch.zeros((LINES, 3 * DIM, 3) if DIM_FIRST else (LINES, 3, 3 * DIM), dtype=CONV_DT, device=dev)
+# the engine's slot: 3 + the drafts' columns (vLLM's kda_state_shape num_spec; DRAFTS=4: 7); the prefill reads
+# and writes the first 3, which are what B's window and M2 carry (window RS3: the build refused the whole slot)
+NUM_SPEC = int(os.environ.get("NUM_SPEC", "4"))
+CONV_RAW = torch.zeros((LINES, 3 * DIM, 3 + NUM_SPEC) if DIM_FIRST else (LINES, 3 + NUM_SPEC, 3 * DIM), dtype=CONV_DT,
+                       device=dev)
 CONV_STATE = CONV_RAW if DIM_FIRST else CONV_RAW.transpose(-1, -2)        # [lines, channels, 3], as the layer views it
 REC_STATE = torch.zeros((LINES, H, D, D), dtype=torch.float32, device=dev)
 WS = torch.empty(torch.ops._flashkda_C.get_workspace_size(max(TS + DIAG_TS), H, 1), dtype=torch.uint8, device=dev)
@@ -180,7 +184,7 @@ def rows_where(a, b, base, T):
 
 
 def run(T, diag):
-    m = prows.kda_cut(T)
+    m = prows.kda_split_cut(T)                           # (K31_PROMPT_ROWS_KDA_ALIGN / _LEAD: the build's rule)
     lead, c3 = prows.KDA_LEAD, prows.CONV_ROWS
     x = randn(T, HID).to(bf16)
     conv0 = randn(*CONV_STATE.shape[1:]).to(CONV_DT)
@@ -205,7 +209,7 @@ def run(T, diag):
         m1 = CKPT.clone()
         # B: in_proj of [m - 67, T), its first 3 rows as the window, rows [m - 64, T) from M1
         pb = in_proj(x[m - lead - c3:])
-        CONV_STATE[1].copy_(pb[:c3, :3 * DIM].to(CONV_DT).t())
+        CONV_STATE[1, :, :c3].copy_(pb[:c3, :3 * DIM].to(CONV_DT).t())    # (the window columns only)
         REC_STATE[1].fill_(7.0)                          # (B's own slot holds nothing useful: M1 is its start)
         fin_b = torch.empty_like(FIN)
         ob, yb = core(pb[c3:], torch.tensor([True], dtype=torch.bool, device=dev), m1, fin=fin_b)

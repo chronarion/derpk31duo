@@ -11,21 +11,36 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 
 | | one station, `default` | one station, `fast` | two stations |
 |---|---|---|---|
-| answering, one conversation (tokens per second) | 76 | 103 | 134 |
-| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 219 / 281 / 344 / 475 |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 6,542 / 6,517 |
+| answering, one conversation (tokens per second) | 76 | 103 | 139 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 219 / 277 / 337 / 477 |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 6,323 / 6,949 |
 | GPQA Diamond, of 198 questions | 186.3 | 188 | 188 |
 
 | distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations |
 |---|---|---|
-| writing answers (32 fixed texts) | 0.0418 | 0.0291 |
-| six long texts of 32K tokens | 0.0465 | 0.0272 |
-| of these, the rows read as part of a prompt | 0.0599 | 0.0324 |
-| of these, the rows produced one at a time | 0.0356 | 0.0229 |
+| writing answers (32 fixed texts) | 0.0418 | 0.0271 |
+| six long texts of 32K tokens | 0.0465 | 0.0254 |
+| of these, the rows read as part of a prompt | 0.0599 | 0.0303 |
+| of these, the rows produced one at a time | 0.0356 | 0.0214 |
 
 Two stations are closer to the official model than one station's `default`: while writing answers, and since 1.2 also
 over long texts, including the rows read as part of a prompt. 1.2 gets there by moving the experts a long prompt needs
 into GPU memory while the prompt is being read; 1.5 moves more of them, sooner.
+
+1.7 reads prompts faster and writes answers closer to the official model. With two cables the stations now also share
+out the linear-attention layers' work on each piece of a prompt, and each engine loads the first projection of those
+layers made ahead of time from their own inputs ([how it works](#how-it-works)). Side by side with 1.6's settings on
+2026-12-15, a prompt's pieces took 4.2% less time at 32K tokens and 1.7% less at 128K and its first token came 2.8%
+sooner at 32K tokens and 2.6% sooner at 128K; while writing answers the KLD is 0.0271, against 0.0295, and over the six
+long texts 0.0254 against 0.0282 (0.0303 against 0.0336 on the rows read as part of a prompt; one start of each, a
+second start of 1.7 within 0.0011 of the first). Each change does its own part: without the linear-attention layers'
+split the pieces took 10.5% and 1.2% longer, and without the projection made ahead of time the long texts' KLD was
+0.0023 higher. Answers run as fast as in 1.6 (steps a second within 0.4% at one, four and eight conversations), and at a
+prompt piece's peak 5.8 GiB of GPU memory stayed free at the lowest station, against 4.9 with 1.6's settings. The
+projection comes as a 13 GB folder with the model data (see getting started); without it the engines start with 1.6's
+rounding and say how to get it. The table's prompt speeds are one prompt each, timed right after a start, and move by a
+few percent from one start to the next (1.6's table read 6,542 / 6,517), so compare releases by the side-by-side
+figures.
 
 1.6 brings answers and long prompts closer to the official model. Over the six long texts the KLD is 0.0272, against
 0.0316 with 1.5's settings on the same build; 0.0324 against 0.0372 on the rows read as part of a prompt, and 0.0229
@@ -70,18 +85,18 @@ instead of 10.8, and at least 9.2 GiB instead of 4.8 while eight long prompts ar
 1.8% slower (one to eight conversations, measured side by side with 1.3's layout on 2026-12-12), and each station sets
 aside 9 GiB of CPU memory for those keys and values.
 
-The two-station speeds are 1.6's release panel's, of 2026-12-15, with images on: lil-bench through the service
+The two-station speeds are 1.7's release panel's, of 2026-12-15, with images on: lil-bench through the service
 (30-second cells at temperature 1, one run; prompts timed to their first token, read right after the start). The
-two-station KLD column is 1.6's default in one start, side by side with 1.5's settings on 2026-12-15, with derpk31pro's
+two-station KLD column is 1.7's default in one start, side by side with 1.6's settings on 2026-12-15, with derpk31pro's
 KLD harness and the same texts and prompts as the one-station column, which is one of the two stations alone with
-derpk31pro 1.9 (2026-12-12); 1.4's and 1.5's readings are their release panels', with the same harness. Each
-side-by-side reading (1.6 against 1.5's settings, 1.5 against 1.4.1's: each new setting off) started both stations
-afresh. The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README); the two stations' GPQA
-Diamond is 1.2's release panel's (2026-12-12, at the model card's settings with 8 questions at a time), not run again
-with 1.5's or 1.6's settings. Failover capacity, from 1.0's panel (2026-12-11): after one station's engine was stopped,
-the other one alone answered at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the
-stopped station's half of the experts from its drive as they were needed; this is not a one-station comparison, and the
-KLD was not measured while alone.
+derpk31pro 1.9 (2026-12-12); 1.4's and 1.5's readings are their release panels' and 1.6's its side-by-side comparison's,
+with the same harness. Each side-by-side reading (1.7 against 1.6's settings, 1.6 against 1.5's, 1.5 against 1.4.1's:
+each new setting off) started both stations afresh. The one-station speeds and GPQA Diamond are derpk31pro 1.8's as
+released (its README); the two stations' GPQA Diamond is 1.2's release panel's (2026-12-12, at the model card's settings
+with 8 questions at a time), not run again with 1.5's, 1.6's or 1.7's settings. Failover capacity, from 1.0's panel
+(2026-12-11): after one station's engine was stopped, the other one alone answered at 110 / 181 / 269 / 397 tokens per
+second with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the experts from its drive as they were
+needed; this is not a one-station comparison, and the KLD was not measured while alone.
 
 Older one-station KLD readings, from other trees: 0.0452 for `default` and 0.0896 for `fast` in derpk31pro 1.8's README
 (its own harness, 2026-11-21); 0.041 and 0.071-0.073 with this harness on 2026-12-09.
@@ -147,6 +162,13 @@ cp config.example.env config.env     # edit it: where the model files are
 ./duo.sh check                       # what is missing, slow, or different between the two stations
 ./duo.sh up                          # 10 to 15 minutes (the first time, about 25)
 ```
+
+The model data's download also holds `inproj/` (13 GB, since 1.7): the first projection of each of the model's 69
+linear-attention layers, made ahead of time from that layer's own statistics, which the engines load instead of
+rounding those weights at the start. It brings answers closer to the official model at the same speed: in 1.7's
+measurements 11% less KLD while writing answers (0.0261 against 0.0293) and 8% less over long prompts (0.0252
+against 0.0273). Each engine checks every file of it, and a sample of the model's own weights, as it loads; both
+stations load the same folder. Without it the engines start as 1.6 did and say how to get it.
 
 The service is then an OpenAI-compatible API on `http://127.0.0.1:8113`, model name `kimi-k3.1-pro`. `./duo.sh status`
 shows how it is doing, `./duo.sh down` stops both stations. [docs/operations.md](docs/operations.md) covers the rest.
@@ -247,7 +269,10 @@ and sends its finished rows to the other over the second cable. Both stations st
 hold the whole cache, and every answer is the same as without the split. The step that picks which earlier tokens the
 attention looks at gets 2 GiB of working memory instead of vLLM's 512 MiB, which keeps the whole GPU busy on long
 prompts. And a prompt's short last piece costs less: a last piece of up to 4,096 tokens is read together with the piece
-before it, when both fall in the same block of 16,384 tokens of the cache.
+before it, when both fall in the same block of 16,384 tokens of the cache. Since 1.7 the 69 linear-attention layers
+share out each piece as well: the first station reads its half and sends its recurrent state from a little before the
+cut across the cable, the second goes on from there through its own half, and both get the same rows as one would alone
+(for pieces of the sizes where that was checked: 2,048 to 16,384 rows on multiples of 64, but 5,568 to 5,760).
 
 **Closer answers and prompts (since 1.6).** In layers 36-92 every pick of an expert held in GPU memory now reads its
 row; before, in 48 of these 57 layers, only a token's strongest picks did and the others were given the expert's average
@@ -259,6 +284,14 @@ own experts that only CPU memory holds, up to 52 GiB, layers 72-92 first, then f
 low halves of the experts they need most to the GPU beside their 2-bit copies, where the two are joined into the
 official model's rows. The stations need not hold the same shelf: each computes only its own experts and sends their
 sum. Beside the other two changes the shelf adds little (above).
+
+**The linear-attention layers' first projection (since 1.7).** Each of the 69 linear-attention layers starts with one
+large projection, which both engines hold in 4 bits: blocks of 32 weights that share one power-of-two scale. Until 1.7
+the engines rounded the official 16-bit weights at the start, each to its nearest 4-bit value. Since 1.7 they load codes
+made ahead of time from each layer's own inputs: each block's scale chosen for the inputs it sees, then each weight
+rounded with the error of those before it carried forward. Their size, their layout and the kernel are the same, so the
+speed is too; each engine checks every file against the folder's manifest, and a sample of the model's own weights, as
+it loads.
 
 [docs/sharding-attempts.md](docs/sharding-attempts.md) lists every way we tried to split the model between the two
 stations, what each gave, and why it stayed or went.
@@ -284,6 +317,11 @@ Prefill) measured for chunked prompts in general.
 1.6's exact experts from CPU memory follow SliceMoE (Choi et al.), which keeps each expert as a high and a low slice of
 its bits and adds the low one only where it matters; here the low halves wait in CPU memory and join their experts on
 the way into the GPU while a prompt is read.
+
+1.7's split of the linear-attention layers passes a layer's state between machines so that each reads part of a
+sequence, as Linear Attention Sequence Parallelism (Sun et al.) does; here one state crosses, from the first station's
+half to the second's. Its projections made ahead of time round each weight with the error of those before it carried
+forward, as GPTQ (Frantar et al.) does.
 
 ## What it does not do
 
@@ -317,10 +355,11 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_DUO_FAILOVER_KEEP` | 0 | N > 0: a station going on alone reads the conversations under way again from its cache, less each one's last N blocks of 16,384 tokens |
 | `K31_RES_PROMPT_NOW` | 1 | which experts a prompt needs in GPU memory is decided from the piece just read; `0`: from the piece before it, as before 1.5 |
 | `K31_RES_PROMPT_NB` | 1 (0 with `CONTEXT=1M`) | up to 1,536 of a prompt's experts on their way into GPU memory at once; `0`: 768, as before 1.5 |
-| `K31_PROMPT_ROWS_SPLIT` | `dsa` with two cables, else `0` | the stations share out the sparse attention of a prompt's pieces by rows; `0`: off |
+| `K31_PROMPT_ROWS_SPLIT` | `1` with two cables (`dsa` with `CONTEXT=1M`), else `0` | the stations share out the attention of a prompt's pieces by rows, in the sparse layers and, since 1.7, the linear-attention ones: a 32K prompt's pieces 14% shorter than with the sparse layers alone, first tokens 11 to 14% sooner; `dsa`: the sparse layers only, as in 1.5 and 1.6; `0`: off |
 | `K31_INDEXER_LOGITS_MB` | 2048 | working memory for picking which earlier tokens the attention looks at; `512`: vLLM's, as before 1.5 |
 | `K31_PROMPT_JOIN` | 4096 (0 with `CONTEXT=1M`) | a prompt's last piece of up to this many tokens is read with the piece before it; `0`: off |
 | `K31_RES_PROMPT_PRICE` | `/engine/profiles/price-prompt-2bit.json` (off with `CONTEXT=1M` or 16,384-token pieces) | a prompt's experts move into GPU memory first where a 2-bit expert costs the most (layers 48-92), so the rows read as part of a prompt come out closer to the official model (inside 1.6: KLD 0.0324 against 0.0356 without it, the six long texts 0.0272 against 0.0291); `0`: one move a layer at a time, as before 1.6 |
+| `K31_INPROJ_DIR` | `inproj/` beside the stripped model, when it is there | the first projection of each linear-attention layer from that folder, made ahead of time from the layer's own statistics: answers closer to the official model at the same speed (KLD 0.0261 against 0.0293 while writing answers, 0.0252 against 0.0273 over the long texts); `0`: 1.6's rounding at the start |
 | `SHELF_GB` | `auto` (off with `CONTEXT=1M` or 16,384-token pieces) | up to 52 GiB of each station's CPU memory hold the exact halves of its 2-bit experts where they matter most, for a prompt's pieces to read. Alone against 1.5's settings it brought long prompts closer (KLD 0.0314 against 0.0358 over the long texts); inside 1.6, beside the new prompt order and `K31_POLICY`, it adds little closeness (0.0272 against 0.0276 with its copies off, within run-to-run noise), and without its copies the 32K prompts' pieces took 3.6% longer; it keeps 2.2 GiB of GPU memory from the first long prompt on; a host with less memory gets a smaller shelf; `0`: off, and that memory back |
 | `K31_POLICY` | `/engine/profiles/policy-duo-open36.json` | in layers 36-92 every pick of an expert in GPU memory reads its row, so answers come out closer to the official model (KLD 0.0292 against 0.0346 while writing answers, measured alone), at 2.7% fewer steps a second with one conversation and 3.6% with eight; `/engine/profiles/policy-joint15.json`: 1.5's |
 
@@ -418,6 +457,11 @@ Papers and articles behind what is here:
 - Keeping each expert as a high and a low half of its bits, the low half added only where it matters (1.6's exact
   experts from CPU memory): Choi et al., [SliceMoE: Bit-Sliced Expert Caching under Miss-Rate Constraints for Efficient
   MoE Inference](https://arxiv.org/abs/2512.12990).
+- Passing a linear-attention layer's state between machines, so that each reads part of a sequence (1.7's split of
+  those layers): Sun et al., [Linear Attention Sequence Parallelism](https://arxiv.org/abs/2404.02882).
+- Rounding weights with the error of those before them carried forward, from the layer's own inputs (1.7's projections
+  made ahead of time): Frantar et al., [GPTQ: Accurate Post-Training Quantization for Generative Pre-trained
+  Transformers](https://arxiv.org/abs/2210.17323).
 
 ## License
 

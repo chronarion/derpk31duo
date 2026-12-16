@@ -100,6 +100,29 @@ station() {     # station LINK-ADDRESS PEER-ADDRESS [SECOND-CABLE'S TWO]: checks
   echo "fact context $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${CONTEXT:-256K}"' 2> /dev/null)"
   echo "fact kv_format $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; echo "${KV_FORMAT:-fp8}"' 2> /dev/null)"
   echo "fact kv_draft $(bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env; case "${CONTEXT:-}" in 1M|1m) d=bf16;; *) d=fp8;; esac; echo "${KV_DRAFT:-$d}"' 2> /dev/null)"   # (duo.env's default since 1.4: fp8, bf16 with CONTEXT=1M)
+  # the KDA input projections' folder (K31_INPROJ_DIR, docs/inproj-file.md), as k31.sh resolves it: the environment's
+  # or pair.env's value, else config.env's; unset (since 1.7): inproj/ beside the stripped model when it is there; empty
+  # or 0: off. Both engines must load the same folder, or neither: check compares the manifests (fact inproj: a manifest,
+  # off, absent: no folder at the default place, missing: none where one was named), and up turns the folder off on both
+  # stations when only one of them has it (a missing folder never stops a start)
+  local ipr ipw ipd ips
+  ipr=$(K31_INPROJ_DIR_ENV="${K31_INPROJ_DIR-@unset@}" bash -c 'set -a; [ -f config.env ] && . ./config.env; [ -f config.local.env ] && . ./config.local.env
+    v=$K31_INPROJ_DIR_ENV; [ "$v" = @unset@ ] && v=${K31_INPROJ_DIR-@unset@}
+    if [ "$v" = @unset@ ]; then echo "default $(dirname "${MODEL:-/}")/inproj"; else echo "given $v"; fi' 2> /dev/null)
+  ipw=${ipr%% *} ipd=${ipr#* }
+  if [ "$ipw" = given ] && { [ -z "$ipd" ] || [ "$ipd" = 0 ]; }; then
+    echo "ok the KDA input projections: the plain cast (K31_INPROJ_DIR off)"
+    echo "fact inproj off"
+  elif [ -f "$ipd/manifest.json" ] && ips=$(sha256sum "$ipd/manifest.json" 2> /dev/null | cut -c1-16) && [ -n "$ips" ]; then
+    echo "ok the KDA input projections come from $ipd (manifest $ips)"
+    echo "fact inproj $ips"
+  elif [ "$ipw" = default ]; then
+    echo "note no inproj/ beside the stripped model ($ipd): the KDA input projections' plain cast, as in 1.6. That folder brings answers closer to the official model at the same speed: hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include \"inproj/*\" --local-dir $(dirname "$ipd")"
+    echo "fact inproj absent"
+  else
+    echo "PROBLEM K31_INPROJ_DIR=$ipd: no readable manifest.json there. Put the folder there (the same on both stations), or set K31_INPROJ_DIR=0 for the plain cast"
+    echo "fact inproj missing"
+  fi
   echo "code $(code_hash)"
   echo "image $(docker image inspect -f '{{.Id}}' "$IMG" 2> /dev/null | cut -c8-19)"
 }
@@ -148,7 +171,7 @@ check() {       # every check, on both stations at once, then the two compared; 
   there "test -f duo.sh" 2> /dev/null || { [ "${CODE:-1}" = 0 ] && return 0; die "the code is not on the other station yet (./duo.sh sync)"; }
   mkdir -p "$STATE"
   station "$LINK_HERE" "$LINK_OTHER" "$LINK2_HERE" "$LINK2_OTHER" > "$STATE/.check-here" 2>&1 & local p=$!
-  b=$(there "ROLE=$(other_role)${CONTEXT:+ CONTEXT=$(printf %q "$CONTEXT")} ./duo.sh _station $LINK_OTHER $LINK_HERE $LINK2_OTHER $LINK2_HERE" 2>&1)   # (pair.env's CONTEXT: the other's checks too)
+  b=$(there "ROLE=$(other_role)${CONTEXT:+ CONTEXT=$(printf %q "$CONTEXT")}${K31_INPROJ_DIR+ K31_INPROJ_DIR=$(printf %q "$K31_INPROJ_DIR")} ./duo.sh _station $LINK_OTHER $LINK_HERE $LINK2_OTHER $LINK2_HERE" 2>&1)   # (pair.env's CONTEXT and K31_INPROJ_DIR: the other's checks too, as its engine gets them)
   wait $p; a=$(cat "$STATE/.check-here"); rm -f "$STATE/.check-here"
   for l in "this station:$a" "the other station:$b"; do
     echo "${l%%:*}"
@@ -175,6 +198,20 @@ check() {       # every check, on both stations at once, then the two compared; 
       echo "  PROBLEM $_n differs between the stations' config.env ($fa here, $fb there): both engines must run the same. Set $_n in pair.env instead (duo.sh gives both the same)"; bad=1
     fi
   done
+  fa=$(fact_of "$a" inproj) fb=$(fact_of "$b" inproj)
+  INPROJ_ONE=""                                  # (set: up turns the folder off on both stations)
+  case "$fa:$fb" in
+    *missing*|:*|*:) ;;                          # (that station's own PROBLEM, or no fact)
+    off:off|off:absent|absent:off|absent:absent) ;;   # (neither station: the plain cast on both, each one's line says why)
+    off:*|absent:*)
+      INPROJ_ONE=1
+      echo "  warn the KDA input projections' folder is on the other station only (manifest $fb there, $fa here): both engines run the plain cast until both stations have it (./duo.sh sync --data copies a Hugging Face download's whole folder)" ;;
+    *:off|*:absent)
+      INPROJ_ONE=1
+      echo "  warn the KDA input projections' folder is on this station only (manifest $fa here, $fb there): both engines run the plain cast until both stations have it (./duo.sh sync --data copies a Hugging Face download's whole folder)" ;;
+    *) [ "$fa" = "$fb" ] || {
+         echo "  PROBLEM the stations would load different KDA input projections (K31_INPROJ_DIR's manifest: $fa here, $fb there): both engines must load the same folder, or neither"; bad=1; } ;;
+  esac
   fa=$(fact_of "$a" cable_mtu) fb=$(fact_of "$b" cable_mtu)
   [ -n "$fa" ] && [ -n "$fb" ] && [ "$fa" != "$fb" ] && echo "  warn the cable's two ends have different MTUs ($fa here, $fb there): set 9000 on both"
   # (a station whose record store holds only part of the experts must not serve alone; ALONE says which may)
@@ -349,6 +386,9 @@ up() {
   same_code || sync
   check > "$STATE/check.log" 2>&1 || { cat "$STATE/check.log"; die "fix the lines marked PROBLEM first"; }
   warnings "$STATE/check.log"
+  # the KDA input projections' folder on one station only (check's warn line): the plain cast on both, as their
+  # handshake needs; K31_INPROJ_DIR=0 reaches both engines (exported: the other station's start takes the K31_ settings)
+  if [ -n "${INPROJ_ONE:-}" ]; then export K31_INPROJ_DIR=0; fi
   local t0 p="" a="" b="" t st
   t0=$(date +%s)
   local ha="http://$LINK_HERE:$ENGINE_PORT/health" hb="http://$LINK_OTHER:$ENGINE_PORT/health"

@@ -83,7 +83,7 @@ def install(log) -> None:
             N, K = w.shape
             if K % 128:
                 return orig_pw(self, layer)
-            q, sft = mxfp4dg.prepare(w)
+            q, sft = mxfp4dg.prepare(w, prefix)      # (K31_INPROJ_DIR: the KDA input projections from a folder)
             layer._k31_dg4 = (q, sft, N)
             from . import vstub
             vstub.tag_in(layer, prefix)          # K31_V_ATTN65 (timing only)

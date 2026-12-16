@@ -44,16 +44,28 @@ BLK = os.environ.get("K31_KDA_BLK", "0") == "1"
 EARLY = os.environ.get("K31_MX8_EARLY", "0") == "1"
 
 
-def prepare(w: torch.Tensor):
+def prepare(w: torch.Tensor, prefix: str = ""):
     """BF16 weight [N, K] -> (codes int8 [Np, K / 2], packed scales in DeepGEMM's layout); Np = N, or N rounded up to
-    128 with K31_MXFP4_PAD."""
+    128 with K31_MXFP4_PAD. K31_INPROJ_DIR (inprojfile.py): a KDA input projection's codes and scales (prefix: its
+    module name) come from that folder instead of the cast; the padding rows, the layout and everything after are the
+    same. Without it: the cast, as before."""
     from deep_gemm.utils.math import per_token_cast_to_fp4
+    from . import inprojfile
     N, K = w.shape
     assert K % 128 == 0
-    if PAD and N % 128:
-        w = torch.cat([w, w.new_zeros(128 - N % 128, K)])
-        N = w.shape[0]
-    q, sf = per_token_cast_to_fp4(w.to(torch.bfloat16).contiguous(), use_ue8m0=True, gran_k=32)
+    pre = inprojfile.codes(w, prefix) if inprojfile.on() else None
+    if pre is not None:
+        q, sf = pre
+        if PAD and N % 128:                      # (zero rows: the cast's codes and scales of zeros, as below)
+            zq, zsf = per_token_cast_to_fp4(w.new_zeros(128 - N % 128, K).to(torch.bfloat16), use_ue8m0=True,
+                                            gran_k=32)
+            q, sf = torch.cat([q, zq]), torch.cat([sf, zsf])
+            N = q.shape[0]
+    else:
+        if PAD and N % 128:
+            w = torch.cat([w, w.new_zeros(128 - N % 128, K)])
+            N = w.shape[0]
+        q, sf = per_token_cast_to_fp4(w.to(torch.bfloat16).contiguous(), use_ue8m0=True, gran_k=32)
     sft = _dg().transform_sf_into_required_layout(sf, N, K, [1, 32])
     q = q.contiguous()
     if BLK and tuple(q.shape) == (49408, 3584):

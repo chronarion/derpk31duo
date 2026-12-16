@@ -71,7 +71,9 @@ OFF=$RUN
   || fail "off (rc $RC): $(echo "$OUT" | tail -2 | tr '\n' ' ')"
 run empty repo fast KDA_RECOVER=
 { [ "$RC" = 0 ] && [ "$RUN" = "$OFF" ] && [ -z "$CHAT" ]; } && pass "KDA_RECOVER= (empty): the same docker commands as 0" || fail "empty (rc $RC)"
-if git -C "$SRC" cat-file -e v1.6:engine/k31.sh 2>/dev/null; then
+# (release 1.6 is derpk31pro's, from before RecoverSSM; in derpk31duo, whose own v1.6 already runs it, there is nothing
+# to compare with)
+if git -C "$SRC" cat-file -e v1.6:engine/k31.sh 2>/dev/null && ! git -C "$SRC" show v1.6:engine/k31.sh | grep -q -- '--use-replayssm'; then
   mkdir -p "$W/repo16/engine" "$W/repo16/tools/runner/universes"
   git -C "$SRC" show v1.6:engine/k31.sh > "$W/repo16/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$W/repo16/engine/"
   config repo16
@@ -82,7 +84,7 @@ if git -C "$SRC" cat-file -e v1.6:engine/k31.sh 2>/dev/null; then
       || fail "$p: differs from 1.6: $(diff <(echo "$R16" | tr ' ' '\n') <(echo "$R17" | tr ' ' '\n') | head -6 | tr '\n' ' ')"
   done
 else
-  echo "SKIP the comparison with release 1.6's k31.sh (git cannot show v1.6:engine/k31.sh here)"
+  echo "SKIP the comparison with release 1.6's k31.sh (git cannot show a v1.6:engine/k31.sh from before RecoverSSM here)"
 fi
 run on repo fast
 ON=$RUN

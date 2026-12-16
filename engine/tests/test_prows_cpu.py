@@ -374,6 +374,7 @@ if have_v:
 
 def mk_kda():
     lay = NS(kda_prefill_backend="flashkda", tp_size=1, gemm_rs_ar=None, prefix="L.kda", _k31_rows_conv="three",
+             local_projection_size=12288,
              _flashkda_buffer_specs=(((1, 16384, 96, 128), torch.bfloat16), ((8, 96, 128, 128), torch.float32),
                                      ((8, 96, 128, 128), torch.float32), ((64,), torch.uint8)),
              kv_cache=[torch.zeros(4, 3, 36864), torch.zeros(1)], in_proj_qkvgfab=Lin(64, 64), f_b_proj=Lin(64, 64),
@@ -396,6 +397,18 @@ for T in (2048, 2112, 2304, 4032, 4096, 6080, 7104, 8192, 16384):
     ok &= p == (T, m, P.n_blocks(T, m)) and m % 64 == 0 and m - P.KDA_LEAD - P.CONV_ROWS > 0
 check("12. KDA layers: pieces of 2,048-16,384 rows on 64 (8,192, 16,384 and real prompts' last pieces: 2,112, 2,304, "
       "4,032, 6,080, 7,104) split on 64 nearest T / 2 (B's recurrence from 64 rows before the cut)", ok)
+w0 = P.rules_word()
+P.KDA_SIZES, P.KDA_ALIGN = frozenset({8192, 16384}), 128
+P.new_forward()
+ok = P._decide("kda", lay, torch.empty(8192, 8), kda_am(8192)) == (8192, 4096, P.n_blocks(8192, 4096))
+P.new_forward()
+ok &= P._decide("kda", lay, torch.empty(6080, 8), kda_am(6080)) is None and \
+    P._E["refused"].get("kda: a piece size the sweep did not pass", 0) >= 1
+ok &= P.kda_split_cut(6080) == 3072 and P.kda_split_cut(4032) == 2048 and P.rules_word() != w0
+P.KDA_SIZES, P.KDA_ALIGN = None, 64
+check("12. K31_PROMPT_ROWS_KDA_SIZES / _ALIGN (U5c's rule): only the listed sizes split, the cut on 128 rows (6,080 -> "
+      "3,072, 4,032 -> 2,048), and the settings' checksum (the rows region's handshake) changes with them",
+      ok and P.rules_word() == w0)
 P.new_forward()
 check("12. not split: a piece of 5,000 rows (not a multiple of 64: UR5's two differing rows), the reason counted",
       P._decide("kda", lay, torch.empty(5000, 8), kda_am(5000)) is None and
@@ -407,9 +420,13 @@ for what, am, T in (("a prefix-cache checkpoint inside the piece", kda_am(8192, 
 check("12. a state of 6,291,456 B and a window of 442,368 B fill the messages exactly",
       P._kda_bytes(lay) == (P.KDA_STATE_BYTES, P.KDA_CONV_BYTES), str(P._kda_bytes(lay)))
 lay16 = mk_kda()
-lay16.kv_cache = [torch.zeros(4, 3, 36864, dtype=torch.bfloat16), torch.zeros(1)]
-check("12. the engine's BF16 window (vLLM's mamba_cache_dtype auto): 221,184 B, within the message",
+lay16.kv_cache = [torch.zeros(4, 7, 36864, dtype=torch.bfloat16), torch.zeros(1)]
+check("12. the engine's slot (BF16: vLLM's mamba_cache_dtype auto; 3 + 4 drafts' columns: 516,096 B, which window RS3's "
+      "build refused): the window that crosses is the prefill's 3 columns, 221,184 B, within the message",
       P._kda_bytes(lay16) == (P.KDA_STATE_BYTES, 221184), str(P._kda_bytes(lay16)))
+P.new_forward()
+check("12. ... and such a layer's piece splits (no 'state size' refusal)",
+      P._decide("kda", lay16, torch.empty(8192, 8), kda_am(8192)) == (8192, 4096, P.n_blocks(8192, 4096)))
 nr = dict(P._E["refused"])
 check("12. refusals counted by reason (the lockstep's line shows them)",
       nr.get("kda: a prefix-cache checkpoint inside the piece", 0) >= 1 and nr.get("kda: rows", 0) >= 1 and

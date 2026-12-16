@@ -15,6 +15,10 @@ test_rows_kda_gpu.py, duo/test_ycx.py) run the pieces, tests/test_prows_cpu.py c
   K31_PROMPT_ROWS_BLOCKS=4    Y blocks a station's rows go in (each posted as o_proj has written it; at least 512 rows)
   K31_PROMPT_ROWS_CKSUM=1     the receiver sums the landed rows and messages and compares them with the sender's sums
   K31_PROMPT_ROWS_DSA_CUT=half  the sparse layers' cut: T / 2 on 64 rows (half), or the indexer plan's boundary nearest it
+  K31_PROMPT_ROWS_KDA_ALIGN=64  the KDA layers' cut: on this many rows (64 or 128) nearest T / 2
+  K31_PROMPT_ROWS_KDA_LEAD=64   B's KDA recurrence starts this many rows before the cut (A's FlashKDA checkpoint there)
+  K31_PROMPT_ROWS_KDA_SIZES=    piece sizes whose KDA layers split (a comma list; empty: every multiple of 64 rows), as
+                                unit U5c's sweep found them equal to the whole call for the cut and lead above
 
 The rule. A step is split when it is one prompt request's piece of at least K31_PROMPT_ROWS_MIN (2,048) rows and
 nothing else (no decode rows, no second prompt: lsadmit.py runs a prompt piece alone while other conversations decode),
@@ -73,6 +77,14 @@ KDA_LEAD = int(os.environ.get("K31_PROMPT_ROWS_KDA_LEAD", "64") or 64)
 # order); "boundary": the plan's sub-chunk boundary nearest T / 2 (Phase 1's rule: lopsided where the boundaries are far
 # apart, and a part under 2,048 rows then takes another q_b_proj kernel: RS refused 7 pieces of 2,112-7,104 rows so)
 DSA_CUT = os.environ.get("K31_PROMPT_ROWS_DSA_CUT", "half") or "half"
+KDA_ALIGN = int(os.environ.get("K31_PROMPT_ROWS_KDA_ALIGN", "64") or 64)
+if KDA_ALIGN % 64 or KDA_ALIGN <= 0:
+    raise RuntimeError(f"K31_PROMPT_ROWS_KDA_ALIGN={KDA_ALIGN}: a multiple of 64")
+# UR5b (12-13 10:54): B's rows right after a 64-row lead differ from the whole call's at some piece sizes and cuts (4,032 /
+# 6,080 / 7,104 / 5,000 rows) and not at others (8,192 / 16,384 / 2,112 / 2,304 / 4,996): FlashKDA's own source is not in
+# the image, so unit U5c sweeps sizes x cuts x leads and these settings take what it found equal
+KDA_SIZES = frozenset(int(v) for v in (os.environ.get("K31_PROMPT_ROWS_KDA_SIZES", "") or "").replace(",", " ").split()) \
+    or None
 KDA_STATE_BYTES = 96 * 128 * 128 * 4      # one recurrent state, all heads, FP32 (the M1 / M2 areas' size)
 KDA_CONV_BYTES = CONV_ROWS * 3 * 96 * 128 * 4
 
@@ -137,6 +149,19 @@ def kda_cut(T: int, chunk: int = None) -> int:
     hi = lo + c
     m = lo if (T - 2 * lo) <= (2 * hi - T) else hi
     return max(c, min(T - c, m))
+
+
+def kda_split_cut(T: int) -> int:
+    """The build's KDA cut: on K31_PROMPT_ROWS_KDA_ALIGN rows nearest T / 2."""
+    return kda_cut(T, KDA_ALIGN)
+
+
+def rules_word() -> int:
+    """A checksum of the settings both stations must share for their decisions to agree (the rows region's handshake)."""
+    import zlib
+    txt = (f"{SPLIT}|{MIN_ROWS}|{BLOCKS}|{int(CKSUM)}|{DSA_CUT}|{KDA_CHUNK}|{KDA_ALIGN}|{KDA_LEAD}|"
+           f"{','.join(map(str, sorted(KDA_SIZES))) if KDA_SIZES else ''}")
+    return zlib.crc32(txt.encode()) & 0xFFFFFFFF
 
 
 def part(me: int, T: int, m: int) -> tuple:
@@ -561,13 +586,17 @@ def _plan_kda(layer, hidden_states, am):
     if sb > KDA_STATE_BYTES or cb > KDA_CONV_BYTES:
         return _no("kda", "state size", f"the KDA layers keep today's forward: a state of {sb} B / window of {cb} B "
                                          f"(the messages hold {KDA_STATE_BYTES} / {KDA_CONV_BYTES})")
+    if KDA_SIZES is not None and T not in KDA_SIZES:
+        return _no("kda", "a piece size the sweep did not pass", f"a {T}-row piece is not among "
+                                                                   f"K31_PROMPT_ROWS_KDA_SIZES: its KDA layers keep "
+                                                                   f"today's forward (logged once)")
     if T % KDA_CHUNK:                                    # (UR5 12-13: equal at 8,192 / 16,384 rows, but at 5,000 two of
         return _no("kda", "a piece not on 64 rows",      # B's rows differ, with either convolution: FlashKDA's last,
                    f"a {T}-row piece is not a multiple of {KDA_CHUNK} rows: its KDA layers keep today's forward (UR5: "
                    f"a partial last chunk gives two of B's rows other bits; every prompt piece of 2,048+ rows in window "
                    f"RS was a multiple of 64)")       # partial chunk; vLLM's prompt pieces end on 64 but the last tail)
     try:
-        m = kda_cut(T)
+        m = kda_split_cut(T)
     except ValueError:
         return _no("kda", "parts")
     if m < MIN_PART or T - m < MIN_PART or m - KDA_LEAD - CONV_ROWS < 0:
@@ -624,14 +653,19 @@ def _conv_meta(n: int):
 
 
 def _kda_bytes(layer) -> tuple:
-    """(a recurrent state's bytes as FlashKDA writes it, a convolution slot's bytes)."""
+    """(a recurrent state's bytes as FlashKDA writes it, the convolution window's bytes that cross). The window is the
+    slot's first CONV_ROWS columns, the only ones vLLM's prefill convolution reads and writes: a slot keeps 3 + the
+    drafts' columns (MambaStateShapeCalculator.kda_state_shape's num_spec: 7 with 4 drafts), and the speculative ones
+    stay as each station has them, as the whole call leaves them (window RS3 refused every KDA split over the whole
+    slot's 516,096 B)."""
     spec = layer._flashkda_buffer_specs[1]                # ((N, H, D, D), the state dtype): FlashKDA's final state
     import torch
     n = 1
     for s in spec[0][1:]:
         n *= int(s)
     conv = layer.kv_cache[0]
-    return n * torch.empty((), dtype=spec[1]).element_size(), conv[0].numel() * conv.element_size()
+    return (n * torch.empty((), dtype=spec[1]).element_size(),
+            3 * layer.local_projection_size * CONV_ROWS * conv.element_size())
 
 
 def _decide(kind: str, mod, hidden_states, am):
@@ -751,6 +785,8 @@ def kda_layer(layer, hidden_states, T: int, m: int, nb: int, idx: int, fresh: bo
     P, D, H = layer.local_projection_size, layer.head_dim, layer.local_num_heads
     conv_raw, rec = layer.kv_cache[:2]
     conv = conv_raw if is_conv_state_dim_first() else conv_raw.transpose(-1, -2)
+    win = conv[..., :CONV_ROWS]                          # (the window the prefill reads and writes; [lines, channels, 3])
+    channels = 3 * layer.local_projection_size
     cw = layer.conv1d.weight.view(layer.conv1d.weight.size(0), layer.conv1d.weight.size(2))
     slot = md.non_spec_state_indices_tensor[:1]
     slot64 = slot.long()
@@ -762,8 +798,8 @@ def kda_layer(layer, hidden_states, T: int, m: int, nb: int, idx: int, fresh: bo
     proj = layer.in_proj_qkvgfab(hidden_states[r0:r1])[0]
     sizes = [3 * P, P, D, H] + ([layer.in_proj_padding] if layer.in_proj_padding else [])
     mixed, g_st, f_a, beta = proj.split(sizes, dim=-1)[:4]
-    if me == 1:                                          # the window: rows m - 67 .. m - 65, B's own, in the state's dtype
-        conv.index_copy_(0, slot64, mixed[:CONV_ROWS].to(conv.dtype).t().unsqueeze(0))
+    if me == 1:                                          # the window: the rows before B's start, its own, in the state's
+        win[slot64] = mixed[:CONV_ROWS].to(conv.dtype).t().unsqueeze(0)            # dtype (the other columns untouched)
         mixed, g_st, f_a, beta = mixed[CONV_ROWS:], g_st[CONV_ROWS:], f_a[CONV_ROWS:], beta[CONV_ROWS:]
     n = mixed.shape[0]                                   # A: m rows; B: T - m + 64
     g1 = rearrange(layer.f_b_proj(f_a)[0], "n (h d) -> 1 n h d", d=D)
@@ -795,7 +831,7 @@ def kda_layer(layer, hidden_states, T: int, m: int, nb: int, idx: int, fresh: bo
         _flashkda_prefill(q, k, v, g1, beta, layer.A_log, layer.dt_bias, layer.gate_lower_bound, init, qsl, out, fin,
                           ws)
         rec[slot] = fin.to(rec.dtype)                    # (vLLM: recurrent_state[indices] = last.to(its dtype))
-        rx.msg_view(rowsx.M2, False, sb, tuple(conv_raw.shape[1:]), conv_raw.dtype).copy_(conv_raw[slot64][0])
+        rx.msg_view(rowsx.M2, False, sb, (channels, CONV_ROWS), conv.dtype).copy_(win[slot64][0])
         rx.send_msg(rowsx.M2, sb + cb, tag, bound)
         o_rows, g2 = out[:, lead:], g_st[lead:]
     rows = o_rows.shape[1]
@@ -808,8 +844,7 @@ def kda_layer(layer, hidden_states, T: int, m: int, nb: int, idx: int, fresh: bo
     if me == 0:                                          # the piece's last state and window (M2) into the slots
         rx.wait_msg(rowsx.M2, sb + cb, tag, mtag, bound, CKSUM)
         rec[slot] = rx.msg_view(rowsx.M2, True, 0, (1, H, D, D), sdt).to(rec.dtype)
-        conv_raw.index_copy_(0, slot64, rx.msg_view(rowsx.M2, True, sb, (1,) + tuple(conv_raw.shape[1:]),
-                                                    conv_raw.dtype))
+        win[slot64] = rx.msg_view(rowsx.M2, True, sb, (1, channels, CONV_ROWS), conv.dtype)
     _E["n"]["kda"] += 1
     return Y.clone() if fresh else Y
 
