@@ -781,6 +781,14 @@ BAND_EAGER_TIMEOUT_US = float(os.environ.get("K31_BAND_EAGER_TIMEOUT_US", "5000"
 BAND_BULK = os.environ.get("K31_BAND_BULK", "0") == "1"
 BAND_BULK_MIN = int(os.environ.get("K31_BAND_BULK_MIN", "48"))
 _BULK: list = [None]
+# K31_BAND_IDLE_S=S (> 0, with K31_BAND_BULK=1; 0 = off): once start-up is over and no step has begun or ended for S
+# seconds, a thread parks the sidecar's service kernel with the bulk switch (band.Bulk.park_if), so an idle RTX stops
+# spinning. Nothing else changes: every step already calls set_mode first, and a decode step's set_mode(False)
+# restarts the kernel and waits for the acknowledgement (~0.2 ms) before its calls go out, as after every prompt
+# chunk. The step's start is stamped before set_mode and the park holds set_mode's lock, so a step that begins while
+# the park runs waits for it and then restarts the kernel.
+BAND_IDLE_S = float(os.environ.get("K31_BAND_IDLE_S", "0") or 0)
+_LAST_STEP: list = [time.time()]                            # time.time() at the last step's start or end
 BAND_WAIT_S = float(os.environ.get("K31_BAND_WAIT_S", "1200"))            # bind waits this long for the sidecar
 BAND_FUSED = os.environ.get("K31_BAND_FUSED", "1") == "1"   # 2 launches per call (rtxband_fused.cu) instead of 6
 # K31_BAND_SIDE=1: the band send (plan + MXFP8 rows + mailbox release) on its own side stream forked after the router,
@@ -3053,7 +3061,8 @@ def _patch_runner(module) -> None:
         return bool(per) and max(per) > _SPLIT["P"]
 
     def execute_model(self, *args, **kwargs):
-        if COMMIT_SIDE:                                          # K31_COMMIT_SIDE: the last step's postprocess is done
+        _LAST_STEP[0] = time.time()                              # K31_BAND_IDLE_S: before this step's set_mode
+        if COMMIT_SIDE:                                         # K31_COMMIT_SIDE: the last step's postprocess is done
             from . import commitside                             # before this step reads or writes any of its state
             commitside.join()
         so = args[0] if args else kwargs.get("scheduler_output")
@@ -3110,6 +3119,7 @@ def _patch_runner(module) -> None:
         finally:
             _IN_EXEC[0] = False
             _SPLIT["decode"] = False
+            _LAST_STEP[0] = time.time()
         if _DMODE.ON and forward:
             _DMODE.DUO.after_forward(so)
         if MEM_PEAK:
@@ -4236,6 +4246,36 @@ def _shelf_fill() -> None:
     shelf.start(LAYERS, layout, HI2, selfcheck=SELFCHECK)
 
 
+def _band_idle_start() -> None:
+    """K31_BAND_IDLE_S: the thread that parks the RTX band's service kernel while no step runs (from the end of
+    start-up on: the warm-up steps and graph capture never meet a kernel parked this way)."""
+    if BAND_IDLE_S <= 0 or _BULK[0] is None or _BAND.get("idle_thread") is not None:
+        return
+    import threading
+
+    def idle() -> bool:
+        return not _IN_EXEC[0] and time.time() - _LAST_STEP[0] >= BAND_IDLE_S
+
+    def loop() -> None:
+        look = min(max(BAND_IDLE_S / 4, 0.25), 5.0)
+        while True:
+            time.sleep(look)
+            b = _BULK[0]
+            try:
+                if b is not None and idle() and b.park_if(idle):
+                    if b.idle_parks <= 3 or b.idle_parks % 100 == 0:
+                        _LOG(f"band idle: no step for {BAND_IDLE_S:g} s, the RTX's service kernel parked "
+                             f"(idle park {b.idle_parks}); the next decode step restarts it")
+            except Exception as ex:                              # noqa: BLE001  (the next step's set_mode reports)
+                _LOG(f"band idle: park failed ({type(ex).__name__}: {ex})")
+
+    _LAST_STEP[0] = time.time()
+    t = threading.Thread(target=loop, name="k31-band-idle", daemon=True)
+    _BAND["idle_thread"] = t
+    t.start()
+    _LOG(f"band idle: the RTX's service kernel parks after {BAND_IDLE_S:g} s without a step (K31_BAND_IDLE_S)")
+
+
 def _patch_worker(module) -> None:
     """The residency starts ticking when the worker's start-up (profile run, kernel warm-up steps, graph capture; or
     the eager path) is over: residency.start_serving, also when start-up fails part-way."""
@@ -4261,6 +4301,7 @@ def _patch_worker(module) -> None:
             if os.environ.get("K31_ACC_LEDGER", ""):  # the ledger's flusher may make CUDA calls from here on
                 from . import ledger
                 ledger.serving()
+            _band_idle_start()                       # K31_BAND_IDLE_S: idle parks from here on
     compile_or_warm_up_model._k31 = True
     cls.compile_or_warm_up_model = compile_or_warm_up_model
 
