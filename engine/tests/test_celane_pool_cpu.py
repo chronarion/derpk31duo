@@ -18,6 +18,16 @@ a later tick maps the slot to its new expert (owner set, generation + 1).
    rewrites must FAIL (a call reads stale bytes), which shows that test 2 can see the hazard the check guards.
 4. Speculation is used: with every record hit and no rewrites, the lane records of the first `bufs` units of every
    layer but the first come from copies made ahead of the plan.
+5. K31_PROMPT_TICK_LATE's place in a layer's expert step.
+6. K31_PROMPT_SPEC_EARLY (copies into the slots used longest ago, in groups by their last expand): test 2's runs with it
+   (buffers 1-4) read the same rows in the same calls with no stale read; every placement takes the slots used longest
+   ago first; with every record hit the copies ahead are used as without it.
+7. K31_RES_PROMPT_BESIDE in a layer's expert step (host order): the join before anything of the step, the sub-tick after
+   its last kernel, and the next layer's copies ahead after that sub-tick (on a layer with one; elsewhere where they
+   were); off, the sub-tick stays before the plan.
+8. The order a plan takes from the copies ahead (Pool.pre, with K31_RES_PROMPT_BESIDE): the same candidates, places,
+   shelf choice and shelf count as computing them at the plan, whenever the residency's version is unchanged; a change
+   made without a new version is visible (so the version is what guards it).
 Run in the engine image, CPU only (from the repository root):
     docker run --rm --network none --cpuset-cpus 58 --user $(id -u):$(id -g) -e HOME=/tmp \
         -v "$PWD/engine":/engine:ro --entrypoint python3 vllm/vllm-openai:kimi-k31 /engine/tests/test_celane_pool_cpu.py
@@ -207,7 +217,7 @@ def tick(world, st, rate, sim):
 
 
 def run_seq(seed, sizes, T_list, H, share, lanes, bufs, xside, spec, rate, forwards=3, between=4,
-            break_claim=False, spec_rows=0, same_ids=False, spec_last=0):
+            break_claim=False, spec_rows=0, same_ids=False, spec_last=0, early=0):
     """`forwards` prompt forwards over the layers -> [(layer, rows read, read list, ids)] per MegaMoE call, pool."""
     rng = random.Random(seed * 7919 + 13)
     world = World(rng, sizes, H)
@@ -260,6 +270,7 @@ def run_seq(seed, sizes, T_list, H, share, lanes, bufs, xside, spec, rate, forwa
     base.setflag("K31_PROMPT_SPEC", int(spec))
     base.setflag("K31_PROMPT_SPEC_ROWS", spec_rows)      # 0: copies ahead whatever the forward's rows (the cases
     base.setflag("K31_PROMPT_SPEC_LAST", spec_last)      # here have 12-200 rows; the default is 256)
+    base.setflag("K31_PROMPT_SPEC_EARLY", early)
     order = sorted(world.layers)
     fixed = {}                                           # same_ids: a layer's picks are the same in every forward
     bad = []
@@ -467,6 +478,231 @@ def part5():
           "layer, the same credit", ok, "(" + "; ".join(detail) + ")" if detail else "")
 
 
+def part6():
+    """K31_PROMPT_SPEC_EARLY: test 2's cases with buffers 1-4; the slots each placement takes; the copies ahead used."""
+    ages = []                                            # (slots used longest ago first?, details)
+    orig_free = celane.Pool._free
+
+    def free_logged(self, n_slots, live, useq, n):
+        out = orig_free(self, n_slots, live, useq, n)
+        if base.flags.on("K31_PROMPT_SPEC_EARLY"):
+            rest = [p for p in range(n_slots) if p not in live and p not in out]
+            ok = all(useq[out[i]] <= useq[out[i + 1]] for i in range(len(out) - 1)) and \
+                (not out or not rest or max(useq[p] for p in out) <= min(useq[p] for p in rest))
+            ages.append(ok)
+        return out
+    celane.Pool._free = free_logged
+    n, failed = 0, []
+    try:
+        for ci, (sizes, T_list, H) in enumerate(CASES):
+            for rate in (-1.0, 0.0, 0.2):
+                for seed in range(4):
+                    ref, ref_bad, _ = run_seq(seed, sizes, T_list, H, 0.75, 1, 2, False, False, rate)
+                    if ref_bad:
+                        failed.append(f"reference case {ci} rate {rate} seed {seed}: {ref_bad[0]}")
+                        continue
+                    for share, lanes, bufs, xside in ((1.0, 2, 3, True), (1.0, 2, 4, True), (0.75, 1, 2, False),
+                                                      (1.0, 1, 1, True), (0.5, 2, 4, False)):
+                        n += 1
+                        try:
+                            calls, bad, _ = run_seq(seed, sizes, T_list, H, share, lanes, bufs, xside, True, rate,
+                                                    early=1)
+                        except AssertionError as e:
+                            failed.append(f"case {ci} rate {rate} seed {seed} bufs {bufs}: {e}")
+                            continue
+                        if bad or not same(calls, ref):
+                            failed.append(f"case {ci} rate {rate} seed {seed} share {share} lanes {lanes} bufs {bufs} "
+                                          f"xside {xside}: {bad[0] if bad else 'calls differ from the lane without the pool'}")
+    finally:
+        celane.Pool._free = orig_free
+        base.setflag("K31_PROMPT_SPEC_EARLY")
+    check(f"K31_PROMPT_SPEC_EARLY on simulated streams: every call reads its records, the same rows and calls as without "
+          f"the pool ({n} runs, buffers 1-4)", not failed, f"({len(failed)} failing: {'; '.join(failed[:4])})" if failed else "")
+    check(f"K31_PROMPT_SPEC_EARLY: every placement takes the free slots used longest ago first ({len(ages)} placements)",
+          ages and all(ages), f"{ages.count(False)} not")
+    ok, detail = True, []
+    for bufs in (2, 3, 4):
+        sizes, T = (640, 640, 640, 640), 1000
+        _, bad, st = run_seq(1, sizes, (T,), 20, 1.0, 2, bufs, True, True, 0.0, forwards=2, between=0, early=1)
+        want = bufs * celane.take(1.0, R) * (st.get("layers", 0) - 1)
+        ok &= not bad and st.get("used", 0) == want and st.get("stale", 0) == 0
+        detail.append(f"bufs {bufs}: {st.get('used', 0)} of {st.get('lane', 0)} ahead (want {want})")
+    base.setflag("K31_PROMPT_SPEC_EARLY")
+    check("K31_PROMPT_SPEC_EARLY, every record hit: the first units' records come from copies made ahead, as without it",
+          ok, "(" + "; ".join(detail) + ")")
+
+
+def part7():
+    """K31_RES_PROMPT_BESIDE: the host order of a layer's expert step (lane and pool replaced by recorders)."""
+    import contextlib
+    torch.cuda.current_stream = lambda device=None: base._MAIN
+    torch.cuda.Stream = lambda device=None, **kw: base._Stream()
+    torch.cuda.Event = lambda **kw: base._Event()
+    torch.cuda.stream = lambda s_: contextlib.nullcontext()
+    torch.cuda.synchronize = lambda device=None: None
+    rng = random.Random(5)
+    ev = []
+
+    class Res:
+        accepted = True
+        eager_tokens = 0
+
+        def __init__(self, beside):
+            self.beside = beside
+
+        def sub_layer(self, layer, first):
+            return (layer - first) % 2 == 1
+
+        def join_layer(self, idx):
+            ev.append(("join", idx))
+            return False
+
+        def det_prompt_sub(self, idx, first):
+            ev.append(("sub", idx))
+            return 0
+
+        def tick(self, n):
+            ev.append(("tick", n))
+    saved = (celane.get, celane.set_mode, celane.rounds_pool, celane.speculate)
+    lane = types.SimpleNamespace(streams=[], pool=None)
+    celane.get = lambda st, dev, share: lane
+    celane.set_mode = lambda ln, pool: None
+
+    def rounds_pool(orig, mod, st, x, *a, **k):
+        ev.append(("rounds", st.idx))
+        return torch.zeros(x.shape[0], 4, dtype=torch.float64)
+    celane.rounds_pool = rounds_pool
+    celane.speculate = lambda ln, nxt, resv=None, nb=False: ev.append(("spec", getattr(nxt, "idx", None)))
+    base.setflag("K31_PROMPT_CELANE", 1.0)
+    base.setflag("K31_PROMPT_SPEC", 1)
+    base.setflag("K31_PROMPT_SPEC_ROWS", 0)
+    base.setflag("K31_PROMPT_AHEAD", 0)
+    base.setflag("K31_PROMPT_STATIC", 0)
+    base.setflag("K31_PROMPT_TICK_LAYERS", 0)
+    ok, detail = True, []
+    try:
+        for beside in (True, False):
+            for idx in (1, 2, 3, 4):
+                ev.clear()
+                res = Res(beside)
+                case = base.make_case(rng, 64, 50, 200)
+                ids, w, row_map, bank_map = case
+                G = int((bank_map >= 0).sum())
+                st = types.SimpleNamespace(idx=idx, mod=None, row_map=row_map, bank_map=bank_map, band_map=None,
+                                           band_ok=True, bank_n=G, bank=list(range(G)), strong=1,
+                                           stagers=[lambda bank_ptr, lst: None for _ in range(pp.GROUPS)],
+                                           bank_ptr=4096, bank_cpu=None, layout={"record_bytes": 9289728},
+                                           cut_mean=object())
+                nxt = types.SimpleNamespace(idx=idx + 1)
+
+                def cut_mean(y, served, tid, tw, table, band=None):
+                    ev.append(("mean", idx))
+                pp._LANE_ON[0] = False
+                pp.forward_prompt(None, st, torch.zeros(64, 4), w, ids, None, orig=None, res=[res], resv=[res],
+                                  cut_mean=cut_mean, first_layer=1, next_st=nxt)
+                kinds = [e[0] for e in ev]
+                sub_layer = (idx - 1) % 2 == 1
+                if beside:
+                    want = ["join", "rounds"] + (["mean", "sub", "spec"] if sub_layer else ["spec", "mean"])
+                else:
+                    want = ["sub", "rounds", "spec", "mean"]
+                good = kinds == want
+                ok &= good
+                if not good:
+                    detail.append(f"beside {beside} layer {idx}: {kinds} (want {want})")
+    finally:
+        celane.get, celane.set_mode, celane.rounds_pool, celane.speculate = saved
+        for f in ("K31_PROMPT_CELANE", "K31_PROMPT_SPEC", "K31_PROMPT_SPEC_ROWS", "K31_PROMPT_AHEAD", "K31_PROMPT_STATIC",
+                  "K31_PROMPT_TICK_LAYERS"):
+            base.setflag(f)
+    check("K31_RES_PROMPT_BESIDE: the join first, the sub-tick after the step's last kernel and the next layer's copies "
+          "ahead after it (on its layers; elsewhere after the rounds, as off); off: the sub-tick before the plan", ok,
+          "(" + "; ".join(detail) + ")" if detail else "")
+
+
+def part8():
+    """Pool.pre: the plan's order from the copies ahead, against the order computed at the plan by a pool without it."""
+    from k31_engine import shelf
+    rng = random.Random(8)
+    sizes = (300, 520, 140, 600)
+    world = World(rng, sizes, 30)
+    sim = base.Sim(8)
+    base.SIM[0] = sim
+    torch.cuda.current_stream = lambda device=None: sim.cur
+    torch.cuda.Stream = lambda device=None, **kw: base.SimStream(sim)
+    torch.cuda.Event = lambda **kw: base.SimEvent()
+    torch.cuda.stream = base._sim_stream
+    torch.cuda.synchronize = lambda device=None: sim.drain()
+    celane._LANE.clear()
+    celane._J.clear()
+    celane._MOD[:] = [PoolMod(world)]
+    for k, v in (("K31_PROMPT_CELANE", 1.0), ("K31_PROMPT_CELANE_BUFS", 3), ("K31_PROMPT_CELANE_LANES", 2),
+                 ("K31_PROMPT_SPEC", 1), ("K31_PROMPT_SHELF_GB", 8e-6)):
+        base.setflag(k, v)
+    res = world.res
+    res.ver = 0
+    res.beside = True                                    # (the stash is K31_RES_PROMPT_BESIDE's)
+    res.last_scores = np.asarray([[rng.random() for _ in range(E)] for _ in sizes])
+    saved_layers = dict(shelf.LAYERS)
+    shelf.LAYERS.clear()
+    for idx in (2, 4):                                   # a shelf on two of the layers
+        st = world.layers[idx]
+        held = [int(e) for e in range(E) if int(st.bank_map[e]) >= 0]
+        lay = shelf.Layer(idx, rng.sample(held, len(held) // 2), 1000, list(range(E)))
+        lay.ptr = 1 << 20
+        shelf.LAYERS[idx] = lay
+    lane = celane.get(world.layers[1], "cpu", 1.0)
+    celane.set_mode(lane, True)
+    pool = lane.pool
+    honest_bad = used = dishonest = dishonest_seen = 0
+    try:
+        for trial in range(300):
+            idx = rng.choice(sorted(world.layers))
+            st = world.layers[idx]
+            j = res.idx.index(idx)
+            pool.live.clear()
+            pool.lo_live.clear()
+            pool.speculate(st, [res], False)
+            sim.drain()
+            mode = rng.random()
+            if mode < 0.5:                               # a change the residency makes (an unmap, a new version)
+                hold = [b for b in range(st.bank_n) if res.bank_owner[j, b] >= 0]
+                b = rng.choice(hold)
+                res.bank_owner[j, b] = -1
+                if mode < 0.4:
+                    res.ver += 1
+                else:
+                    dishonest += 1                       # (the control: a change without a new version)
+            n0 = pool.n.get("pre", 0)
+            st0 = dict(shelf.STATS)
+            got = pool.order(st, [res], False, with_lo=True)
+            d_got = {k: shelf.STATS[k] - st0[k] for k in st0}
+            st1 = dict(shelf.STATS)
+            fresh = celane.Pool(lane).order(st, [res], False, with_lo=True)
+            d_fresh = {k: shelf.STATS[k] - st1[k] for k in st1}
+            same_out = got is not None and fresh is not None and got[0] == fresh[0] and \
+                bool((got[1] == fresh[1]).all()) and got[2] == fresh[2] and d_got == d_fresh
+            used += pool.n.get("pre", 0) - n0
+            if 0.4 <= mode < 0.5:
+                dishonest_seen += not same_out
+            elif not same_out:
+                honest_bad += 1
+            if mode < 0.5:                               # (the slot back, for the next trials: a new version)
+                res.bank_owner[j, b] = next(e for e in range(E) if int(st.bank_map[e]) == b)
+                res.ver += 1
+    finally:
+        shelf.LAYERS.clear()
+        shelf.LAYERS.update(saved_layers)
+        for k in ("K31_PROMPT_CELANE", "K31_PROMPT_CELANE_BUFS", "K31_PROMPT_CELANE_LANES", "K31_PROMPT_SPEC",
+                  "K31_PROMPT_SHELF_GB"):
+            base.setflag(k)
+    check("the plan's order from the copies ahead equals the order made at the plan (candidates, places, shelf choice "
+          "and count) whenever the version is unchanged; it is used then", honest_bad == 0 and used > 100,
+          f"({honest_bad} differ; used {used} of 300)")
+    check("a change without a new version shows in the order taken (the version guards it)",
+          dishonest > 0 and dishonest_seen > 0, f"({dishonest_seen} of {dishonest} seen)")
+
+
 def main():
     torch.set_num_threads(1)
     rng = random.Random(21)
@@ -476,6 +712,9 @@ def main():
     part4()
     part4b()
     part5()
+    part6()
+    part7()
+    part8()
     print(f"CELANE POOL CPU: {'PASS' if not fails else f'FAIL ({len(fails)} checks, first: ' + '; '.join(fails[:3]) + ')'}")
     sys.exit(0 if not fails else 1)
 

@@ -1,22 +1,26 @@
-"""The front: one OpenAI-compatible service over the two stations' engines (docs/release-architecture.md section 13).
+"""The front: one OpenAI-compatible service over N >= 2 stations' engines (default two: A and B; docs/release-architecture.md section 13).
 
 Normal state, the lockstep: every completion request is a numbered command (engine/k31_engine/lsadmit.py). The front
-sends it to both engines under one id (k31cN-...) and one seed; the client gets station A's answer. Station B's copy is
-the same token by token and is read along: if A dies mid-answer, the client's answer goes on from B's copy at the same
-character. Stop strings stay with the front (an engine's API server would end a request at a different step on each
-station): it takes them off the request, finds them in the text, and sends both engines an abort command; a client
-that goes away sends the same command. The engines stop only on tokens, which both reach at the same forward.
+sends it to every engine under one id (k31cN-...) and one seed; the client gets the primary station's (A's) answer.
+Every other station's copy is the same token by token and is read along: if the primary dies mid-answer, the client's
+answer splices once onto the first surviving home-capable copy at the same character, and every other copy of every
+running request is closed immediately (once stations leave the lockstep they run as independent homes and diverge, so a
+request splices at most once). Stop strings stay with the front (an engine's API server would end a request at a
+different step on each station): it takes them off the request, finds them in the text, and sends every engine an abort
+command; a client that goes away sends the same command. The engines stop only on tokens, which every station reaches at
+the same forward.
 
-When a station dies, or the stations' inputs ever differ (both engines leave the lockstep), they go on as homes
-(engine/k31_engine/duomode.py): running answers continue on one station and new requests go to one station each. After
-a mismatch new requests wait (up to HOLD_S) for the running ones to end, then the lockstep starts again. After a death
-the other station serves alone (docs/operations.md).
+When a station dies, or the stations' inputs ever differ (all engines leave the lockstep), surviving engines go on as
+homes (engine/k31_engine/duomode.py): running answers keep only the copy being read (or the single splice target if its
+station died) and new requests go to one station each. After a mismatch new requests wait (up to HOLD_S) for the running
+ones to end, then the lockstep starts again. After a death the surviving station(s) serve without it (docs/operations.md).
 
 Before the first request, with --warm: a few requests of its own (the engines compile and load kernels on their first
 requests, each in its own time; their receives wait longer until then: K31_DUO_WARM_MS, POST /grace).
 
   python3 -I front.py --port 8113 --a URL --b URL --a-ctl URL --b-ctl URL [--host 127.0.0.1] [--max 8] [--homes AB]
-                      [--warm]        (URL / control URL of each engine; --homes: the stations that may serve alone)
+                      [--warm]        (two-station CLI; --homes: stations that may serve alone, default all roles)
+  python3 -I front.py --port 8113 --engines URL1,URL2,... --ctls CTL1,CTL2,... [--roles A,B,C,...] [--homes A,B,C]
   GET /duo/health: the state, the engines' states, the counters
 
 Served: POST /v1/chat/completions and /v1/completions (one prompt, one answer each), POST /tokenize and /detokenize,
@@ -26,11 +30,11 @@ Thinking effort: "medium" (pi's and Hermes Agent's default) is sent to both engi
 K3.1's chat template takes low, high and max, and failed a "medium" request with HTTP 500.
 
 Images (engines started with VISION=1): an image a request links to (http or https) is fetched once, here, and goes to
-both engines inside the request as a data URL, so both stations read the same bytes (each fetching it could see
-different ones, or fail alone). At most DUO_IMAGE_MAX_MB (20) an image, DUO_IMAGE_FETCH_S (20) seconds to fetch it; a
-link that cannot be fetched is refused with HTTP 400. DUO_TEST_SKEW=1 (tests only): a request with the header
-X-Duo-Test-Skew gives engine B a copy of its first image with one pixel changed, so that the two stations' inputs
-differ on purpose."""
+every engine inside the request as a data URL, so all stations read the same bytes (each fetching it could see different
+ones, or fail alone). At most DUO_IMAGE_MAX_MB (20) an image, DUO_IMAGE_FETCH_S (20) seconds to fetch it; a link that
+cannot be fetched is refused with HTTP 400. DUO_TEST_SKEW=1 (tests only): a request with the header X-Duo-Test-Skew
+gives the second engine (B) a copy of its first image with one pixel changed, so that the stations' inputs differ on
+purpose."""
 import argparse
 import asyncio
 import base64
@@ -165,28 +169,67 @@ class Reply:
 
 
 class Front:
-    def __init__(self, a_url: str, b_url: str, a_ctl: str, b_ctl: str, max_seqs: int = 4, homes: str = "AB",
-                 warm: bool = False):
-        self.url = {"A": a_url.rstrip("/"), "B": b_url.rstrip("/")}
-        self.ctl = {"A": a_ctl.rstrip("/"), "B": b_ctl.rstrip("/")}
+    def __init__(self, a_url: str = None, b_url: str = None, a_ctl: str = None, b_ctl: str = None,
+                 max_seqs: int = 4, homes=None, warm: bool = False, *,
+                 engines=None, ctls=None, roles=None):
+        if engines is not None:
+            if isinstance(engines, dict):
+                self.roles = tuple(roles) if roles is not None else tuple(engines.keys())
+                if len(self.roles) < 2 or len(set(self.roles)) != len(self.roles):
+                    raise ValueError(f"Front: need at least 2 distinct roles, got {self.roles!r}")
+                if not isinstance(ctls, dict) or any(s not in engines or s not in ctls for s in self.roles):
+                    raise ValueError(f"Front: engines and ctls dicts must cover all roles {self.roles!r}")
+                self.url = {s: engines[s].rstrip("/") for s in self.roles}
+                self.ctl = {s: ctls[s].rstrip("/") for s in self.roles}
+            else:
+                eng = list(engines)
+                ctl = list(ctls) if ctls is not None else []
+                if len(eng) < 2 or len(ctl) != len(eng):
+                    raise ValueError(f"Front: need >= 2 engines and matching ctls (got {len(eng)} and {len(ctl)})")
+                self.roles = tuple(roles) if roles is not None else tuple(chr(65 + i) for i in range(len(eng)))
+                if len(self.roles) != len(eng) or len(set(self.roles)) != len(self.roles):
+                    raise ValueError(f"Front: roles {self.roles!r} must be {len(eng)} distinct names")
+                self.url = {s: u.rstrip("/") for s, u in zip(self.roles, eng)}
+                self.ctl = {s: u.rstrip("/") for s, u in zip(self.roles, ctl)}
+        else:
+            if not all((a_url, b_url, a_ctl, b_ctl)):
+                raise ValueError("Front: pass a_url/b_url/a_ctl/b_ctl or engines=/ctls=")
+            self.roles = ("A", "B") if roles is None else tuple(roles)
+            if len(self.roles) != 2 or self.roles[0] == self.roles[1]:
+                raise ValueError(f"Front: expected 2 distinct roles, got {self.roles!r}")
+            self.url = {self.roles[0]: a_url.rstrip("/"), self.roles[1]: b_url.rstrip("/")}
+            self.ctl = {self.roles[0]: a_ctl.rstrip("/"), self.roles[1]: b_ctl.rstrip("/")}
         self.max = max_seqs
-        self.may_home = homes                  # the stations that can serve alone (their own store holds every expert)
+        if homes is None:
+            self.may_home = self.roles
+        elif isinstance(homes, str):
+            if "," in homes:
+                raw_homes = tuple(x.strip() for x in homes.split(",") if x.strip())
+            elif homes in self.roles:
+                raw_homes = (homes,)
+            else:
+                raw_homes = tuple(homes)
+            self.may_home = tuple(dict.fromkeys(raw_homes))
+        else:
+            self.may_home = tuple(dict.fromkeys(homes))
+        if any(s not in self.roles for s in self.may_home):
+            raise ValueError(f"Front: homes {self.may_home!r} must be a subset of roles {self.roles!r}")
         self.warm = warm
         self.ready = not warm                  # the warm-up is over (or none asked for)
-        self.state = "START"                   # START, LOCK, HOMES (both alive, apart), SOLO-A, SOLO-B, DOWN
+        self.state = "START"                   # START, LOCK, HOMES, HOMES-<up>, SOLO-<up>, DOWN
         self.split = False                     # HOMES: the stations' copies of the requests in flight have parted
         self.down = set()
         self.cmd = 0                           # the last command's number
         self.ended = 0                         # the last command that ended an earlier front's requests (lsadmit's end)
         self.test_hooks = False                # POST /duo/test/drop (duo/sim and windows only)
         self.epoch = 0
-        self.live = {}                         # id -> {"to", "t0", "n", "epoch", "reps": station -> Reply} in flight
-        self.homes = {"A": 0, "B": 0}
+        self.live = {}                         # id -> {"to": (role, ...), "t0", "n", "epoch", "reps", "read"} in flight
+        self.homes = {s: 0 for s in self.roles}
         self.turn = 0
         self.order = asyncio.Lock()            # commands leave in the order of their numbers
         self.slots = asyncio.Semaphore(max_seqs)
-        self.eng = {"A": {}, "B": {}}          # the engines' control states, as last read
-        # same / differ: requests whose two copies said the same / did not (read to their ends in the lockstep)
+        self.eng = {s: {} for s in self.roles} # the engines' control states, as last read
+        # same / differ: requests whose copies across all stations said the same / did not (read to their ends in LOCK)
         self.n = {"requests": 0, "commands": 0, "aborts": 0, "stops": 0, "spliced": 0, "failed": 0, "epochs": 0,
                   "left_lockstep": 0, "same": 0, "differ": 0, "effort_mapped": 0}
         self.log = []
@@ -206,8 +249,8 @@ class Front:
             return await r.json()
 
     async def both(self, path: str, body: dict) -> list:
-        """A control command to both engines (those that are up)."""
-        ss = [s for s in "AB" if s not in self.down]
+        """A control command to every engine that is up."""
+        ss = [s for s in self.roles if s not in self.down]
         rs = await asyncio.gather(*(self.ctl_post(s, path, body) for s in ss), return_exceptions=True)
         for s, r in zip(ss, rs):
             if isinstance(r, Exception):
@@ -222,8 +265,9 @@ class Front:
             return False
 
     async def start_lockstep(self) -> None:
-        """Both engines idle and answering: an epoch, then the lockstep."""
-        st = await asyncio.gather(self.ctl_get("A"), self.ctl_get("B"), return_exceptions=True)
+        """Every engine idle and answering: an epoch, then the lockstep."""
+        N = len(self.roles)
+        st = await asyncio.gather(*(self.ctl_get(s) for s in self.roles), return_exceptions=True)
         if any(isinstance(x, Exception) for x in st):
             return
         adm = [x.get("admit") or {} for x in st]
@@ -231,12 +275,12 @@ class Front:
         if self.cmd < base:                      # an earlier front's numbers: this one's go on above them, with a gap for
             self.cmd = base + 64                 # any it sent that no station has yet (they end on arrival: lsadmit)
         if any(int(a.get("requests") or 0) > 0 for a in adm):
-            # an earlier front's requests, still running: in the lockstep both engines end them at one numbered command
+            # an earlier front's requests, still running: in the lockstep all engines end them at one numbered command
             # (their API servers only marked them: lsadmit's orphans); else they end on each station by themselves
             if all(x.get("mode") == "LOCK" for x in st) and self.ended < self.cmd:
                 n = self.cmd + 1
                 rs = await self.both("/cmd", {"n": n, "end": n - 1})
-                if not any(isinstance(x, Exception) for x in rs) and len(rs) == 2:
+                if not any(isinstance(x, Exception) for x in rs) and len(rs) == N:
                     self.cmd = self.ended = n
                     self.note(f"an earlier front's requests in the lockstep ({[int(a.get('requests') or 0) for a in adm]}): "
                               f"command {n} ends every one numbered {n - 1} or lower")
@@ -244,7 +288,7 @@ class Front:
         seq0 = max(int(x.get("seq") or 0) for x in st) + 1
         self.epoch += 1
         rs = await self.both("/epoch", {"n": self.epoch, "seq0": seq0, "cmd0": self.cmd + 1})
-        if any(isinstance(x, Exception) for x in rs) or len(rs) < 2:
+        if any(isinstance(x, Exception) for x in rs) or len(rs) < N:
             return
         self.n["epochs"] += 1
         self.split = False
@@ -303,8 +347,8 @@ class Front:
         while True:
             await asyncio.sleep(1)
             try:
-                up = dict(zip("AB", await asyncio.gather(self.alive("A"), self.alive("B"))))
-                for s in "AB":
+                up = dict(zip(self.roles, await asyncio.gather(*(self.alive(s) for s in self.roles))))
+                for s in self.roles:
                     if up[s]:
                         try:
                             self.eng[s] = await self.ctl_get(s)
@@ -315,18 +359,21 @@ class Front:
                         self.down.clear()
                         await self.start_lockstep()
                     continue                                 # (a station lost meanwhile shows in the next turn)
-                for s in "AB":
+                for s in self.roles:
                     if not up[s] and s not in self.down:
                         self.lost(s, "it stopped answering")
                     elif up[s] and s in self.down and self.state == "DOWN":
                         self.down.discard(s)
                         self.leave(f"engine {s} answers again")
                 if self.state == "LOCK" and all(self.eng[s].get("mode") == "HOME" and
-                                                not self.eng[s].get("epoch_pending") for s in "AB"):
+                                                not self.eng[s].get("epoch_pending") for s in self.roles):
                     self.split = True
-                    self.leave(f"both engines left it: {self.eng['A'].get('left_lock')}")
-                if not self.live and (self.state == "HOMES" or (self.state.startswith("SOLO") and all(up.values()) and
-                                                                all(self.eng[s].get("paired") for s in "AB"))):
+                    why = next((self.eng[s].get("left_lock") for s in self.roles if self.eng[s].get("left_lock")), None)
+                    who = "both engines" if len(self.roles) == 2 else "all engines"
+                    self.leave(f"{who} left it: {why}")
+                if not self.live and (self.state == "HOMES" or
+                                      ((self.state.startswith("SOLO") or self.state.startswith("HOMES-")) and
+                                       all(up.values()) and all(self.eng[s].get("paired") for s in self.roles))):
                     self.down.clear()
                     await self.start_lockstep()
             except Exception as ex:                          # noqa: BLE001
@@ -336,34 +383,74 @@ class Front:
         if s in self.down:
             return
         self.down.add(s)
-        if len(self.down) == 1 and self.state == "LOCK":
-            o = "B" if s == "A" else "A"                    # the other engine: home before its next forward (its
-            asyncio.ensure_future(self.ctl_post(o, "/home", {}))   # receives would wait for the dead one)
+        if self.state == "LOCK":
+            for o in self.roles:                             # surviving engines: home before their next forward
+                if o not in self.down:                       # (their receives would wait for the dead one)
+                    asyncio.ensure_future(self.ctl_post(o, "/home", {}))
         self.leave(f"engine {s}: {why}")
+
+    def _drop_others(self, r: dict, keep: tuple) -> None:
+        """Close/cancel every copy of request `r` except the roles in `keep`."""
+        dropped = r.setdefault("dropped", set())
+        reps = r.get("reps") or {}
+        posts = r.get("posts") or {}
+        for s in r.get("to") or ():
+            if s in keep or s in dropped:
+                continue
+            dropped.add(s)
+            if s in reps:
+                reps[s].r.close()
+            elif s in posts and not posts[s].done():
+                posts[s].cancel()
+
+    def _trim(self, r: dict) -> None:
+        """Out of LOCK (mismatch or station loss): keep at most one surviving copy per running request (never closing
+        the copy currently being read) and close all other copies immediately."""
+        if "reps" not in r:                                  # home() request: already single-station
+            return
+        read = r.get("read")
+        if self.split:                                       # mismatch: keep only the copy being read, never close it
+            keep = read if read is not None else r.get("keep") or (r["to"][0] if r.get("to") else None)
+            r["keep"] = keep
+            r["trimmed"] = True
+            self._drop_others(r, (keep,) if keep is not None else ())
+            return
+        if not r.get("trimmed"):
+            r["trimmed"] = True
+            to = r.get("to") or ()
+            if read is not None and read not in self.down:
+                r["keep"] = read
+            elif read is None and to and to[0] not in self.down:
+                r["keep"] = to[0]
+            else:
+                r["keep"] = next((s for s in self.roles if s in to and s not in self.down
+                                  and s not in r.get("dropped", ()) and s in self.may_home), None)
+        keep_roles = tuple(s for s in (read, r.get("keep")) if s is not None)
+        self._drop_others(r, keep_roles)
 
     def leave(self, why: str) -> None:
         was = self.state
-        if len(self.down) == 2:
+        up = [s for s in self.roles if s not in self.down]
+        if not up:
             self.state = "DOWN"
-        elif self.down:
-            self.state = "SOLO-" + ("B" if "A" in self.down else "A")
+        elif len(up) == 1:
+            self.state = f"SOLO-{up[0]}"
+        elif len(up) < len(self.roles):
+            self.state = "HOMES-" + "".join(up)
         else:
             self.state = "HOMES"
         if was == "LOCK":
             self.n["left_lockstep"] += 1
         self.note(f"{was} -> {self.state}: {why}")
-        if self.split:                                       # the stations' copies have parted: A's go on, B's end
-            for r in list(self.live.values()):
-                b = r.get("reps", {}).get("B")
-                if b is not None:
-                    b.r.close()
+        for r in list(self.live.values()):
+            self._trim(r)
 
     # ------------------------------------------------------------------------------------------ requests
     async def handle(self, request: web.Request) -> web.StreamResponse:
         if request.path == "/duo/health":
             return web.json_response(self.health())
         if request.path == "/duo/test/drop" and self.test_hooks:     # (tests: one station's connections dropped)
-            s = (await request.json()).get("station", "B")
+            s = (await request.json()).get("station", self.roles[1])
             n = 0
             for r in list(self.live.values()):
                 x = (r.get("reps") or {}).get(s)
@@ -376,7 +463,8 @@ class Front:
         if request.method != "POST" or request.path not in GEN:
             if request.method not in ("GET", "HEAD", "OPTIONS") and request.path not in PASS_POST:
                 return error(404, f"{request.method} {request.path} is not served")
-            return await self.forward("B" if "A" in self.down else "A", request, body)
+            live_s = next((s for s in self.roles if s not in self.down), self.roles[-1])
+            return await self.forward(live_s, request, body)
         try:
             d = json.loads(body)
             assert isinstance(d, dict)
@@ -393,12 +481,13 @@ class Front:
         if TEST_SKEW and request.headers.get("X-Duo-Test-Skew"):
             d["_k31_skew"] = True
         if self.state == "START" or not self.ready and self.state == "LOCK":
-            return error(503, "starting: the two stations are not ready yet", {"Retry-After": "5"})
+            who = "the two stations" if len(self.roles) == 2 else f"the {len(self.roles)} stations"
+            return error(503, f"starting: {who} are not ready yet", {"Retry-After": "5"})
         self.n["requests"] += 1
         async with self.slots:                               # (at most `max` at once; more wait here)
             await self.gate()
             if self.state == "DOWN":
-                return error(503, "both stations are down")
+                return error(503, "both stations are down" if len(self.roles) == 2 else "all stations are down")
             if self.state == "LOCK":
                 # shielded: the answer is read to its end even if the client goes away
                 return await asyncio.shield(asyncio.ensure_future(self.lockstep(request, d)))
@@ -452,7 +541,7 @@ class Front:
         rid = f"k31h-{uuid.uuid4().hex[:12]}"
         d.pop("_k31_skew", None)                             # (the skew test is the lockstep's)
         self.homes[s] += 1
-        self.live[rid] = {"to": s, "t0": time.time()}
+        self.live[rid] = {"to": (s,), "t0": time.time()}
         try:
             return await self.forward(s, request, json.dumps(d).encode())
         finally:
@@ -463,7 +552,10 @@ class Front:
         """The station of a request that goes to one alone: the one with fewer, of those that can."""
         ok = [s for s in self.may_home if s not in self.down]
         self.turn += 1
-        return min(ok, key=lambda s: (self.homes[s], (ord(s) + self.turn) % 2)) if ok else None
+        if not ok:
+            return None
+        n = len(ok)
+        return ok[min(range(n), key=lambda i: (self.homes[ok[i]], (i - self.turn + 1) % n))]
 
     async def forward(self, s: str, request: web.Request, body: bytes) -> web.StreamResponse:
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
@@ -489,7 +581,7 @@ class Front:
         w, reps = asyncio.ensure_future(self.client(request, rid)), {}
         try:
             reps = await self.collect(rid, posts)
-            src = reps.get("A") or reps.get("B")
+            src = next((reps[s] for s in self.roles if s in reps), None)
             if src is None:
                 return error(502, "no station took the request")
             if src.status >= 400:
@@ -508,26 +600,39 @@ class Front:
             rid = f"k31c{n}-{uuid.uuid4().hex[:12]}"
             b["request_id"] = rid
             if b.get("seed") is None:                  # (also an explicit null: vLLM would draw a seed of its own on
-                b["seed"] = 1000003 * n + 17           # each station, and the two would sample differently)
+                b["seed"] = 1000003 * n + 17           # each station, and the stations would sample differently)
             skew = b.pop("_k31_skew", False)
             body = json.dumps(b).encode()
-            bodies = {"A": body, "B": skewed(b) if skew else body}
+            skew_role = self.roles[1]
+            bodies = {s: skewed(b) if skew and s == skew_role else body for s in self.roles}
             self.n["commands"] += 1
-            posts = {s: asyncio.ensure_future(self.post(s, path, bodies[s], bool(b.get("stream")))) for s in "AB"
+            posts = {s: asyncio.ensure_future(self.post(s, path, bodies[s], bool(b.get("stream")))) for s in self.roles
                      if s not in self.down}
-            self.live[rid] = {"to": "".join(posts), "t0": time.time(), "n": n, "epoch": self.epoch, "reps": {}}
+            self.live[rid] = {"to": tuple(posts), "t0": time.time(), "n": n, "epoch": self.epoch,
+                              "posts": posts, "reps": {}, "read": None, "keep": None, "dropped": set(),
+                              "trimmed": False}
         return rid, posts
 
     async def collect(self, rid: str, posts: dict) -> dict:
         """The engines' answers, as they start (a whole answer: once it is there)."""
-        reps = self.live[rid]["reps"]
+        r = self.live[rid]
+        reps = r["reps"]
         for s, p in posts.items():
             try:
-                reps[s] = await p
+                rep = await p
+            except asyncio.CancelledError:
+                if s in r["dropped"]:
+                    continue
+                raise
             except Exception as ex:                          # noqa: BLE001
                 self.lost(s, ex)
-        if any(x.status >= 400 for x in reps.values()):      # refused (by both alike): its number is used up, or every
-            await self.both("/cmd", {"n": self.live[rid]["n"], "abort": rid})     # later command would wait for it
+                continue
+            if s in r["dropped"]:
+                rep.r.close()
+                continue
+            reps[s] = rep
+        if any(x.status >= 400 for x in reps.values()):      # refused (by every station alike): its number is used up,
+            await self.both("/cmd", {"n": r["n"], "abort": rid})  # or every later command would wait for it
         return reps
 
     async def client(self, request: web.Request, rid: str) -> None:
@@ -539,22 +644,23 @@ class Front:
                 return await self.abort(rid)
 
     async def settle(self, rid: str, reps: dict) -> None:
-        """The request counts as running until both engines' copies have ended; in the lockstep they said the same."""
+        """The request counts as running until every engine's copy has ended; in the lockstep they said the same."""
         for x in reps.values():
             await x.task
         r = self.live.pop(rid, None)
-        if r is not None and reps and all(x.stream and x.error is not None and not x.got and x.finish is None
-                                          for x in reps.values()):
+        if r is not None and not r.get("trimmed") and reps and all(
+                x.stream and x.error is not None and not x.got and x.finish is None for x in reps.values()):
             # refused inside the stream, after the HTTP 200 (vLLM's checks of the sampling parameters: min_p or
             # logit_bias with drafts, an invalid schema, ...): no scheduler ever got the request, so no station received
             # its number, and every later command would wait for it. Spent as a refused status is (collect)
             self.n["refused"] = self.n.get("refused", 0) + 1
             await self.both("/cmd", {"n": r["n"], "abort": rid})
             return
-        a, b = reps.get("A"), reps.get("B")
-        if r is None or a is None or b is None or a.error or b.error or self.state != "LOCK" or r["epoch"] != self.epoch:
+        if r is None or len(reps) != len(self.roles) or any(s not in reps or reps[s].error for s in self.roles) or \
+                self.state != "LOCK" or r["epoch"] != self.epoch:
             return
-        same = a.said() == b.said()
+        ref = reps[self.roles[0]].said()
+        same = all(reps[s].said() == ref for s in self.roles[1:])
         self.n["same" if same else "differ"] += 1
         if not same:
             self.note(f"request {rid}: the stations' answers differ")
@@ -572,15 +678,16 @@ class Front:
         r["aborted"] = True
         self.n["aborts"] += 1
         if self.state != "LOCK":
-            for x in r["reps"].values():
-                x.r.close()
+            if "reps" in r:
+                self._drop_others(r, ())
             return
         async with self.order:
             self.cmd += 1
             await self.both("/cmd", {"n": self.cmd, "abort": rid})
 
     def health(self) -> dict:
-        ready = self.state in ("LOCK", "HOMES", "SOLO-A", "SOLO-B") and (self.ready or self.state != "LOCK")
+        ready = (self.state in ("LOCK", "HOMES") or self.state.startswith(("SOLO-", "HOMES-"))) and \
+            (self.ready or self.state != "LOCK")
         return {"state": self.state, "ready": ready, "down": sorted(self.down), "in_flight": len(self.live),
                 "commands": self.cmd, "epoch": self.epoch, "counters": self.n, "engines": self.eng,
                 "log": self.log[-10:]}
@@ -649,10 +756,19 @@ def skewed(b: dict) -> bytes:
 
 
 class Relay:
-    """One client's answer in the lockstep: A's, passed on; B's copy takes over if A dies; stop strings cut it."""
+    """One client's answer in the lockstep: primary's passed on; at most one surviving copy takes over if it dies; stop
+    strings cut it."""
 
     def __init__(self, front: Front, request, d: dict, rid: str, stops: list, reps: dict):
         self.f, self.request, self.d, self.rid, self.stops, self.reps = front, request, d, rid, stops, reps
+        self.primary = reps.get(front.roles[0])
+        self.src_role = next(s for s in front.roles if s in reps)
+        self.spliced = False
+        r = front.live.get(rid)
+        if r is not None:
+            r["read"] = self.src_role
+            if front.state != "LOCK":
+                front._trim(r)
         self.stream = bool(d.get("stream"))
         self.chat = request.path.endswith("chat/completions")
         self.include_stop = bool(d.get("include_stop_str_in_output"))
@@ -665,7 +781,7 @@ class Relay:
         self.gone = False
 
     async def run(self) -> web.StreamResponse:
-        src = self.reps.get("A") or self.reps["B"]
+        src = self.reps[self.src_role]
         try:
             if not self.stream and not self.stops:
                 await src.task
@@ -683,7 +799,7 @@ class Relay:
                         if self.cut:
                             break
                     break
-                except Refused:                              # (refused by the engine: B's copy says the same)
+                except Refused:                              # (refused by the engine: every copy says the same)
                     raise
                 except Exception as ex:                      # noqa: BLE001
                     src = await self.other(src, ex)          # (raises when there is nothing to go on from)
@@ -702,15 +818,27 @@ class Relay:
             return self.out
 
     async def other(self, src: Reply, ex: Exception) -> Reply:
-        """Station B's copy after A's stream failed: the same text, so the answer goes on where it stopped."""
-        a = self.reps.get("A")
-        if src is not a or self.f.split or self.reps.get("B") is None or "B" not in self.f.may_home:
+        """Single surviving station's copy after src's stream failed (at most one splice per request)."""
+        r = self.f.live.get(self.rid)
+        if self.spliced or self.f.split or r is None:
             raise ex
-        self.f.lost("A", ex)
+        cur = self.src_role
+        if not r.get("trimmed"):
+            if not any(s != cur and s not in self.f.down and s in self.reps and s not in r.get("dropped", ())
+                       and s in self.f.may_home for s in self.f.roles):
+                raise ex
+            self.f.lost(cur, ex)
+        nxt = r.get("keep")
+        if nxt is None or nxt == cur or nxt not in self.reps or nxt in r.get("dropped", ()) or nxt not in self.f.may_home:
+            raise ex
+        self.src_role = nxt
+        self.spliced = True
+        r["read"] = nxt
+        self.f._drop_others(r, (nxt,))
         self.f.n["spliced"] += 1
-        self.f.note(f"request {self.rid}: A's stream broke ({ex!r}); goes on from B's copy "
+        self.f.note(f"request {self.rid}: {cur}'s stream broke ({ex!r}); goes on from {nxt}'s copy "
                     f"({sum(self.sent.values())} characters passed on)")
-        return self.reps["B"]
+        return self.reps[nxt]
 
     # ------------------------------------------------------------------------------------------ the text
     def pieces(self, src: Reply, final: bool) -> list:
@@ -755,7 +883,7 @@ class Relay:
 
     async def take(self, src: Reply, raw: bytes, ev: dict) -> None:
         """An event came from src: pass on what the client may see now."""
-        if not self.stops and src is self.reps.get("A"):
+        if not self.stops and src is self.primary:
             for k in TEXT:                                   # (positions, for a splice later)
                 if src.got.get(k):
                     self.sent[k] = len(src.got[k])
@@ -801,7 +929,7 @@ class Relay:
         fin = "stop" if self.cut else src.finish or "stop"
         if not self.stream:
             return web.json_response(self.whole(src, fin))
-        if self.stops or src is not self.reps.get("A"):      # (A's own stream brought its end itself)
+        if self.stops or src is not self.primary:            # (primary's own stream brought its end itself)
             for k, t in rest:
                 await self.emit({k: t})
             for t in self.tool_pieces(src):
@@ -846,15 +974,33 @@ class Relay:
 async def main() -> None:
     ap = argparse.ArgumentParser()
     for x in ("a", "b", "a-ctl", "b-ctl"):
-        ap.add_argument(f"--{x}", required=True)
+        ap.add_argument(f"--{x}")
+    ap.add_argument("--engines", default="")                # comma-separated engine URLs (N >= 2)
+    ap.add_argument("--ctls", default="")                   # comma-separated control URLs (N >= 2)
+    ap.add_argument("--roles", default="")                  # optional comma-separated role names (default A,B,C,...)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8113)
     ap.add_argument("--max", type=int, default=8)
-    ap.add_argument("--homes", default="AB", choices=("AB", "A", "B"))
+    ap.add_argument("--homes", default=None)
     ap.add_argument("--warm", action="store_true")
     ap.add_argument("--test-hooks", action="store_true")    # (POST /duo/test/drop: duo/sim and windows only)
     a = ap.parse_args()
-    f = Front(a.a, a.b, a.a_ctl, a.b_ctl, max_seqs=a.max, homes=a.homes, warm=a.warm)
+    roles = [x.strip() for x in a.roles.split(",") if x.strip()] or None
+    try:
+        if a.engines or a.ctls:
+            eng = [x.strip() for x in a.engines.split(",") if x.strip()]
+            ctl = [x.strip() for x in a.ctls.split(",") if x.strip()]
+            if len(eng) < 2 or len(ctl) != len(eng):
+                ap.error("--engines and --ctls require the same count (>= 2) of URLs")
+            f = Front(engines=eng, ctls=ctl, roles=roles, max_seqs=a.max, homes=a.homes, warm=a.warm)
+        else:
+            if not all((a.a, a.b, a.a_ctl, a.b_ctl)):
+                ap.error("pass --a/--b/--a-ctl/--b-ctl or --engines/--ctls")
+            f = Front(a.a, a.b, a.a_ctl, a.b_ctl, max_seqs=a.max, homes=a.homes, warm=a.warm, roles=roles)
+    except ValueError as ex:
+        ap.error(str(ex))
+    if a.homes is not None and not f.may_home:
+        ap.error("--homes must name at least one station")
     f.test_hooks = a.test_hooks
     f.sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=3600),
                                    connector=aiohttp.TCPConnector(limit=0))

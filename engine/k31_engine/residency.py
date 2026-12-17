@@ -208,6 +208,27 @@ PROMPT_NOW = RES_PROMPT and os.environ.get("K31_RES_PROMPT_NOW", "0") == "1"
 # of one swap a layer. In the plan hash: both stations must run alike.
 PRICE_FILE = os.environ.get("K31_RES_PROMPT_PRICE", "") if (RES_PROMPT and PLAN) else ""
 PRICE_FILE = "" if PRICE_FILE == "0" else PRICE_FILE
+# K31_RES_PROMPT_BESIDE=1 (start-up, off by default; with K31_RES_PROMPT_SUB and K31_RES_STREAM): a prompt forward's
+# sub-tick runs at the end of its layer's expert step (prompt_path: once the layer's tail is queued) instead of before
+# its plan, and the forward's stream does not wait for its GPU work there. Its merges and map writes run on the
+# residency stream after that layer's kernels, beside the layer's exchange and the next layer's attention; a layer's
+# expert step waits, before its plan, only for the sub-tick that last changed its own rows or maps (join_layer), and the
+# forward's tick joins all of it as before (tick_ev). What lands is decided as before (the reads that are done); every
+# expert step still reads the rows and maps of every landing the host has made for its layer before that step's plan.
+# Window HW (12-16): at a sub-tick the stream waited 62-106 ms a later piece for this work, and the station that landed
+# more set the pair's pace.
+BESIDE = PROMPT_SUB > 0 and os.environ.get("K31_RES_PROMPT_BESIDE", "0") == "1"
+if BESIDE and not RES_STREAM:
+    raise RuntimeError("K31_RES_PROMPT_BESIDE=1 needs K31_RES_STREAM=1 or 2 (its work runs on the residency's stream)")
+if BESIDE and MERGE_CPU:
+    raise RuntimeError("K31_RES_PROMPT_BESIDE=1 is not offered with K31_MERGE_CPU=1 (its rows are written by the readers)")
+# K31_RES_PROMPT_SUB_LAND=N (start-up, 0 = no limit, the default; with K31_RES_PROMPT_SUB): at most N promotions land at
+# one sub-tick: the longest overdue first, then those of the layers the forward reads next (after the sub-tick's layer),
+# then those of the layers it has passed; the rest stay due for the next sub-tick or the forward's tick. A session
+# constant both stations take alike, like K31_LAND_MAX at the ticks: a station with more reads done than N (the one whose
+# landings set the pair's pace) lands no more at a sub-tick than its peer may, and one with fewer lands what it has. It
+# decides nothing in the plan (det_prompt_sub calls no Plan method): the plan word is unchanged.
+SUB_LAND = max(0, int(os.environ.get("K31_RES_PROMPT_SUB_LAND", "0") or 0)) if PROMPT_SUB > 0 else 0
 _FP_MUL = None
 
 
@@ -323,6 +344,12 @@ def _install_join(res) -> None:
     replay._k31_join = True
     torch.cuda.CUDAGraph.replay = replay
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")                  # noqa: E731
+
+
+def _pprof():
+    """The prompt profile (pprof.py, K31_PROMPT_PROF), imported when first used."""
+    from . import pprof
+    return pprof
 
 
 class Residency:
@@ -511,6 +538,10 @@ class Residency:
         self.sub_ev = None                               # K31_RES_PROMPT_SUB: the previous sub-tick's point on main
         self.sub_evs = []                                # (K31_RES_PROMPT_LAG: this forward's sub-tick points)
         self.n_sub = self.n_sub_land = 0
+        self.beside = BESIDE                             # K31_RES_PROMPT_BESIDE (prompt_path reads it)
+        self.land_ev = {}                                # (K31_RES_PROMPT_BESIDE) layer idx -> the residency stream's
+        self.n_join = self.n_sub_cap = 0                 # event after the sub-tick that last changed its rows or maps
+        self.ver = 0                                     # host-state changes (sub-ticks and ticks): celane's stash
         if RES_STREAM:
             _install_join(self)
         self.credit = np.zeros(n)
@@ -1071,12 +1102,25 @@ class Residency:
         maps); this station's rows must hold exactly its universe's start set."""
         import json
         from . import owner as _ow
+        me = int(me)
+        if not 0 <= me < owners.n_ranks:
+            raise ValueError(f"K31_RES_PLAN: rank {me} out of range 0..{owners.n_ranks - 1}")
         if list(owners.layers) != list(self.idx):
             raise RuntimeError("K31_RES_PLAN: the owner table's layers are not the residency's")
         raw = json.load(open(PLAN_RANK))
         rk = raw.get("layers", raw)
         order = [rk[str(i)] for i in self.idx]
         slots = self.resident.sum(1)
+        own_counts = np.stack([(owners.table == u).sum(axis=1) for u in range(owners.n_ranks)])
+        for u in range(owners.n_ranks):
+            over = np.nonzero(slots > own_counts[u])[0]
+            if over.size:
+                j = int(over[0])
+                raise RuntimeError(
+                    f"K31_RES_PLAN: layer {self.idx[j]} requests {int(slots[j])} resident rows, exceeding universe "
+                    f"{_ow.rank_name(u)}'s {int(own_counts[u, j])} owned experts (n_ranks={owners.n_ranks}; "
+                    f"cap K31_HBM_MAP with tools/duo/hbmmap.py --own-ranks {owners.n_ranks})"
+                )
         start = _ow.plan_start(owners, order, slots)
         bad = np.nonzero((start[me] != self.resident).any(1))[0]
         if bad.size:
@@ -1085,9 +1129,14 @@ class Residency:
                                f"(layer {self.idx[j]}: {int((start[me][j] & ~self.resident[j]).sum())} start experts "
                                f"without a row, {int((self.resident[j] & ~start[me][j]).sum())} rows outside it); its "
                                f"rank file must list its universe's experts in {PLAN_RANK}'s order first")
-        self.plan_args = (owners, start, int(me), int(owner_cks))
+        self.plan_args = (owners, start, me, int(owner_cks))
+        if owners.n_ranks == 2:
+            peers = f"the peer {int(start[1 - me].sum())}"
+        else:
+            peers = "peers " + ", ".join(f"{_ow.rank_name(u)} {int(start[u].sum())}" for u in range(owners.n_ranks)
+                                         if u != me)
         _LOG(f"K31_RES_PLAN: start sets from {PLAN_RANK} cut by the owner table {owner_cks:016x}: this station "
-             f"(universe {'AB'[me]}) {int(start[me].sum())} rows, the peer {int(start[1 - me].sum())}")
+             f"(universe {_ow.rank_name(me)}) {int(start[me].sum())} rows, {peers}")
 
     def _plan_build(self) -> None:
         from . import owner as _ow
@@ -1228,17 +1277,37 @@ class Residency:
         return sorted((k for k, a in self.det_apply.items() if a <= S),
                       key=lambda k: (self._DET_ORDER[k[0]], self.plan_late.get(k, S), k[1:]))
 
+    def sub_layer(self, layer: int, first_layer: int) -> bool:
+        """Whether a prompt forward's MoE layer `layer` has a sub-tick (K31_RES_PROMPT_SUB; none while a graph is
+        captured)."""
+        return DET is not None and PROMPT_SUB > 0 and getattr(self, "plan", None) is not None and \
+            (layer - first_layer) % PROMPT_SUB == PROMPT_SUB - 1 and not torch.cuda.is_current_stream_capturing()
+
+    def join_layer(self, layer: int) -> bool:
+        """K31_RES_PROMPT_BESIDE: before layer `layer`'s plan (prompt_path), the forward's stream waits for the sub-tick
+        that last changed that layer's rows or maps; nothing when none did since the forward's tick (which joins all of
+        them: tick_ev). Returns whether it waited."""
+        le = getattr(self, "land_ev", None)
+        if not le or torch.cuda.is_current_stream_capturing():
+            return False
+        ev = le.pop(layer, None)
+        if ev is None:
+            return False
+        torch.cuda.current_stream(self.dev).wait_event(ev)
+        self.n_join = getattr(self, "n_join", 0) + 1
+        return True
+
     def det_prompt_sub(self, layer: int, first_layer: int) -> int:
-        """K31_RES_PROMPT_SUB: a realization-only sub-tick inside a prompt forward (prompt_path._tick, every PROMPT_SUB MoE
+        """K31_RES_PROMPT_SUB: a realization-only sub-tick inside a prompt forward (prompt_path, every PROMPT_SUB MoE
         layers; nothing while a graph is captured). The host first waits for the GPU to pass the previous sub-tick, so a
         forward's sub-ticks follow the GPU through the chunk and reads have time to finish; then the promotions due by
-        this forward (det_apply <= det_step, the tick it ends with) whose reads are done land: merges and map writes on
-        the residency stream after the layers queued so far, and this forward's later layers wait for them. Their
-        buffers return to the pool and the plan's waiting swaps start. No decision, no plan step: the plan stays alike.
-        Returns the number landed."""
-        if DET is None or PROMPT_SUB <= 0 or getattr(self, "plan", None) is None:
-            return 0
-        if (layer - first_layer) % PROMPT_SUB != PROMPT_SUB - 1 or torch.cuda.is_current_stream_capturing():
+        this forward (det_apply <= det_step, the tick it ends with) whose reads are done land (K31_RES_PROMPT_SUB_LAND:
+        at most that many, the longest overdue first): merges and map writes on the residency stream after the layers
+        queued so far. Before the layer's plan (as served): this forward's later layers wait for them. K31_RES_PROMPT_BESIDE
+        (prompt_path calls it at the end of the layer's expert step): the forward's stream does not wait here; each layer
+        whose rows or maps changed waits before its own plan (join_layer). Their buffers return to the pool and the plan's
+        waiting swaps start. No decision, no plan step: the plan stays alike. Returns the number landed."""
+        if not self.sub_layer(layer, first_layer):
             return 0
         main = torch.cuda.current_stream(self.dev)
         evs = getattr(self, "sub_evs", None)
@@ -1260,11 +1329,20 @@ class Residency:
                 self.rstream = torch.cuda.Stream(self.dev)
             gs = self.rstream
             gs.wait_stream(main)
+        prof = _pprof().on()                                         # (K31_PROMPT_PROF: the work's time on its stream)
+        if prof:
+            g0 = _pprof().stamp(gs)
         upd, merged, bupd, band_upd, wb_issue = [], [], [], [], []
-        landed = 0
-        for k in self._due(S):
-            if k[0] != 1 or not self._read_done(k, None):        # (promotions whose reads are done; the rest at the tick)
-                continue
+        landed = capped = 0
+        ready = [k for k in self._due(S) if k[0] == 1 and self._read_done(k, None)]   # (promotions whose reads are done;
+        if SUB_LAND and len(ready) > SUB_LAND:                       # the rest at the tick)
+            # K31_RES_PROMPT_SUB_LAND: the longest overdue first; among the rest the layers this forward reads next
+            # (after this one), then those it has passed (read from the next forward on); the others at the next ones
+            nxt = layer if BESIDE else layer - 1
+            ready.sort(key=lambda k: (self.plan_late.get(k, S), self.st[k[1]].idx <= nxt, self.st[k[1]].idx))
+            capped = len(ready) - SUB_LAND
+            ready = ready[:SUB_LAND]
+        for k in ready:
             del self.det_apply[k]
             if started.pop((k[1], k[2]), -1) == S:                   # read and landed inside this forward (SAME)
                 self.n_sub_same = getattr(self, "n_sub_same", 0) + 1
@@ -1279,9 +1357,12 @@ class Residency:
             for buf in merged:
                 self.buf_ev[buf] = ev
                 self.free.append(buf)
+        if prof:
+            g1 = _pprof().stamp(gs)
         jobs = []
         self._plan_start_waiting(jobs, S - 1 if PROMPT_SAME else S)  # (K31_RES_PROMPT_SAME: may land in this forward)
         upd, bupd, band_upd = _last(upd), _last(bupd), _last(band_upd)
+        touched = {t[0] for t in upd} | {t[0] for t in bupd} | {t[0] for t in band_upd} | {t[0] for t in wb_issue}
         if bupd:
             with torch.cuda.stream(gs):
                 self._write(self.bank_map, bupd, gs)
@@ -1299,11 +1380,23 @@ class Residency:
         if band_upd:
             with torch.cuda.stream(gs):
                 self._write(self.band_map, band_upd, gs)
-        if gs is not main and (landed or jobs):
+        if BESIDE:
+            if gs is not main and (touched or merged):
+                ev = torch.cuda.Event()
+                ev.record(gs)
+                le = getattr(self, "land_ev", None)
+                if le is None:
+                    le = self.land_ev = {}
+                for j in touched:                                    # each of these layers waits before its own plan
+                    le[self.st[j].idx] = ev
+                self.tick_ev = ev                                    # (and anything else that joins the residency)
+        elif gs is not main and (landed or jobs):
             ev = torch.cuda.Event()
             ev.record(gs)
             main.wait_event(ev)                                      # this forward's later layers read the new maps
             self.tick_ev = ev
+        if prof:
+            _pprof().sub(layer, landed, capped, g0, g1, _pprof().stamp(gs), len(jobs))
         free = self._row_free(gs) if jobs else None
         for job in jobs:
             j, e_in, row, v_out = job[:4]
@@ -1316,8 +1409,11 @@ class Residency:
             self.flight[(j, row)] = (e_in, self.pool.submit(self._job, j, e_in, buf, bslot, row, free), buf, bslot, v_out)
             self.det_apply[(1, j, row)] = job[4] if len(job) > 4 else S + DET[1]
             started[(j, row)] = S
+        if landed or jobs:
+            self.ver = getattr(self, "ver", 0) + 1                   # (celane's order stash: the host's state changed)
         self.n_sub += 1
         self.n_sub_land += landed
+        self.n_sub_cap = getattr(self, "n_sub_cap", 0) + capped
         return landed
 
     def _tick_det(self, tokens: int) -> None:
@@ -1329,6 +1425,9 @@ class Residency:
         self.det_step += 1
         self.sub_ev = None                                           # (K31_RES_PROMPT_SUB: the next forward's own chain)
         self.sub_evs = []
+        if getattr(self, "land_ev", None):                           # (K31_RES_PROMPT_BESIDE: this tick's tick_ev, after
+            self.land_ev.clear()                                     # all of their work, is joined by the next forward)
+        self.ver = getattr(self, "ver", 0) + 1                       # (celane's order stash)
         if not hasattr(self, "sect"):
             self.sect, self.sect_log = {}, {}
         t = time.perf_counter()
@@ -2194,8 +2293,10 @@ class Residency:
             if self.own_drain:
                 msg += f", in its bank: {int(((self.bank_slot >= 0) & self.skip).sum())} (K31_DUO_OWN_DRAIN)"
         if self.plan is not None:
+            from . import owner as _ow
             pl = self.plan
-            msg += (f", plan tick {pl.t}: decided {pl.n_decided[0]} for A, {pl.n_decided[1]} for B; this station's "
+            dec_s = ", ".join(f"{n} for {_ow.rank_name(u)}" for u, n in enumerate(pl.n_decided))
+            msg += (f", plan tick {pl.t}: decided {dec_s}; this station's "
                     f"late landings {self.n_late[0]} promotions ({self.ticks_late[0]} ticks), {self.n_late[1]} refills "
                     f"({self.ticks_late[1]} ticks), {self.n_late[2]} band entries ({self.ticks_late[2]} ticks), "
                     f"{len(self.plan_wait)} waiting for a victim's row or a buffer "
@@ -2211,6 +2312,13 @@ class Residency:
                         f"up to {PROMPT_LAG} ahead) landed {nl - getattr(self, 'n_sub_land_log', 0)} promotions, "
                         f"{nsame - getattr(self, 'n_sub_same_log', 0)} of them read in the same forward"
                         f"{' (K31_RES_PROMPT_SAME)' if PROMPT_SAME else ''}")
+                ncap, njoin = getattr(self, "n_sub_cap", 0), getattr(self, "n_join", 0)
+                if SUB_LAND:
+                    msg += f", {ncap - getattr(self, 'n_sub_cap_log', 0)} put off by K31_RES_PROMPT_SUB_LAND={SUB_LAND}"
+                if BESIDE:
+                    msg += (f", landed beside the next layer's attention (K31_RES_PROMPT_BESIDE): "
+                            f"{njoin - getattr(self, 'n_join_log', 0)} plans waited for their own")
+                self.n_sub_cap_log, self.n_join_log = ncap, njoin
                 self.n_sub_log, self.n_sub_land_log, self.n_sub_same_log = ns, nl, nsame
             msg += self._log_landings(nt, nsub, pl)
             if self.plan_trace:                          # K31_RES_PLAN_TRACE: tick/tokens/scores/hash per decision

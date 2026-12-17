@@ -25,7 +25,10 @@ a layer waits for a word from the GPU, so the host queues the layers ahead, and 
 every pick's row where plan_rounds takes about forty kernels. K31_PROMPT_NOBAND=1 (runtime flag, off;
 with K31_BANK_OWN) has such a static chunk stage the station's own band experts too, from its bank, instead of asking the
 RTX for their picks (noband). K31_PROMPT_TICK_LATE=1 runs the
-residency's in-forward tick after a layer's rounds are queued instead of before its plan. K31_PROMPT_PROF=1 logs each
+residency's in-forward tick after a layer's rounds are queued instead of before its plan. With K31_RES_PROMPT_BESIDE
+(residency.py) a layer's residency sub-tick runs at the end of its expert step, beside the next layer's attention, and
+each expert step waits before its plan only for the sub-tick that last changed its layer's rows or maps; the next
+layer's copies ahead then start after that sub-tick, so they follow what it landed. K31_PROMPT_PROF=1 logs each
 prompt step's phases on the GPU's clock (pprof.py).
 Reference model of the plan: tests/prompt_plan_model.py; tests/test_prompt_path.py compares plan_rounds with it.
 """
@@ -223,8 +226,9 @@ def _stage_round(st, kept, r, shared=STAGE_ROWS):
 def _tick(st, T, res, first_layer: int):
     """The residency's tick inside a prompt forward: every TICK_LAYERS MoE layers, each with its share of the chunk's
     promotion credit (residency.py caps a tick's credit by that tick's tokens, so the credit must come in shares)."""
-    if res and hasattr(res[0], "det_prompt_sub"):      # K31_RES_PROMPT_SUB: realization-only sub-ticks (deterministic mode)
-        res[0].det_prompt_sub(st.idx, first_layer)
+    if res and hasattr(res[0], "det_prompt_sub") and not getattr(res[0], "beside", False):
+        res[0].det_prompt_sub(st.idx, first_layer)     # K31_RES_PROMPT_SUB: realization-only sub-ticks (deterministic mode;
+        #                                                with K31_RES_PROMPT_BESIDE at the layer's end: _forward_prompt)
     TICK_LAYERS = flags.num("K31_PROMPT_TICK_LAYERS", 4)
     if not res or TICK_LAYERS <= 0 or not res[0].accepted:
         return
@@ -286,6 +290,10 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
     # this layer's kernels in stream order, so the whole expert step reads the maps as the plan read them; the next
     # layer sees the tick's changes.
     late = flags.on("K31_PROMPT_TICK_LATE")
+    rr = res[0] if res else (resv[0] if resv else None)  # (resv: also in forwards that may not tick)
+    if rr is not None and getattr(rr, "beside", False):  # K31_RES_PROMPT_BESIDE: wait for this layer's own landings
+        rr.join_layer(st.idx)                            # (the sub-tick that last changed its rows or maps)
+    sub_end = bool(res) and getattr(res[0], "beside", False) and res[0].sub_layer(st.idx, first_layer)   # (at its end)
     if not late:
         _tick(st, T, res, first_layer)
     if prof:
@@ -348,7 +356,7 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
         rnd = torch.div(place, STAGE_ROWS, rounding_mode="floor")
         pos = place - rnd * STAGE_ROWS
     y = None
-    spec_after = None
+    spec_after = spec_end = None
     ahead = flags.on("K31_PROMPT_AHEAD") and rounds > 1
     if lane is not None:
         spec = flags.on("K31_PROMPT_SPEC") and not flags.on("K31_PROMPT_AHEAD")
@@ -363,6 +371,8 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
             if T >= flags.num("K31_PROMPT_SPEC_ROWS", 256):
                 if use_band and band_bulk is not None and flags.on("K31_PROMPT_SPEC_AFTER"):
                     spec_after = (lane, next_st, resv, nb)       # (below, behind the RTX's answer)
+                elif sub_end:
+                    spec_end = (lane, next_st, resv, nb)         # (K31_RES_PROMPT_BESIDE: after this layer's sub-tick)
                 else:
                     celane.speculate(lane, next_st, resv, nb)
         else:
@@ -390,24 +400,37 @@ def _forward_prompt(mod, st, hidden_states, topk_weights, topk_ids, shared_exper
             band_bulk.finish(st, y)
         elif band_eager is not None:
             band_eager(st, hidden_states, topk_ids, topk_weights, y)
-    if spec_after is not None:
+    if spec_after is not None and not sub_end:
         # K31_PROMPT_SPEC_AFTER=1 (runtime flag, off): the next layer's copies ahead start once the RTX's answer has been
         # added, not during this layer's rounds: the copies (~440 GB/s out of Grace memory into HBM) then do not share
         # the host memory and the C2C direction with the RTX's result (PCIe into Grace memory, then the finish's read).
         # They still have the exchange and the next layer's dense part (~7 ms) for their ~4.5 ms.
-        cur = torch.cuda.current_stream()
-        for s_ in spec_after[0].streams:
-            s_.wait_stream(cur)
-        celane.speculate(*spec_after)
+        _spec_after(spec_after)
     if st.cut_mean is not None and cut_mean is not None:
         if static is None:
             cut_rows = torch.where(cut, -1, 0).to(torch.int32)
         cut_mean(y, cut_rows, topk_ids, topk_weights, st.cut_mean, band=bmap if use_band else None)
     if prof:
         pprof.mark(st.idx, 4)
+    if sub_end:                                          # K31_RES_PROMPT_BESIDE: this layer's sub-tick, its GPU work
+        res[0].det_prompt_sub(st.idx, first_layer)       # beside the exchange and the next layer's attention; then the
+        if spec_after is not None:                       # next layer's copies ahead, which follow what it landed
+            _spec_after(spec_after)
+        elif spec_end is not None:
+            celane.speculate(*spec_end)
     if late:                                             # after every kernel of this layer's expert step is queued:
         _tick(st, T, res, first_layer)                   # they all read the maps the plan read (band map, row map)
     return y
+
+
+def _spec_after(spec_after) -> None:
+    """K31_PROMPT_SPEC_AFTER: the copy streams wait for everything queued on the current stream, then the next layer's
+    copies ahead."""
+    from . import celane
+    cur = torch.cuda.current_stream()
+    for s_ in spec_after[0].streams:
+        s_.wait_stream(cur)
+    celane.speculate(*spec_after)
 
 
 # ------------------------------------------------------------------------------------------- second step: stage ahead

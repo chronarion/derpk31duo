@@ -41,16 +41,16 @@ constexpr int MAXT = 8;                // rows per call
 constexpr int XPAD = 4;                // words of padding per x row
 constexpr int MAXR = 4;                // ring slots
 constexpr int TILE = NW * UNIT / 2, ROUND = 2 * TILE;   // bytes of a tensor copy (half of each warp's unit), of a round
-constexpr int H = 7168, NR = 896, NL = 3584, NU = 3072;
+constexpr int H = 7168, NR = 896, NL = 3584, NU_DEFAULT = 3072;
 constexpr int XS = H / 2 + XPAD;       // words per x row
 constexpr int UPR = 4;                 // the router's rounds (of the blocks that have any)
 constexpr int UPG = H / 32 / NW;       // the rounds of the block's own rows: 14
 constexpr int PIECES = 7;              // blocks per 64-row group of the router
 static_assert(NR / 64 * PIECES * NW * UPR == NR / 64 * (H / 16), "the router's units");
 constexpr int NB0 = NR / 64 * PIECES;  // blocks with a share of the router: 98
-constexpr int NBU = 2 * (NU / 64);     // blocks of the gate and the up: 96, two per pair of groups
 constexpr int NBL = NL / 64;           // blocks of the latent down: 56
-constexpr int G = NBU + NBL;           // 152
+template <int NU> constexpr int HQ_NBU = 2 * (NU / 64);      // blocks of the gate and the up (96 for 3072, 64 for 2048)
+template <int NU> constexpr int HQ_G = HQ_NBU<NU> + NBL;     // total blocks (152 for 3072, 120 for 2048)
 // the router's sums: (the value in units of 2^-FXS) << CNTB, + 1 per contribution
 constexpr int FXS = 24, CNTB = 7, PARTS = PIECES * NW;
 static_assert(PARTS < (1 << CNTB), "the contributions fit the low bits");
@@ -105,8 +105,9 @@ struct DnArgs {
                                        // kernel: the wait, and the dependents placed the same way
   Send send;
 };
-constexpr int DNG = H / 64, DNR = NU / 32 / NW;   // k_hqd's blocks; its rounds: 6
-constexpr int XD = NU / 2 + XPAD;                 // its words per x row
+constexpr int DNG = H / 64;                                   // k_hqd's blocks: 112
+template <int NU> constexpr int HQ_DNR = NU / 32 / NW;        // k_hqd's rounds (6 for 3072, 4 for 2048)
+template <int NU> constexpr int HQ_XD = NU / 2 + XPAD;        // k_hqd's words per x row
 
 DEV uint32_t smem_u32(const void *p) { return (uint32_t)__cvta_generic_to_shared(p); }
 DEV unsigned long long gtime() {
@@ -234,9 +235,13 @@ DEV uint32_t mx_group(const uint16_t *g32, uint32_t *wd) {
 
 }  // namespace
 
+template <int NU>
 __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __grid_constant__ CUtensorMap tr,
                                      const __grid_constant__ CUtensorMap tl, const __grid_constant__ CUtensorMap tg,
                                      const __grid_constant__ CUtensorMap tu) {
+  constexpr int NBU = HQ_NBU<NU>;
+  constexpr int G = HQ_G<NU>;
+  static_assert(NU % 64 == 0 && G >= NB0, "k_hq NU must be multiple of 64 with enough blocks for router");
   // (64 registers x 512 threads: the routing front's block fits beside it)
   extern __shared__ __align__(128) uint8_t sm[];                     // the ring [R][2][TILE], then x [T][XS] words
   __shared__ uint64_t mb[MAXR], mx;
@@ -480,15 +485,19 @@ constexpr int RT3 = 7, PIECES3 = 4;    // the router's rounds of a block that ha
 constexpr int NL3 = NL / 32;           // blocks that start with the latent down: 112
 constexpr int FR3 = 2 * 4 * 32;        // an item's accumulators: 32 rows x 8 columns
 static_assert(NR / 32 * PIECES3 == NL3 && PIECES3 * RT3 * NW == H / 16, "the router's shares");
-static_assert(NL3 + (G - NL3) * 2 == NU / 16, "the pairs of strips");
+static_assert(HQ_G<3072> >= NL3 && NL3 + (HQ_G<3072> - NL3) * 2 == 3072 / 16, "the pairs of strips (3072)");
+static_assert(HQ_G<2048> >= NL3 && NL3 + (HQ_G<2048> - NL3) * 2 == 2048 / 16, "the pairs of strips (2048)");
 constexpr int PARTS3 = PIECES3 * NW;
 static_assert(PARTS3 < (1 << CNTB), "the contributions fit the low bits");
 constexpr int MAXR3 = 6;
 }  // namespace
 
+template <int NU>
 __global__ void __maxnreg__(64) k_hq3(const __grid_constant__ HqArgs a, const __grid_constant__ CUtensorMap tr,
                                       const __grid_constant__ CUtensorMap tl, const __grid_constant__ CUtensorMap tg,
                                       const __grid_constant__ CUtensorMap tu) {
+  constexpr int G = HQ_G<NU>;
+  static_assert(NU % 64 == 0 && G >= NL3 && NL3 + (G - NL3) * 2 == NU / 16, "k_hq3 strip pairs");
   extern __shared__ __align__(128) uint8_t sm[];                     // the ring [R][TILE3], x [T][XS] words, dep [NW][FR3]
   __shared__ uint64_t mb[MAXR3], mx;
   __shared__ int fin[MAXR3];                                         // warps done with a slot's round
@@ -750,7 +759,11 @@ __global__ void __maxnreg__(64) k_hq3(const __grid_constant__ HqArgs a, const __
   if (tm != nullptr && tid < 512 && lane == 0) atomicMax(&tm[3], gtime());
 }
 
+template <int NU>
 __global__ void __maxnreg__(64) k_hqd(const __grid_constant__ DnArgs a, const __grid_constant__ CUtensorMap tw) {
+  constexpr int DNR = HQ_DNR<NU>;
+  constexpr int XD = HQ_XD<NU>;
+  static_assert(NU % (32 * NW) == 0 && DNR >= MAXR, "k_hqd NU must divide cleanly into >= MAXR rounds");
   extern __shared__ __align__(128) uint8_t sm[];                     // the ring [R][2][TILE], then x [T][XD] words
   __shared__ uint64_t mb[MAXR], mx;
   __shared__ int fin[MAXR];
@@ -878,17 +891,93 @@ static const CUtensorMap *map_of(const void *w, long long units, int width = 256
   return &(maps[key] = t);
 }
 
+namespace {
+
+template <int NU>
+int hq_launch_impl(cudaStream_t st, const void *args, int pdl, int form) {
+  const HqArgs &a = *static_cast<const HqArgs *>(args);
+  const bool f3 = form == 3;
+  if (a.T < 1 || a.T > MAXT || a.R < 2 || a.R > (f3 ? MAXR3 : MAXR) || !a.x || !a.wr || !a.wl || !a.wg || !a.wu || !a.acc ||
+      !a.y || !a.xq || !a.xsf || !a.act || !a.cnt || ((a.word_l || a.stamps || a.times) && !a.seq_ctr))
+    return -1;
+  const int wd = f3 ? 128 : 256;
+  const CUtensorMap *m[4] = {map_of(a.wr, NR / 64 * (H / 16)), map_of(a.wl, NL / 64 * (H / 32)),
+                             map_of(a.wg, NU / 64 * (H / 32), wd), map_of(a.wu, NU / 64 * (H / 32), wd)};
+  if (!m[0] || !m[1] || !m[2] || !m[3]) return -2;
+  auto kfn = f3 ? k_hq3<NU> : k_hq<NU>;
+  const size_t smem = f3 ? (size_t)a.R * TILE3 + (size_t)a.T * XS * 4 + NW * FR3 * 4 : (size_t)a.R * ROUND + (size_t)a.T * XS * 4;
+  static size_t set[2] = {0, 0};
+  if (smem > set[f3]) {
+    const cudaError_t e = cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    if (e != cudaSuccess) return (int)e;
+    set[f3] = smem;
+  }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(HQ_G<NU>);
+  cfg.blockDim = dim3(NT);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = st;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = pdl ? 1 : 0;
+  alignas(64) CUtensorMap t0 = *m[0], t1 = *m[1], t2 = *m[2], t3 = *m[3];
+  return (int)cudaLaunchKernelEx(&cfg, kfn, a, t0, t1, t2, t3);
+}
+
+template <int NU>
+int hq_down_impl(cudaStream_t st, const void *w, const void *s, int per, int u0, const void *x, void *y, int T, int R,
+                 const void *send, void *done, int early, int pdl) {
+  if (T < 1 || T > MAXT || R < 2 || R > MAXR || !w || !s || !x || !y || u0 + NU / 32 > per || (done && !send)) return -1;
+  DnArgs a = {(const uint16_t *)x, (const float *)s, (uint16_t *)y, (unsigned long long *)done, T, R, u0, per, early, 0, {}};
+  if (send) {
+    a.send = *static_cast<const Send *>(send);
+    if (!a.send.slot || !a.send.bell || !a.send.ringst || !a.send.plan || !a.send.seq_ctr || !a.send.cnt ||
+        !a.send.status || a.send.ring_k < 1)
+      return -1;
+  }
+  const CUtensorMap *m = map_of(w, (long long)DNG * per);
+  if (!m) return -2;
+  const size_t smem = (size_t)R * ROUND + (size_t)T * HQ_XD<NU> * 4;
+  static size_t set = 0;
+  if (smem > set) {
+    const cudaError_t e = cudaFuncSetAttribute(k_hqd<NU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    if (e != cudaSuccess) return (int)e;
+    set = smem;
+  }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(DNG);
+  cfg.blockDim = dim3(NT);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = st;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = pdl ? 1 : 0;
+  alignas(64) CUtensorMap t = *m;
+  return (int)cudaLaunchKernelEx(&cfg, k_hqd<NU>, a, t);
+}
+
+}  // namespace
+
 extern "C" {
 
 int hq_args_bytes() { return (int)sizeof(HqArgs); }
+int hq_supports_nu(int nu) { return (nu == 3072 || nu == 2048) ? 1 : 0; }
 // the share of an SM's memory (%) that the kernels ask to have as shared memory, the rest being L1: a block can join another
 // kernel's on an SM only within the split that one brought (-1: the driver's choice)
 int hq_carveout(int pct) {
-  for (auto kfn : {k_hq, k_hq3}) {
+  for (auto kfn : {k_hq<3072>, k_hq3<3072>, k_hq<2048>, k_hq3<2048>}) {
     const cudaError_t e = cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
     if (e != cudaSuccess) return (int)e;
   }
-  return (int)cudaFuncSetAttribute(k_hqd, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+  for (auto dfn : {k_hqd<3072>, k_hqd<2048>}) {
+    const cudaError_t e = cudaFuncSetAttribute(dfn, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+    if (e != cudaSuccess) return (int)e;
+  }
+  return 0;
 }
 static int g_form = 2;                 // K31_HQ_FORM: 2 (k_hq), 3 (k_hq3)
 int hq_form(int form) {
@@ -907,70 +996,27 @@ void hq_layout(int *out) {
 // one launch on st; pdl: as a programmatic dependent of the kernel before it (the weights' first units are read before its
 // griddepcontrol.wait). 0, -1 (arguments), or a CUDA error
 int hq_launch(cudaStream_t st, const void *args, int pdl) {
-  const HqArgs &a = *static_cast<const HqArgs *>(args);
-  const bool f3 = g_form == 3;
-  if (a.T < 1 || a.T > MAXT || a.R < 2 || a.R > (f3 ? MAXR3 : MAXR) || !a.x || !a.wr || !a.wl || !a.wg || !a.wu || !a.acc ||
-      !a.y || !a.xq || !a.xsf || !a.act || !a.cnt || ((a.word_l || a.stamps || a.times) && !a.seq_ctr))
-    return -1;
-  const int wd = f3 ? 128 : 256;
-  const CUtensorMap *m[4] = {map_of(a.wr, NR / 64 * (H / 16)), map_of(a.wl, NL / 64 * (H / 32)),
-                             map_of(a.wg, NU / 64 * (H / 32), wd), map_of(a.wu, NU / 64 * (H / 32), wd)};
-  if (!m[0] || !m[1] || !m[2] || !m[3]) return -2;
-  auto kfn = f3 ? k_hq3 : k_hq;
-  const size_t smem = f3 ? (size_t)a.R * TILE3 + (size_t)a.T * XS * 4 + NW * FR3 * 4 : (size_t)a.R * ROUND + (size_t)a.T * XS * 4;
-  static size_t set[2] = {0, 0};
-  if (smem > set[f3]) {
-    const cudaError_t e = cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    if (e != cudaSuccess) return (int)e;
-    set[f3] = smem;
-  }
-  cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(G);
-  cfg.blockDim = dim3(NT);
-  cfg.dynamicSmemBytes = smem;
-  cfg.stream = st;
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = at;
-  cfg.numAttrs = pdl ? 1 : 0;
-  alignas(64) CUtensorMap t0 = *m[0], t1 = *m[1], t2 = *m[2], t3 = *m[3];
-  return (int)cudaLaunchKernelEx(&cfg, kfn, a, t0, t1, t2, t3);
+  return hq_launch_impl<NU_DEFAULT>(st, args, pdl, g_form);
+}
+
+int hq_launch_n(cudaStream_t st, const void *args, int nu, int pdl) {
+  if (nu == 3072) return hq_launch_impl<3072>(st, args, pdl, g_form);
+  if (nu == 2048) return hq_launch_impl<2048>(st, args, pdl, g_form);
+  return -1;
 }
 
 // the half's down on st: w the weight's packed codes (per units per 64-row group, 112 groups), u0 the slice's first unit;
 // send: a Send, or null (y alone). done, early: see DnArgs. pdl: as hq_launch's
 int hq_down(cudaStream_t st, const void *w, const void *s, int per, int u0, const void *x, void *y, int T, int R,
             const void *send, void *done, int early, int pdl) {
-  if (T < 1 || T > MAXT || R < 2 || R > MAXR || !w || !s || !x || !y || u0 + NU / 32 > per || (done && !send)) return -1;
-  DnArgs a = {(const uint16_t *)x, (const float *)s, (uint16_t *)y, (unsigned long long *)done, T, R, u0, per, early, 0, {}};
-  if (send) {
-    a.send = *static_cast<const Send *>(send);
-    if (!a.send.slot || !a.send.bell || !a.send.ringst || !a.send.plan || !a.send.seq_ctr || !a.send.cnt ||
-        !a.send.status || a.send.ring_k < 1)
-      return -1;
-  }
-  const CUtensorMap *m = map_of(w, (long long)DNG * per);
-  if (!m) return -2;
-  const size_t smem = (size_t)R * ROUND + (size_t)T * XD * 4;
-  static size_t set = 0;
-  if (smem > set) {
-    const cudaError_t e = cudaFuncSetAttribute(k_hqd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    if (e != cudaSuccess) return (int)e;
-    set = smem;
-  }
-  cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(DNG);
-  cfg.blockDim = dim3(NT);
-  cfg.dynamicSmemBytes = smem;
-  cfg.stream = st;
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = at;
-  cfg.numAttrs = pdl ? 1 : 0;
-  alignas(64) CUtensorMap t = *m;
-  return (int)cudaLaunchKernelEx(&cfg, k_hqd, a, t);
+  return hq_down_impl<NU_DEFAULT>(st, w, s, per, u0, x, y, T, R, send, done, early, pdl);
+}
+
+int hq_down_n(cudaStream_t st, const void *w, const void *s, int per, int u0, int nu, const void *x, void *y, int T,
+              int R, const void *send, void *done, int early, int pdl) {
+  if (nu == 3072) return hq_down_impl<3072>(st, w, s, per, u0, x, y, T, R, send, done, early, pdl);
+  if (nu == 2048) return hq_down_impl<2048>(st, w, s, per, u0, x, y, T, R, send, done, early, pdl);
+  return -1;
 }
 
 }  // extern "C"

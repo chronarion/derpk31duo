@@ -244,6 +244,8 @@ log() { echo "[k31 $(date +%T)] $*"; }
 [ -n "${CONTEXT_NOTE:-}" ] && [ "${1:-}" = up ] && log "$CONTEXT_NOTE"
 [ -n "${PRICE_NOTE:-}" ] && [ "${1:-}" = up ] && log "$PRICE_NOTE"      # (duo.env: the price order off by default)
 [ -n "${ROWS_NOTE:-}" ] && [ "${1:-}" = up ] && log "$ROWS_NOTE"        # (duo.env: the KDA layers' rows split off by default)
+[ -n "${COPY_NOTE:-}" ] && [ "${1:-}" = up ] && log "$COPY_NOTE"        # (duo.env: copy drafts off with CONTEXT=1M)
+[ -n "${LAND_NOTE:-}" ] && [ "${1:-}" = up ] && log "$LAND_NOTE"        # (duo.env: the landings beside the attention off)
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
 # read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
@@ -346,7 +348,8 @@ up() {
   # step's verify block from the drafter's confidence and a measured cost curve)
   # K31_DRAFTS_BY=4,3,2,2: drafts per step with 1, 2, 3, 4 conversations decoding (k31_engine/drafts.py)
   if [ -n "${K31_DRAFTS_BY:-}" ]; then
-    [[ "$K31_DRAFTS_BY" =~ ^[1-9](,[1-9])*$ ]] || { log "K31_DRAFTS_BY=$K31_DRAFTS_BY: counts of 1-9, with commas"; return 1; }
+    # (counts up to 15: a verify block of up to 16 rows, the copy drafts' 16-row shape; window CPR measures it)
+    [[ "$K31_DRAFTS_BY" =~ ^([1-9]|1[0-5])(,([1-9]|1[0-5]))*$ ]] || { log "K31_DRAFTS_BY=$K31_DRAFTS_BY: counts of 1-15, with commas"; return 1; }
     local _by="" _n=0 _k _m=${MAX_SEQS:-4} _a
     _a=(${K31_DRAFTS_BY//,/ })                     # (as many as conversations at once; the last count for the rest)
     for _k in "${_a[@]:0:$_m}"; do _n=$((_n + 1)); _by="$_by${_by:+,}[$_n,$_n,$_k]"; done
@@ -432,6 +435,43 @@ up() {
       FORK_INC=$_k2
     fi
     log "MegaMoE: the K2 build (DRP_K2 ${K31_MM_K2_BITS:-13}) from $FORK_INC"
+  fi
+  # K31_RES_PROMPT_BESIDE=1 (residency.py; the duo profile's default since 1.8, docs/prefill.md): a prompt piece's
+  # residency sub-tick at the end of its layer, its merges and map writes beside the next layer's attention, each layer
+  # waiting only for its own landings. K31_RES_PROMPT_SUB_LAND=N: at most N promotions land at one sub-tick (0: no limit;
+  # the duo profile's 40 with it). Both need the prompt's sub-ticks (the duo profile's K31_RES_PROMPT_SUB); the first also
+  # K31_RES_STREAM and not K31_MERGE_CPU=1. Given without them: refused; the profile's default without them (a caller's
+  # K31_RES_PROMPT_SUB=0, K31_RES_STREAM=0 or K31_MERGE_CPU=1): off, with a line
+  _sub_on=0
+  [ "${K31_RES_PROMPT:-0}" = 1 ] && [ -n "${K31_RES_PROMPT_SUB:-}" ] && [ "${K31_RES_PROMPT_SUB}" != 0 ] && _sub_on=1
+  _bes_why=""
+  if [ $_sub_on = 0 ]; then _bes_why="needs the prompt's sub-ticks (K31_RES_PROMPT=1 with K31_RES_PROMPT_SUB above 0, as the duo profile sets them)"
+  else
+    case "${K31_RES_STREAM:-0}" in
+      1|2) ;;
+      *) _bes_why="needs K31_RES_STREAM=1 or 2 (its work runs on the residency's own stream)" ;;
+    esac
+    [ -n "$_bes_why" ] || [ "${K31_MERGE_CPU:-0}" != 1 ] || _bes_why="is not offered with K31_MERGE_CPU=1 (there the readers write the rows)"
+  fi
+  case "${K31_RES_PROMPT_BESIDE:-0}" in
+    0) ;;
+    1) if [ -n "$_bes_why" ]; then
+         [[ "$_caller" == *"declare -x K31_RES_PROMPT_BESIDE="* ]] && { log "K31_RES_PROMPT_BESIDE=1 $_bes_why"; return 1; }
+         export K31_RES_PROMPT_BESIDE=0                # (and the profile's cap with it, unless given: they go together)
+         [[ "$_caller" == *"declare -x K31_RES_PROMPT_SUB_LAND="* ]] || export K31_RES_PROMPT_SUB_LAND=0
+         log "prompt landings beside the attention and their cap: off (the profile's default $_bes_why)"
+       else log "prompt landings beside the next layer's attention (K31_RES_PROMPT_BESIDE=1)"
+       fi ;;
+    *) log "K31_RES_PROMPT_BESIDE=$K31_RES_PROMPT_BESIDE: 1 (on, the duo profile's default) or 0 (off: 1.7.1's landings)"; return 1 ;;
+  esac
+  if [ -n "${K31_RES_PROMPT_SUB_LAND:-}" ] && [ "$K31_RES_PROMPT_SUB_LAND" != 0 ]; then
+    [[ "$K31_RES_PROMPT_SUB_LAND" =~ ^[1-9][0-9]*$ ]] || { log "K31_RES_PROMPT_SUB_LAND=$K31_RES_PROMPT_SUB_LAND: a whole number of promotions a sub-tick (0: no limit)"; return 1; }
+    if [ $_sub_on = 0 ]; then
+      [[ "$_caller" == *"declare -x K31_RES_PROMPT_SUB_LAND="* ]] && { log "K31_RES_PROMPT_SUB_LAND=$K31_RES_PROMPT_SUB_LAND needs the prompt's sub-ticks (K31_RES_PROMPT=1 with K31_RES_PROMPT_SUB above 0)"; return 1; }
+      export K31_RES_PROMPT_SUB_LAND=0
+      log "the cap on a prompt sub-tick's landings: off (the profile's default needs the prompt's sub-ticks)"
+    else log "at most $K31_RES_PROMPT_SUB_LAND promotions land at a prompt sub-tick (K31_RES_PROMPT_SUB_LAND)"
+    fi
   fi
   # K31_LS_KDA_HEADS=1 (docs/kda-heads.md): DeepGEMM's FP8 x FP4 GEMM with a station's-rows mode for the KDA input
   # projection (engine/overlay/gemm_1d1d: the image's header plus that mode; a separate JIT instantiation)

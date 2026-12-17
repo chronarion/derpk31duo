@@ -11,21 +11,65 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 
 | | one station, `default` | one station, `fast` | two stations |
 |---|---|---|---|
-| answering, one conversation (tokens per second) | 76 | 103 | 139 |
-| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 219 / 277 / 337 / 477 |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 6,323 / 6,949 |
+| answering, one conversation (tokens per second) | 76 | 103 | 134 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 218 / 278 / 339 / 468 |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 7,017 / 6,970 |
 | GPQA Diamond, of 198 questions | 186.3 | 188 | 188 |
+
+These speeds are one run each, right after a start. How many guessed words a step keeps depends on the text a run
+happens to sample, and a single prompt's speed moves by a few percent from start to start, so compare releases by the
+side-by-side figures below.
 
 | distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations |
 |---|---|---|
-| writing answers (32 fixed texts) | 0.0418 | 0.0271 |
-| six long texts of 32K tokens | 0.0465 | 0.0254 |
-| of these, the rows read as part of a prompt | 0.0599 | 0.0303 |
+| writing answers (32 fixed texts) | 0.0418 | 0.0264 |
+| six long texts of 32K tokens | 0.0465 | 0.0256 |
+| of these, the rows read as part of a prompt | 0.0599 | 0.0308 |
 | of these, the rows produced one at a time | 0.0356 | 0.0214 |
 
 Two stations are closer to the official model than one station's `default`: while writing answers, and since 1.2 also
 over long texts, including the rows read as part of a prompt. 1.2 gets there by moving the experts a long prompt needs
 into GPU memory while the prompt is being read; 1.5 moves more of them, sooner.
+
+1.8 writes agent answers faster. When one conversation is being answered and its prompt holds a tool's result (a file
+an agent read, a command's output), the small model that guesses words ahead now guesses 7 words a step instead of 4 once
+the answer's reasoning is done, the 7 it was trained for; and where the answer's last words repeat earlier text of the
+conversation (a path, the lines around an edit, a file it wrote), the guesses are that text's continuation, copied. A
+copied guess carries all of its probability on one word, and the model's own probability decides whether it is kept, so
+answers are drawn from the model's probabilities as before. Chat and reasoning keep 4 guesses. Side by side with 1.7.1 on
+2026-12-16 at one conversation, answers came 2.1% and 2.6% faster in two sets of agent sessions written by Kimi models
+(coding with pi, and Hermes Agent) and 14.5% and 12.5% faster in two sets of real users' coding sessions, which repeat
+more of what is already in the conversation; chat ran within about half a percent. Forced through the same fixed texts,
+7 guesses a step against 4 left the KLD where it was (0.00003 lower, two runs of each). With two or more conversations
+at once the answers keep 1.7.1's guesses: copying there is not measured yet (`K31_COPY_MANY=1` turns it on). It needs
+the guessing model's 7 trained positions (`DRAFTS=7`, which the profile now sets) and two stations; `K31_COPY=0` turns it
+off and gives 1.7.1's guesses, and with `CONTEXT=1M` it stays off (not measured there).
+
+1.8 also reads prompts faster. While a prompt is read, each station moves experts that the prompt needs into GPU memory,
+and the two stations work through the layers in step. Until now a station stopped at every second layer until all the
+experts that had arrived were in place, and the other station waited for it; now they are put in place beside the next
+layer's attention, each layer waits only for its own, and at most 40 take their place at a time, the rest a little
+later, so the station that moves more experts no longer holds the other one back. Side by side with 1.7.1's settings
+(2026-12-16), a prompt's pieces took 6.4% less time at 32K tokens and 6.9% less at 128K and its first token came 5.5%
+sooner at 32K tokens and 6.2% sooner at 128K. Inside 1.8, with this change turned off, the pieces took 0.2% and 7.7%
+longer at 32K and 128K tokens. The KLD stayed where it was. `K31_RES_PROMPT_BESIDE=0` with `K31_RES_PROMPT_SUB_LAND=0`
+gives 1.7.1's way back.
+
+1.8 also adds an experimental mode for three stations, each cabled to the other two, contributed by
+[ebfio](https://github.com/ebfio) (pull requests [#1](https://github.com/chronarion/derpk31duo/pull/1),
+[#3](https://github.com/chronarion/derpk31duo/pull/3), [#4](https://github.com/chronarion/derpk31duo/pull/4) and
+[#6](https://github.com/chronarion/derpk31duo/pull/6)). The three stations share out the experts in three, and every sum
+that crosses between them is added in the same order on each, so that all three get the same bits ([three
+stations](docs/trio.md), [the order of the sums](docs/nway-reduction.md)). We have two stations, so we checked that the
+new code leaves them as they were. Side by side with 1.7 on 2026-12-16, run so that timing plays no part, it gave the
+same tokens with the same probabilities, to the last bit. Served (two starts of each), answer steps a second were within
+0.3% of 1.7's at one, four and eight conversations and a prompt's pieces took as long; first tokens of long prompts came
+up to 3.0% later, within the few percent single prompts move between starts. The KLD stayed within the spread between
+starts of 1.7: 0.0274 while writing answers and 0.0256 over the six long texts, where four starts of 1.7 read between
+0.0261 and 0.0272 and between 0.0254 and 0.0259. Three stations are tested by ebfio, as we have no third station. ebfio
+also gave the reference runner (`tools/runner`, which computes the official model's outputs that the KLD is measured
+against) new 2-bit formats and a way to stream the weights from CPU memory or over HTTP, so that it runs on a GPU with
+16 GB ([issue #5](https://github.com/chronarion/derpk31duo/issues/5)).
 
 1.7.1 fixes a fault that every release since 1.0 had. When a prompt was one token longer than a multiple of 64 tokens
 (between 1.0% and 1.7% of the prompts in the agent sessions it was checked on), every step of its answer put a new copy
@@ -97,18 +141,18 @@ instead of 10.8, and at least 9.2 GiB instead of 4.8 while eight long prompts ar
 1.8% slower (one to eight conversations, measured side by side with 1.3's layout on 2026-12-12), and each station sets
 aside 9 GiB of CPU memory for those keys and values.
 
-The two-station speeds are 1.7's release panel's, of 2026-12-15, with images on: lil-bench through the service
+The two-station speeds are 1.8's release panel's, of 2026-12-16, with images on: lil-bench through the service
 (30-second cells at temperature 1, one run; prompts timed to their first token, read right after the start). The
-two-station KLD column is 1.7's default in one start, side by side with 1.6's settings on 2026-12-15, with derpk31pro's
-KLD harness and the same texts and prompts as the one-station column, which is one of the two stations alone with
-derpk31pro 1.9 (2026-12-12); 1.4's and 1.5's readings are their release panels' and 1.6's its side-by-side comparison's,
-with the same harness. Each side-by-side reading (1.7 against 1.6's settings, 1.6 against 1.5's, 1.5 against 1.4.1's:
-each new setting off) started both stations afresh. The one-station speeds and GPQA Diamond are derpk31pro 1.8's as
-released (its README); the two stations' GPQA Diamond is 1.2's release panel's (2026-12-12, at the model card's settings
-with 8 questions at a time), not run again with 1.5's, 1.6's or 1.7's settings. Failover capacity, from 1.0's panel
-(2026-12-11): after one station's engine was stopped, the other one alone answered at 110 / 181 / 269 / 397 tokens per
-second with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the experts from its drive as they were
-needed; this is not a one-station comparison, and the KLD was not measured while alone.
+two-station KLD column is 1.8's default in one start, side by side with 1.7.1's settings on 2026-12-16, with
+derpk31pro's KLD harness and the same texts and prompts as the one-station column, which is one of the two stations
+alone with derpk31pro 1.9 (2026-12-12); 1.4's and 1.5's readings are their release panels' and 1.6's and 1.7's their
+side-by-side comparisons', with the same harness. Each side-by-side reading (1.8 against 1.7.1's settings, 1.7 against
+1.6's, 1.6 against 1.5's, 1.5 against 1.4.1's: each new setting off) started both stations afresh. The one-station
+speeds and GPQA Diamond are derpk31pro 1.8's as released (its README); the two stations' GPQA Diamond is 1.2's release
+panel's (2026-12-12, at the model card's settings with 8 questions at a time), not run again since. Failover capacity,
+from 1.0's panel (2026-12-11): after one station's engine was stopped, the other one alone answered at 110 / 181 / 269 /
+397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the experts from its drive
+as they were needed; this is not a one-station comparison, and the KLD was not measured while alone.
 
 Older one-station KLD readings, from other trees: 0.0452 for `default` and 0.0896 for `fast` in derpk31pro 1.8's README
 (its own harness, 2026-11-21); 0.041 and 0.071-0.073 with this harness on 2026-12-09.
@@ -186,6 +230,9 @@ The service is then an OpenAI-compatible API on `http://127.0.0.1:8113`, model n
 shows how it is doing, `./duo.sh down` stops both stations. [docs/operations.md](docs/operations.md) covers the rest.
 A `reasoning_effort` of `medium`, the default of agent tools such as pi and Hermes Agent, is served as `high`: the
 model takes `low`, `high` and `max`.
+
+For three stations, each cabled to the other two (experimental, since 1.8), see [docs/trio.md](docs/trio.md);
+[docs/nway-reduction.md](docs/nway-reduction.md) explains how they keep the same bits.
 
 ## Images
 
@@ -268,9 +315,11 @@ from a broken step is ever sent.
 
 **Several conversations.** Up to eight run at once, each on both stations, sharing room for 691,106 tokens of context in
 GPU memory (12% more with images off). A step guesses a few words ahead of each answer and checks the guesses; the more
-answers at once, the fewer guesses for each, since wrong ones cost the most then. While a long prompt is being read, the
-others keep answering: each piece of the prompt is followed by 16 steps of answers. That leaves the prompt about 58% of
-its speed and the answers about 37% of theirs (a 25,000-token prompt beside three answers, in 1.2's panel).
+answers at once, the fewer guesses for each, since wrong ones cost the most then. With one answer under way (since 1.8),
+an agent session's answer gets 7 guesses once its reasoning is done, copied from earlier text of the conversation where
+it repeats it. While a long prompt is being read, the others keep answering: each piece of the prompt is followed by 16
+steps of answers. That leaves the prompt about 58% of its speed and the answers about 37% of theirs (a 25,000-token
+prompt beside three answers, in 1.2's panel).
 
 **Reading a prompt.** A long prompt is read in pieces of 8,192 tokens, each on both stations. After each piece the
 stations decide, alike, which experts the next pieces need in GPU memory, and those start arriving within the next
@@ -365,6 +414,8 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `KV_FORMAT` | `fp8` | `fp8i4`: the keys that choose what the attention reads in 4 bits, 9% more room for keys and values |
 | `KV_DRAFT` | `fp8` (`bf16` with `CONTEXT=1M`) | the keys and values of the small model that guesses words ahead in 8 bits, in CPU memory; `bf16`: 16 bits, twice the memory. 8 bits measured at the same speed (2026-12-12: 57.3 steps a second with one conversation against 57.5, 238.4 with eight against 238.9) |
 | `K31_DUO_FAILOVER_KEEP` | 0 | N > 0: a station going on alone reads the conversations under way again from its cache, less each one's last N blocks of 16,384 tokens |
+| `K31_COPY` | 1 (since 1.8; off with `CONTEXT=1M`) | copy drafts: with one conversation, an agent session's answer gets 7 guesses a step once its reasoning is done, and copies of earlier text of the conversation where it repeats it (answers 2.1% to 14.5% faster in agent sessions, chat within about half a percent); `0`: 1.7.1's guesses, 4 a step |
+| `K31_COPY_MANY` | 0 | `1`: copy drafts with two or more conversations at once too (not measured) |
 | `K31_RES_PROMPT_NOW` | 1 | which experts a prompt needs in GPU memory is decided from the piece just read; `0`: from the piece before it, as before 1.5 |
 | `K31_RES_PROMPT_NB` | 1 (0 with `CONTEXT=1M`) | up to 1,536 of a prompt's experts on their way into GPU memory at once; `0`: 768, as before 1.5 |
 | `K31_PROMPT_ROWS_SPLIT` | `1` with two cables (`dsa` with `CONTEXT=1M`), else `0` | the stations share out the attention of a prompt's pieces by rows, in the sparse layers and, since 1.7, the linear-attention ones: a 32K prompt's pieces 14% shorter than with the sparse layers alone, first tokens 11 to 14% sooner; `dsa`: the sparse layers only, as in 1.5 and 1.6; `0`: off |
@@ -427,8 +478,9 @@ Built on top of:
 - Moonshot AI's Kimi K3.1 Pro, with its vision tower, and Inferact's DSpark draft model; vLLM's [image
   path](https://docs.vllm.ai/en/latest/features/multimodal_inputs.html) for Kimi, which reads and encodes the images.
 
-Contributions: [ebfio](https://github.com/ebfio) found and fixed a bug that made the two stations part again and
-again, until a restart, after one of them had gone on alone (1.4.1).
+Contributions: [ebfio](https://github.com/ebfio) found and fixed a bug that made the two stations part again and again,
+until a restart, after one of them had gone on alone (1.4.1), and contributed the experimental three-station mode (1.8:
+pull requests #1, #3, #4 and #6) and the reference runner's new 2-bit formats and streaming (issue #5).
 
 Papers and articles behind what is here:
 
@@ -440,7 +492,10 @@ Papers and articles behind what is here:
   Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192); Chen et al., [Accelerating Large Language
   Model Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318). Fewer guesses for each answer when more
   answers run at once: Liu et al., [TurboSpec: Closed-loop Speculation Control System for Optimizing LLM Serving
-  Goodput](https://arxiv.org/abs/2406.14066).
+  Goodput](https://arxiv.org/abs/2406.14066). Guesses copied from earlier text of the conversation (1.8): Yang et al.,
+  [Inference with Reference: Lossless Acceleration of Large Language Models](https://arxiv.org/abs/2304.04487); copied
+  from earlier prompts and answers, for agent sessions: Oliaro et al., [SuffixDecoding: Extreme Speculative Decoding for
+  Emerging AI Applications](https://arxiv.org/abs/2411.04975).
 - Every machine routes for itself, owns whole experts, and adds up partial results: Chen et al., [Pipeline MoE: A
   Flexible MoE Implementation with Pipeline Parallelism](https://arxiv.org/abs/2304.11414); vLLM's [expert
   parallelism](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment.html). Why that suits few

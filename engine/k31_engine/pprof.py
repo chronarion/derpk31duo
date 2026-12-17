@@ -22,8 +22,15 @@ line is logged per step:
 K31_PROMPT_PROF_TIERS=1 (runtime, with the timer): the step's picks by the tier that serves them (resident row, bank
 record, RTX band, nobody = the expert's mean), as counts and as routing weight: what a prompt's first chunk gets
 against its later ones. Adds about twenty small kernels per layer, so the phase times are a little longer with it.
-Every K31_PROMPT_PROF_SUM steps (default 0 = never) a summary by layer class is logged too: layers with a tick, DSA
-layers, the rest.
+Every K31_PROMPT_PROF_SUM steps (default 0 = never) a summary by layer class is logged too: layers whose expert step
+ran a residency sub-tick ("sub") or not ("off"), each split into DSA and KDA layers, with their exchanges' spans and
+their first rounds' wait for copies.
+The rounds in more detail (the copy-engine lane's rounds, celane.rounds_pool): on the expand's stream a mark where it
+starts on the round (after the previous round's MegaMoE call), one after its waits for the round's copies, one after
+the expand; on the forward's stream one before the round's MegaMoE call. The line gives, per round position, the wait
+for copies, the expand, the gap to the call and the call's own time. The residency's sub-ticks (det_prompt_sub): the
+promotions landed in the forward (the most at one sub-tick, those put off by K31_RES_PROMPT_SUB_LAND, the reads
+started), and the time of their work on the residency's stream (merges; then the map writes).
 The marks cost one event record each (about 460 per forward); the synchronize at the end of a step is the mode's only
 change to the forward's timing (a prompt step ends with nothing queued behind it, so it moves no work).
 """
@@ -53,6 +60,9 @@ def step_begin(rows: int) -> None:
         return
     _S["marks"] = []
     _S["rmarks"] = []
+    _S["xmarks"] = []                                    # (layer, round, k, event): the expand's stream, k = 0 1 2
+    _S["cmarks"] = []                                    # (layer, round, event): before the round's MegaMoE call
+    _S["subs"] = []                                      # the residency's sub-ticks (sub())
     _S["tier"] = None
     _S["tier_l"] = []
     _S["rows"] = rows
@@ -85,6 +95,44 @@ def round_mark(layer: int, r: int) -> None:
         _S["rmarks"].append((layer, r, ev, time.perf_counter()))
     except Exception:                                    # noqa: BLE001
         _S["on"] = False
+
+
+def _timed(stream=None):
+    ev = torch.cuda.Event(enable_timing=True)
+    ev.record(stream if stream is not None else torch.cuda.current_stream())
+    return ev
+
+
+def xmark(layer: int, r: int, k: int) -> None:
+    """On the expand's stream: round r of a layer reaches its expand (k = 0), its copies are in (1), its expand is done
+    (2)."""
+    try:
+        _S["xmarks"].append((layer, r, k, _timed()))
+    except Exception:                                    # noqa: BLE001
+        _S["on"] = False
+
+
+def cmark(layer: int, r: int) -> None:
+    """On the forward's stream, right before round r's MegaMoE call is queued."""
+    try:
+        _S["cmarks"].append((layer, r, _timed()))
+    except Exception:                                    # noqa: BLE001
+        _S["on"] = False
+
+
+def stamp(stream):
+    """A timed event on `stream` (the residency's sub-ticks), or None."""
+    try:
+        return _timed(stream)
+    except Exception:                                    # noqa: BLE001
+        _S["on"] = False
+        return None
+
+
+def sub(layer: int, landed: int, capped: int, g0, g1, g2, started: int) -> None:
+    """A residency sub-tick of this forward (residency.det_prompt_sub): promotions landed, put off by
+    K31_RES_PROMPT_SUB_LAND, reads started; its stream's marks: released (g0), merges queued (g1), all of it queued (g2)."""
+    _S.setdefault("subs", []).append((layer, landed, capped, g0, g1, g2, started))
 
 
 def count(rounds: int, records: int) -> None:
@@ -148,6 +196,83 @@ def _memory() -> str:
         return ""
 
 
+def _ms(a, b):
+    """Milliseconds from event a to event b (both recorded and complete), or None."""
+    if a is None or b is None:
+        return None
+    try:
+        return a.elapsed_time(b)
+    except Exception:                                    # noqa: BLE001  (an event that was never recorded)
+        return None
+
+
+def _round_marks():
+    """{(layer, round): {"x0", "x1", "x2", "c", "e"}}: the expand's stream's marks, the call's start, the round's end."""
+    out = {}
+    for layer, r, k, ev in _S.get("xmarks") or ():
+        out.setdefault((layer, r), {})[f"x{k}"] = ev
+    for layer, r, ev in _S.get("cmarks") or ():
+        out.setdefault((layer, r), {})["c"] = ev
+    for layer, r, ev, _th in _S.get("rmarks") or ():
+        out.setdefault((layer, r), {})["e"] = ev
+    return out
+
+
+def _first_waits() -> dict:
+    """{layer: ms its first round's expand waited for its copies}."""
+    out = {}
+    for (layer, r), m in _round_marks().items():
+        if r == 0:
+            v = _ms(m.get("x0"), m.get("x1"))
+            if v is not None:
+                out[layer] = v
+    return out
+
+
+def _rounds_detail() -> str:
+    """Per round position (first, second, later), mean ms: the expand's wait for its copies, the expand, the gap from
+    the expand's end to the call's start, the call; '' without the marks."""
+    sums = [[0.0, 0.0, 0.0, 0.0, 0] for _ in range(3)]
+    for (layer, r), m in _round_marks().items():
+        w, x = _ms(m.get("x0"), m.get("x1")), _ms(m.get("x1"), m.get("x2"))
+        g, c = _ms(m.get("x2"), m.get("c")), _ms(m.get("c"), m.get("e"))
+        if None in (w, x, g, c):
+            continue
+        a = sums[min(r, 2)]
+        a[0] += w
+        a[1] += x
+        a[2] += g
+        a[3] += c
+        a[4] += 1
+    if not any(a[4] for a in sums):
+        return ""
+    parts = []
+    for name, a in zip(("first", "second", "later"), sums):
+        n = a[4]
+        parts.append(f"{name} {a[0] / n:.3f} / {a[1] / n:.3f} / {a[2] / n:.3f} / {a[3] / n:.3f}" if n else f"{name} -")
+    return "; rounds' ms (wait for copies / expand / to the call / the call): " + ", ".join(parts)
+
+
+def _subs_text(subs) -> str:
+    """The forward's residency sub-ticks: promotions landed (the most at one), put off by K31_RES_PROMPT_SUB_LAND, reads
+    started, and their work's ms on the residency's stream (merges, then the map writes); '' without any."""
+    if not subs:
+        return ""
+    last = subs[-1][5]
+    if last is not None:
+        try:
+            last.synchronize()                           # (the last sub-tick's work may still run beside the stream)
+        except Exception:                                # noqa: BLE001
+            pass
+    landed = [x[1] for x in subs]
+    mg = [v for v in (_ms(x[3], x[4]) for x in subs) if v is not None]
+    wr = [v for v in (_ms(x[4], x[5]) for x in subs) if v is not None]
+    return (f"; residency sub-ticks {len(subs)}: landed {sum(landed)} promotions (most {max(landed)} at one, "
+            f"{sum(1 for v in landed if v > 0)} sub-ticks with any), put off by the cap {sum(x[2] for x in subs)}, reads "
+            f"started {sum(x[6] for x in subs)}; on the residency's stream: merges {sum(mg):.1f} ms, then the map "
+            f"writes {sum(wr):.1f} ms")
+
+
 def step_end() -> None:
     """After the step's forward: wait for the stream, read the marks, log the step's line. Never raises."""
     if not _S["on"]:
@@ -177,6 +302,7 @@ def _step_end() -> None:
     hst = dict.fromkeys(("dense",) + NAMES, 0.0)         # the host's clock between the same points (when it QUEUED
     per = []                                             # them): far below the stream's = the host runs ahead
     xch = []                                             # the lockstep's exchanges (points 5 -> 6)
+    xch_l = {}                                           # ... by layer
     prev_end, prev_h = _S["first"], _S["t0"]
     for L in layers:
         p, h = by[L], byh[L]
@@ -193,6 +319,7 @@ def _step_end() -> None:
         prev_end, prev_h = p[4], h[4]
         if 5 in p and 6 in p:
             xch.append(p[5].elapsed_time(p[6]))
+            xch_l[L] = xch[-1]
     # rounds by position in their layer: from the plan's end (point 2) or the previous round's end to the round's end
     rsum, rcnt, hsum = [0.0, 0.0, 0.0], [0, 0, 0], [0.0, 0.0, 0.0]
     prev_r = {}
@@ -210,12 +337,21 @@ def _step_end() -> None:
     if sum(rcnt):
         rtxt = (f"; ms per round on the stream: first {f2(rsum, 0)}, second {f2(rsum, 1)}, later {f2(rsum, 2)}; "
                 f"on the host: first {f2(hsum, 0)}, second {f2(hsum, 1)}, later {f2(hsum, 2)}")
+    rtxt += _rounds_detail()
+    subs = _S.get("subs") or []
+    sub_layers = {x[0] for x in subs}
+    rtxt += _subs_text(subs)
     rtxt += (f"; host ms between the same points: dense {hst['dense']:.1f} + tick {hst['tick']:.1f} + plan "
              f"{hst['plan']:.1f} + rounds {hst['rounds']:.1f} + tail {hst['tail']:.1f}")
     if xch:
         xs = sorted(xch)
         rtxt += (f"; the exchanges with the other station {sum(xs):.1f} ms of dense (a layer p50 {xs[len(xs) // 2]:.2f}, "
                  f"p90 {xs[int(0.9 * len(xs))]:.2f}, most {xs[-1]:.2f})")
+        if sub_layers:                                   # (by whether the layer's expert step ran a sub-tick)
+            for name, sel in (("sub-tick layers", True), ("the others", False)):
+                v = sorted(x for L, x in xch_l.items() if (L in sub_layers) == sel)
+                if v:
+                    rtxt += (f", {name} {sum(v):.1f} (p50 {v[len(v) // 2]:.2f}, p90 {v[int(0.9 * len(v))]:.2f})")
     if _S.get("tier") is not None:                       # the picks by tier: counts, then routing weight
         t = _S["tier"].tolist()
         c, m = max(sum(t[:4]), 1.0), max(sum(t[4:]), 1e-9)
@@ -237,17 +373,25 @@ def _step_end() -> None:
     every = flags.num("K31_PROMPT_PROF_SUM", 0)
     if every > 0:
         acc = _S["sum"]
+        cw = _first_waits()
         for L, d, seg in per:
-            kind = "tick" if L % 4 == 1 else ("dsa" if L % 4 == 3 else "kda")
-            a = acc.setdefault(kind, [0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            kind = ("sub" if L in sub_layers else "off") + ("-dsa" if L % 4 == 3 else "-kda")
+            a = acc.setdefault(kind, [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, 0])
             a[0] += 1
             a[1] += d
             for i, v in enumerate(seg):
                 a[2 + i] += v
+            if L in xch_l:
+                a[6] += xch_l[L]
+                a[7] += 1
+            if L in cw:
+                a[8] += cw[L]
+                a[9] += 1
         if _S["steps"] % every == 0:
             for kind, a in sorted(acc.items()):
                 n = max(1, a[0])
                 _LOG(f"prompt prof, {kind} layers over {every} steps ({a[0]} layer steps), ms each: dense "
                      f"{a[1] / n:.2f}, tick {a[2] / n:.2f}, plan {a[3] / n:.2f}, rounds {a[4] / n:.2f}, tail "
-                     f"{a[5] / n:.2f}")
+                     f"{a[5] / n:.2f}; exchange {a[6] / max(1, a[7]):.2f} (of dense), first round's wait for copies "
+                     f"{a[8] / max(1, a[9]):.3f}")
             acc.clear()

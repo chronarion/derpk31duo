@@ -137,6 +137,55 @@ struct UpArgs {
   const uint64_t *s_own_done = nullptr;   // k_up_land: s_own is complete once this word holds it (null: it is already)
 };
 
+constexpr int UP_MAX_PEERS = 7;
+
+// Multi-peer UpArgs (N = 2 .. 8; docs/nway-reduction.md): peers in canonical ascending global-rank order.
+struct UpArgsN {
+  const uint4 *w;
+  const float *scale;
+  const uint16_t *c_own;
+  const uint8_t *c_peers[UP_MAX_PEERS];   // c_peers[0..n_ranks-2]: peer landing slots
+  const uint16_t *s_own;
+  const uint8_t *s_peers[UP_MAX_PEERS];   // s_peers[0..n_ranks-2]: peer shared-half slots (s_peers[0] == nullptr: none)
+  const uint16_t *g;
+  uint16_t *y;
+  uint64_t *stamps;
+  int *status;                            // [12 + 4 * P]
+  const uint64_t *seq_ctr;
+  const unsigned long long *my_cks;
+  const unsigned long long *owner_p;
+  const uint64_t *own_done;
+  const uint64_t *s_own_done;
+  uint64_t seq;
+  unsigned long long my_owner;
+  long long timeout_ns;
+  float eps;
+  int T, N, K;
+  unsigned stamp_mask;
+  int seq_col;
+  int n_ranks;                            // 2 .. 8
+  int me;                                 // 0 .. n_ranks - 1
+};
+static_assert(sizeof(UpArgsN) == 272, "UpArgsN: lockstep.py _UpArgsN has the same 272 bytes");
+
+// Accumulate one uint4 (8 BF16 values) into acc_lo[4], acc_hi[4] in canonical global-rank order (r == 0 initializes;
+// r > 0 adds with explicit __fadd_rn, no FMA contraction, no intermediate BF16 rounding).
+DEV void up_accum_u4(int r, uint4 v, float acc_lo[4], float acc_hi[4]) {
+  const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int h = 0; h < 4; h++) {
+    const float lo = bf((uint16_t)(w4[h] & 0xffffu));
+    const float hi = bf((uint16_t)(w4[h] >> 16));
+    if (r == 0) {
+      acc_lo[h] = lo;
+      acc_hi[h] = hi;
+    } else {
+      acc_lo[h] = __fadd_rn(acc_lo[h], lo);
+      acc_hi[h] = __fadd_rn(acc_hi[h], hi);
+    }
+  }
+}
+
 // the block whose unit range [total * b / G, total * (b + 1) / G) holds unit u
 DEV int block_of(int u, int total, int G) {
   int b = (int)(((long long)u * G) / total);
@@ -1600,6 +1649,1348 @@ __global__ void __maxnreg__(96) k_up_flow(UpArgs a, const __grid_constant__ CUte
   if (tid == 0 && stp) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
 }
 
+// ------------------------------------------------------------------------------------ N-way zero-extra-SMEM kernels
+// All four N-way variants below keep xs sized for ONE peer only (zero extra dynamic shared memory, staying strictly
+// inside GB300's 227 KiB smem limit) and reduce all N partials in strict global rank order 0 -> 1 -> ... -> N - 1
+// using explicit FP32 __fadd_rn and a single round-to-nearest-even BF16 conversion (docs/nway-reduction.md).
+
+template <bool ID>
+__global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows_n(UpArgsN a) {
+  extern __shared__ __align__(128) uint8_t sm[];
+  __shared__ float s_rinv[MAXR3];
+  __shared__ float s_red[NW3][MAXR3];
+  __shared__ uint32_t s_got_mask;
+  __shared__ uint32_t s_s_got_mask;
+  const int lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+  const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
+  const int nr = a.n_ranks, np = nr - 1, me = a.me;
+  const int XS = K / 2 + XPAD;
+  const int sg0 = blockIdx.x * NS3, ns = min(NS3, strips - sg0);
+  uint4 *ws = (uint4 *)sm;
+  uint32_t *xs = (uint32_t *)(sm + (size_t)NS3 * kb_n * 32 * 16);
+  const int nv = T * K / 8, rowv = K / 8;
+  const uint64_t sq0 = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
+  const bool stp = a.stamps != nullptr && (a.stamp_mask == 0u || ((sq0 >> 8) & a.stamp_mask) == 0ull);
+  if (threadIdx.x == 0 && stp && blockIdx.x == 0) {
+    a.stamps[0] = gtime();
+    if (a.seq_col >= 0) a.stamps[a.seq_col] = sq0;
+  }
+  for (int i = threadIdx.x; i < ns * kb_n * 32; i += blockDim.x) {
+    const int piece = i / 32, l16 = i % 32, ls = piece / kb_n, kb = piece % kb_n, sg = sg0 + ls;
+    const uint4 *src = a.w + ((size_t)(sg / SPW) * kb_n + kb) * UNIT_U4 + (sg % SPW) * 32 + l16;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(ws + (size_t)piece * 32 + l16)), "l"(src)
+                 : "memory");
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+  const bool ahead = a.own_done != nullptr;
+  uint4 gr[PERXR];
+#pragma unroll
+  for (int j = 0; j < PERXR; j++) {
+    const int i = threadIdx.x + j * NW3 * 32;
+    if (i < nv) {
+      const int t = i / rowv, k8 = i % rowv;
+      if (!ahead) *(uint4 *)&xs[t * XS + k8 * 4] = ((const uint4 *)a.c_own)[i];
+      gr[j] = ((const uint4 *)a.g)[k8];
+    }
+  }
+  float esc[PERE3], esh[PERE3];
+  int erow[PERE3], em[PERE3];
+#pragma unroll
+  for (int u = 0; u < PERE3; u++) {
+    const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3, ii = i % FR3, e = ii / 32, l = ii % 32;
+    erow[u] = (sg0 + ls) * 16 + l / 4 + (e >= 2 ? 8 : 0);
+    em[u] = (l % 4) * 2 + (e & 1);
+    esc[u] = 0.f;
+    esh[u] = 0.f;
+    if (ls < ns && em[u] < T) {
+      esc[u] = a.scale[erow[u]];
+      esh[u] = bf(a.s_own[(size_t)em[u] * N + erow[u]]);
+    }
+  }
+  if (ahead) {
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[9], (unsigned long long)gtime());
+  }
+  if (threadIdx.x == 0) {
+    const uint64_t seq = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
+    const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+    const uint64_t t0 = gtime();
+    bool ok = true;
+    unsigned sp = 0u;
+    int g = 0;
+    if (ahead) {
+      while (!own_seen(a.own_done, seq))
+        if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) { ok = false; break; }
+      if (stp && blockIdx.x == 0) a.stamps[7] = gtime();
+    }
+    uint32_t pending = ok ? ((1u << np) - 1u) : 0u;
+    uint32_t got_mask = 0u;
+    while (pending != 0u) {
+      for (int p = 0; p < np; p++) {
+        if (!(pending & (1u << p))) continue;
+        const uint8_t *tr = a.c_peers[p] + (size_t)T * K * 2;
+        if (marker_seen(tr + 24, seq)) {
+          got_mask |= (1u << p);
+          pending &= ~(1u << p);
+        }
+      }
+      if (pending == 0u) break;
+      if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) break;
+    }
+    if (g == 1) atomicAdd(a.status, 1);
+    __threadfence_system();
+    if (blockIdx.x == 0) {
+      const unsigned long long own = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
+      for (int p = 0; p < np; p++) {
+        if (!(got_mask & (1u << p))) continue;
+        const volatile uint64_t *pt = (const volatile uint64_t *)(a.c_peers[p] + (size_t)T * K * 2);
+        if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) atomicAdd(a.status + 1, 1);
+        if (a.my_cks != nullptr && ((pt[2] ^ own) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
+        if (F != 0u && (seq & 127ull) == 1ull)
+          *(volatile int *)(a.status + 12 + 4 * p + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56));
+      }
+    }
+    if (stp && blockIdx.x == 0) a.stamps[2] = gtime();
+    s_got_mask = got_mask;
+  }
+  __syncthreads();
+  {
+    const uint32_t got_mask = s_got_mask;
+    float ss[MAXR3];
+#pragma unroll
+    for (int t = 0; t < MAXR3; t++) ss[t] = 0.f;
+#pragma unroll
+    for (int j = 0; j < PERXR; j++) {
+      const int i = threadIdx.x + j * NW3 * 32;
+      if (i < nv) {
+        const int t = i / rowv, k8 = i % rowv;
+        uint4 *px = (uint4 *)&xs[t * XS + k8 * 4];
+        const uint4 ov = ahead ? __ldcg((const uint4 *)a.c_own + i) : *px;
+        float acc_lo[4] = {}, acc_hi[4] = {};
+        for (int r = 0; r < nr; r++) {
+          uint4 v;
+          if (r == me) {
+            v = ov;
+          } else {
+            const int p = r < me ? r : r - 1;
+            v = (got_mask & (1u << p)) ? __ldcg((const uint4 *)a.c_peers[p] + i) : make_uint4(0u, 0u, 0u, 0u);
+          }
+          up_accum_u4(r, v, acc_lo, acc_hi);
+        }
+        uint32_t r4[4];
+        float acc = 0.f;
+        const uint32_t g4[4] = {gr[j].x, gr[j].y, gr[j].z, gr[j].w};
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+          const uint16_t lo = to_bf(acc_lo[h]);
+          const uint16_t hi = to_bf(acc_hi[h]);
+          const float l_ = bf(lo), u_ = bf(hi);
+          acc += l_ * l_ + u_ * u_;
+          if constexpr (ID) {
+            const half2 hh = __floats2half2_rn(__fmul_rn(l_, bf(g4[h] & 0xffff)), __fmul_rn(u_, bf(g4[h] >> 16)));
+            r4[h] = *(const uint32_t *)&hh;
+          } else {
+            r4[h] = (uint32_t)lo | ((uint32_t)hi << 16);
+          }
+        }
+        *px = make_uint4(r4[0], r4[1], r4[2], r4[3]);
+#pragma unroll
+        for (int u = 0; u < MAXR3; u++)
+          if (u == t) ss[u] += acc;
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < MAXR3; t++) {
+      float v = ss[t];
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (lane == 0) s_red[wid][t] = v;
+    }
+  }
+  if constexpr (!ID) {
+    __syncthreads();
+    if (threadIdx.x < MAXR3) {
+      float v = 0.f;
+      for (int w = 0; w < NW3; w++) v += s_red[w][threadIdx.x];
+      s_rinv[threadIdx.x] = rsqrtf(v / (float)K + a.eps);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < PERXR; j++) {
+      const int i = threadIdx.x + j * NW3 * 32;
+      if (i < nv) {
+        const int t = i / rowv;
+        uint4 *px = (uint4 *)&xs[t * XS + (i % rowv) * 4];
+        const uint4 sv = *px;
+        const uint32_t s4[4] = {sv.x, sv.y, sv.z, sv.w}, g4[4] = {gr[j].x, gr[j].y, gr[j].z, gr[j].w};
+        const float r = s_rinv[t];
+        uint32_t o4[4];
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+          const float x0 = bf(to_bf(bf(s4[h] & 0xffff) * r * bf(g4[h] & 0xffff)));
+          const float x1 = bf(to_bf(bf(s4[h] >> 16) * r * bf(g4[h] >> 16)));
+          const half2 hh = __floats2half2_rn(x0, x1);
+          o4[h] = *(const uint32_t *)&hh;
+        }
+        *px = make_uint4(o4[0], o4[1], o4[2], o4[3]);
+      }
+    }
+  }
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  __syncthreads();
+  if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[1], (unsigned long long)gtime());
+  float c[NS3][4];
+#pragma unroll
+  for (int ls = 0; ls < NS3; ls++) c[ls][0] = c[ls][1] = c[ls][2] = c[ls][3] = 0.f;
+  const int xn = lane / 4, kq = (lane % 4) * 2;
+  const bool live = xn < T;
+  const uint32_t *xrow = xs + xn * XS;
+  const int kb0 = kb_n * wid / NW3, kb1 = kb_n * (wid + 1) / NW3;
+  for (int kb = kb0; kb < kb1; kb++) {
+    uint32_t bb[4];
+#pragma unroll
+    for (int t = 0; t < 2; t++) {
+      const int k0 = kb * 32 + t * 16;
+      bb[2 * t] = live ? xrow[(k0 + kq) / 2] : 0u;
+      bb[2 * t + 1] = live ? xrow[(k0 + kq) / 2 + 4] : 0u;
+    }
+    uint4 q4[NS3];
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++) q4[ls] = ls < ns ? ws[(size_t)(ls * kb_n + kb) * 32 + lane] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++) {
+      const uint32_t ww[4] = {q4[ls].x, q4[ls].y, q4[ls].z, q4[ls].w};
+#pragma unroll
+      for (int t = 0; t < 2; t++) {
+        uint32_t aa[4];
+        dec_i8(ww[2 * t], aa);
+        dec_i8(ww[2 * t + 1], aa + 2);
+        mma16816(c[ls], aa, bb[2 * t], bb[2 * t + 1]);
+      }
+    }
+  }
+  if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
+  asm volatile("griddepcontrol.launch_dependents;");
+  if (a.s_peers[0] != nullptr && threadIdx.x == 0) {
+    const uint64_t seq = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
+    const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+    const uint64_t t0 = gtime();
+    unsigned sp = 0u;
+    int g = 0;
+    uint32_t pending = (1u << np) - 1u;
+    uint32_t got_mask = 0u;
+    while (pending != 0u) {
+      for (int p = 0; p < np; p++) {
+        if (!(pending & (1u << p))) continue;
+        const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+        if (marker_seen(mk, seq)) {
+          got_mask |= (1u << p);
+          pending &= ~(1u << p);
+        }
+      }
+      if (pending == 0u) break;
+      if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) break;
+    }
+    if (g == 1) atomicAdd(a.status, 1);
+    __threadfence_system();
+    s_s_got_mask = got_mask;
+    if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+  }
+  __syncthreads();
+  float *red = (float *)xs;
+#pragma unroll
+  for (int ls = 0; ls < NS3; ls++)
+#pragma unroll
+    for (int e = 0; e < 4; e++) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c[ls][e];
+  if (a.s_peers[0] != nullptr) {
+    const uint32_t s_mask = s_s_got_mask;
+#pragma unroll
+    for (int u = 0; u < PERE3; u++) {
+      const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3;
+      if (ls < ns && em[u] < T) {
+        float acc = 0.f;
+        for (int r = 0; r < nr; r++) {
+          float vr;
+          if (r == me) {
+            vr = esh[u];
+          } else {
+            const int p = r < me ? r : r - 1;
+            vr = (s_mask & (1u << p))
+                     ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                     : 0.f;
+          }
+          acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+        }
+        esh[u] = bf(to_bf(acc));
+      }
+    }
+  }
+  if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
+  __syncthreads();
+#pragma unroll
+  for (int u = 0; u < PERE3; u++) {
+    const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3, ii = i % FR3;
+    if (ls >= ns || em[u] >= T) continue;
+    float v = 0.f;
+#pragma unroll
+    for (int w = 0; w < NW3; w++) v += red[(w * NS3 + ls) * FR3 + ii];
+    if constexpr (ID) {
+      float q = 0.f;
+      for (int w = 0; w < NW3; w++) q += s_red[w][em[u]];
+      v = __fmul_rn(v, rsqrtf(q / (float)K + a.eps));
+    }
+    const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
+    a.y[(size_t)em[u] * N + erow[u]] = to_bf(__fadd_rn(esh[u], bf(o)));
+  }
+  if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
+}
+
+template <bool ID>
+__global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
+  extern __shared__ __align__(128) uint8_t sm[];
+  __shared__ float s_rinv[MAXT3];
+  __shared__ float s_red[NW3][MAXT3];
+  __shared__ volatile uint32_t s_got_mask, s_s_got_mask;
+  __shared__ volatile int s_x2, s_xs;
+  const int lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+  const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
+  const int nr = a.n_ranks, np = nr - 1, me = a.me;
+  const int XS = K / 2 + XPAD;
+  const int sg0 = blockIdx.x * NS3, ns = min(NS3, strips - sg0);
+  uint4 *ws = (uint4 *)sm;
+  uint32_t *xs = (uint32_t *)(sm + (size_t)NS3 * kb_n * 32 * 16);
+  uint4 *gs = (uint4 *)(sm + duo_up_rows_smem_(K));
+  const int nv = T * K / 8, rowv = K / 8;
+  const uint64_t seq = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
+  const bool stp = a.stamps != nullptr && (a.stamp_mask == 0u || ((seq >> 8) & a.stamp_mask) == 0ull);
+  if (threadIdx.x == 0) {
+    s_got_mask = 0u;
+    s_s_got_mask = 0u;
+    s_x2 = 0;
+    s_xs = 0;
+    if (stp && blockIdx.x == 0) {
+      a.stamps[0] = gtime();
+      if (a.seq_col >= 0) a.stamps[a.seq_col] = seq;
+    }
+  }
+  for (int i = threadIdx.x; i < ns * kb_n * 32; i += blockDim.x) {
+    const int piece = i / 32, l16 = i % 32, ls = piece / kb_n, kb = piece % kb_n, sg = sg0 + ls;
+    const uint4 *src = a.w + ((size_t)(sg / SPW) * kb_n + kb) * UNIT_U4 + (sg % SPW) * 32 + l16;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(ws + (size_t)piece * 32 + l16)), "l"(src)
+                 : "memory");
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+  if (threadIdx.x < rowv) gs[threadIdx.x] = ((const uint4 *)a.g)[threadIdx.x];
+  float esc[PERE3], esh[PERE3];
+  int erow[PERE3], em[PERE3];
+#pragma unroll
+  for (int u = 0; u < PERE3; u++) {
+    const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3, ii = i % FR3, e = ii / 32, l = ii % 32;
+    erow[u] = (sg0 + ls) * 16 + l / 4 + (e >= 2 ? 8 : 0);
+    em[u] = (l % 4) * 2 + (e & 1);
+    esc[u] = 0.f;
+    esh[u] = 0.f;
+    if (ls < ns && em[u] < T) {
+      esc[u] = a.scale[erow[u]];
+      esh[u] = bf(a.s_own[(size_t)em[u] * N + erow[u]]);
+    }
+  }
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[9], (unsigned long long)gtime());
+#pragma unroll 1
+  for (int pass = 0; pass < 2; pass++) {
+    const bool real = pass != 0;
+    uint64_t t0 = 0;
+    bool ok = true;
+    unsigned sp = 0u;
+    int g = 0;
+    const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+    if (real && threadIdx.x == 0) {
+      t0 = gtime();
+      while (!own_seen(a.own_done, seq))
+        if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) { ok = false; break; }
+      if (stp && blockIdx.x == 0) a.stamps[7] = gtime();
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < nv; i += blockDim.x)
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(&xs[(i / rowv) * XS + (i % rowv) * 4])),
+                   "l"((const uint4 *)a.c_own + i)
+                   : "memory");
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    if (real && threadIdx.x == 0) {
+      uint32_t pending = ok ? ((1u << np) - 1u) : 0u;
+      uint32_t got_mask = 0u;
+      while (pending != 0u) {
+        for (int p = 0; p < np; p++) {
+          if (!(pending & (1u << p))) continue;
+          const uint8_t *tr = a.c_peers[p] + (size_t)T * K * 2;
+          if (marker_seen(tr + 24, seq)) {
+            got_mask |= (1u << p);
+            pending &= ~(1u << p);
+          }
+        }
+        if (pending == 0u) break;
+        if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) break;
+      }
+      if (g == 1) atomicAdd(a.status, 1);
+      s_got_mask = got_mask;
+      s_x2 = (ok && pending == 0u) ? 1 : 2;
+      if constexpr (!ID) __threadfence_system();
+      if (blockIdx.x == 0) {
+        const unsigned long long own = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
+        for (int p = 0; p < np; p++) {
+          if (!(got_mask & (1u << p))) continue;
+          const volatile uint64_t *pt = (const volatile uint64_t *)(a.c_peers[p] + (size_t)T * K * 2);
+          if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) atomicAdd(a.status + 1, 1);
+          if (a.my_cks != nullptr && ((pt[2] ^ own) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
+          if (F != 0u && (seq & 127ull) == 1ull)
+            *(volatile int *)(a.status + 12 + 4 * p + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56));
+        }
+      }
+      if (stp && blockIdx.x == 0) a.stamps[2] = gtime();
+    }
+    if (real && threadIdx.x == 32 && a.s_peers[0] != nullptr) {
+      uint32_t s_pending = (1u << np) - 1u;
+      uint32_t s_got = 0u;
+      do {
+        for (int p = 0; p < np; p++) {
+          if (!(s_pending & (1u << p))) continue;
+          const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+          if (marker_seen(mk, seq)) {
+            s_got |= (1u << p);
+            s_pending &= ~(1u << p);
+          }
+        }
+      } while (s_pending != 0u && !s_x2);
+      if (s_pending == 0u) {
+        __threadfence_system();
+        s_s_got_mask = s_got;
+        s_xs = 1;
+        if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+      }
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    const bool xs_in = real && s_xs;
+    {
+      const uint32_t got_mask = real ? s_got_mask : 0xffffffffu;
+      if (xs_in) {
+        const uint32_t s_mask = s_s_got_mask;
+#pragma unroll
+        for (int u = 0; u < PERE3; u++) {
+          const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3;
+          if (ls < ns && em[u] < T) {
+            float acc = 0.f;
+            for (int r = 0; r < nr; r++) {
+              float vr;
+              if (r == me) {
+                vr = esh[u];
+              } else {
+                const int p = r < me ? r : r - 1;
+                vr = (s_mask & (1u << p))
+                         ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                         : 0.f;
+              }
+              acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+            }
+            esh[u] = bf(to_bf(acc));
+          }
+        }
+      }
+      float ss[MAXT3];
+#pragma unroll
+      for (int t = 0; t < MAXT3; t++) ss[t] = 0.f;
+#pragma unroll
+      for (int j = 0; j < PERX3; j++) {
+        const int i = threadIdx.x + j * NW3 * 32;
+        if (i < nv) {
+          const int t = i / rowv, k8 = i % rowv;
+          uint4 *px = (uint4 *)&xs[t * XS + k8 * 4];
+          const uint4 ov = *px;
+          float acc_lo[4] = {}, acc_hi[4] = {};
+          for (int r = 0; r < nr; r++) {
+            uint4 v;
+            if (r == me) {
+              v = ov;
+            } else {
+              const int p = r < me ? r : r - 1;
+              v = (got_mask & (1u << p)) ? __ldcg((const uint4 *)a.c_peers[p] + i) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            up_accum_u4(r, v, acc_lo, acc_hi);
+          }
+          uint32_t g4[4] = {0u, 0u, 0u, 0u};
+          if constexpr (ID) {
+            const uint4 gv = gs[k8];
+            g4[0] = gv.x; g4[1] = gv.y; g4[2] = gv.z; g4[3] = gv.w;
+          }
+          uint32_t r4[4];
+          float acc = 0.f;
+#pragma unroll
+          for (int h = 0; h < 4; h++) {
+            const uint16_t lo = to_bf(acc_lo[h]);
+            const uint16_t hi = to_bf(acc_hi[h]);
+            const float l_ = bf(lo), u_ = bf(hi);
+            acc += l_ * l_ + u_ * u_;
+            if constexpr (ID) {
+              const half2 hh = __floats2half2_rn(__fmul_rn(l_, bf(g4[h] & 0xffff)), __fmul_rn(u_, bf(g4[h] >> 16)));
+              r4[h] = *(const uint32_t *)&hh;
+            } else {
+              r4[h] = (uint32_t)lo | ((uint32_t)hi << 16);
+            }
+          }
+          *px = make_uint4(r4[0], r4[1], r4[2], r4[3]);
+#pragma unroll
+          for (int u = 0; u < MAXT3; u++)
+            if (u == t) ss[u] += acc;
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < MAXT3; t++) {
+        float v = ss[t];
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) s_red[wid][t] = v;
+      }
+    }
+    if constexpr (!ID) {
+      __syncthreads();
+      if (threadIdx.x < MAXT3) {
+        float v = 0.f;
+        for (int w = 0; w < NW3; w++) v += s_red[w][threadIdx.x];
+        s_rinv[threadIdx.x] = rsqrtf(v / (float)K + a.eps);
+      }
+      __syncthreads();
+#pragma unroll 1
+      for (int i = threadIdx.x; i < nv; i += NW3 * 32) {
+        const int t = i / rowv;
+        uint4 *px = (uint4 *)&xs[t * XS + (i % rowv) * 4];
+        const uint4 sv = *px, gv = gs[i % rowv];
+        const uint32_t s4[4] = {sv.x, sv.y, sv.z, sv.w}, g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float r = s_rinv[t];
+        uint32_t o4[4];
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+          const float x0 = bf(to_bf(bf(s4[h] & 0xffff) * r * bf(g4[h] & 0xffff)));
+          const float x1 = bf(to_bf(bf(s4[h] >> 16) * r * bf(g4[h] >> 16)));
+          const half2 hh = __floats2half2_rn(x0, x1);
+          o4[h] = *(const uint32_t *)&hh;
+        }
+        *px = make_uint4(o4[0], o4[1], o4[2], o4[3]);
+      }
+    }
+    __syncthreads();
+    if (real && stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[1], (unsigned long long)gtime());
+    float c[NS3][4];
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++) c[ls][0] = c[ls][1] = c[ls][2] = c[ls][3] = 0.f;
+    const int xn = lane / 4, kq = (lane % 4) * 2;
+    const bool live = xn < T;
+    const uint32_t *xrow = xs + xn * XS;
+    const int kb0 = kb_n * wid / NW3, kb1 = real ? kb_n * (wid + 1) / NW3 : kb0 + 1;
+#pragma unroll 1
+    for (int kb = kb0; kb < kb1; kb++) {
+      uint32_t bb[4];
+#pragma unroll
+      for (int t = 0; t < 2; t++) {
+        const int k0 = kb * 32 + t * 16;
+        bb[2 * t] = live ? xrow[(k0 + kq) / 2] : 0u;
+        bb[2 * t + 1] = live ? xrow[(k0 + kq) / 2 + 4] : 0u;
+      }
+      uint4 q4[NS3];
+#pragma unroll
+      for (int ls = 0; ls < NS3; ls++) q4[ls] = ls < ns ? ws[(size_t)(ls * kb_n + kb) * 32 + lane] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+      for (int ls = 0; ls < NS3; ls++) {
+        const uint32_t ww[4] = {q4[ls].x, q4[ls].y, q4[ls].z, q4[ls].w};
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+          uint32_t aa[4];
+          dec_i8(ww[2 * t], aa);
+          dec_i8(ww[2 * t + 1], aa + 2);
+          mma16816(c[ls], aa, bb[2 * t], bb[2 * t + 1]);
+        }
+      }
+    }
+    if (real) {
+      if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
+      asm volatile("griddepcontrol.launch_dependents;");
+      if (a.s_peers[0] != nullptr && !xs_in && threadIdx.x == 0) {
+        const uint64_t t1 = gtime();
+        uint32_t s_pending = (1u << np) - 1u;
+        uint32_t s_got = 0u;
+        while (s_pending != 0u) {
+          for (int p = 0; p < np; p++) {
+            if (!(s_pending & (1u << p))) continue;
+            const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+            if (marker_seen(mk, seq)) {
+              s_got |= (1u << p);
+              s_pending &= ~(1u << p);
+            }
+          }
+          if (s_pending == 0u) break;
+          if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
+            if (g == 1) atomicAdd(a.status, 1);
+            break;
+          }
+        }
+        __threadfence_system();
+        s_s_got_mask = s_got;
+        if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+      }
+    }
+    __syncthreads();
+    float *red = (float *)xs;
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c[ls][e];
+    if (real && a.s_peers[0] != nullptr && !xs_in) {
+      const uint32_t s_mask = s_s_got_mask;
+#pragma unroll
+      for (int u = 0; u < PERE3; u++) {
+        const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3;
+        if (ls < ns && em[u] < T) {
+          float acc = 0.f;
+          for (int r = 0; r < nr; r++) {
+            float vr;
+            if (r == me) {
+              vr = esh[u];
+            } else {
+              const int p = r < me ? r : r - 1;
+              vr = (s_mask & (1u << p))
+                       ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                       : 0.f;
+            }
+            acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+          }
+          esh[u] = bf(to_bf(acc));
+        }
+      }
+    }
+    if (real && stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < PERE3; u++) {
+      const int i = threadIdx.x + u * NW3 * 32, ls = i / FR3, ii = i % FR3;
+      if (ls >= ns || em[u] >= T) continue;
+      float v = 0.f;
+#pragma unroll
+      for (int w = 0; w < NW3; w++) v += red[(w * NS3 + ls) * FR3 + ii];
+      if constexpr (ID) {
+        float q = 0.f;
+        for (int w = 0; w < NW3; w++) q += s_red[w][em[u]];
+        v = __fmul_rn(v, rsqrtf(q / (float)K + a.eps));
+      }
+      const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
+      const uint16_t yv = to_bf(__fadd_rn(esh[u], bf(o)));
+      if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
+    }
+  }
+  if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
+}
+
+template <bool EV, bool TR, int MT>
+__global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land_n(UpArgsN a, const __grid_constant__ CUtensorMap tm) {
+  constexpr bool COLS = MT > MAXT3;
+  constexpr int PX = COLS ? MT : PERX3;
+  extern __shared__ __align__(128) uint8_t sm[];
+  __shared__ uint64_t s_full, s_rows;
+  __shared__ float s_red[NW3][MT], s_rinv[MT];
+  __shared__ volatile uint32_t s_got_mask, s_s_got_mask;
+  __shared__ volatile int s_x2, s_xs, s_so;
+  const int tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
+  const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
+  const int nr = a.n_ranks, np = nr - 1, me = a.me;
+  const int XS = K / 2 + XPAD;
+  const int sg0 = blockIdx.x * NS3, ns = min(NS3, strips - sg0);
+  uint4 *ws = (uint4 *)sm;
+  uint32_t *xs = (uint32_t *)(sm + (size_t)NS3 * kb_n * 32 * 16);
+  uint4 *gs = (uint4 *)(sm + duo_up_rows_smem_(K));
+  const int nv = T * K / 8, rowv = K / 8;
+  if (tid == 0) {
+    s_got_mask = 0u;
+    s_s_got_mask = 0u;
+    s_x2 = 0;
+    s_xs = 0;
+    s_so = 0;
+    mbar_init(&s_full, 1);
+    mbar_init(&s_rows, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_expect_tx(&s_full, (uint32_t)(ns * kb_n * 512));
+    for (int ls = 0; ls < ns; ls++) {
+      const int sg = sg0 + ls;
+#pragma unroll 1
+      for (int kb = 0; kb < kb_n; kb += BKL)
+        (EV ? tma2d_first : tma2d)(&tm, ws + (size_t)(ls * kb_n + kb) * 32, (uint32_t)((sg % SPW) * 128),
+                                   (uint32_t)((sg / SPW) * kb_n + kb), &s_full);
+    }
+  }
+  const uint64_t seq = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
+  const bool stp = a.stamps != nullptr && (a.stamp_mask == 0u || ((seq >> 8) & a.stamp_mask) == 0ull);
+  if (tid == 0 && stp && blockIdx.x == 0) {
+    a.stamps[0] = gtime();
+    if (a.seq_col >= 0) a.stamps[a.seq_col] = seq;
+  }
+  uint4 g1 = make_uint4(0u, 0u, 0u, 0u);
+  if (tid < rowv) {
+    if (COLS) g1 = ((const uint4 *)a.g)[tid];
+    else gs[tid] = ((const uint4 *)a.g)[tid];
+  }
+  auto piece = [&](int j, int &t, int &k8) {
+    if (COLS) {
+      t = j;
+      k8 = tid;
+      return j < T && tid < rowv;
+    }
+    const int i = tid + j * NW3 * 32;
+    t = i / rowv;
+    k8 = i % rowv;
+    return i < nv;
+  };
+  float esc[PERE3], esh[PERE3];
+  int erow[PERE3], em[PERE3];
+#pragma unroll
+  for (int u = 0; u < PERE3; u++) {
+    const int i = tid + u * NW3 * 32, ls = i / FR3, ii = i % FR3, e = ii / 32, l = ii % 32;
+    erow[u] = (sg0 + ls) * 16 + l / 4 + (e >= 2 ? 8 : 0);
+    em[u] = (l % 4) * 2 + (e & 1);
+    esc[u] = 0.f;
+    esh[u] = 0.f;
+    if (ls < ns && em[u] < T) {
+      esc[u] = a.scale[erow[u]];
+      if (a.s_own_done == nullptr) esh[u] = bf(a.s_own[(size_t)em[u] * N + erow[u]]);
+    }
+  }
+  auto half = [&](const void *src, float *v) {
+#pragma unroll
+    for (int u = 0; u < PERE3; u++) {
+      const int i = tid + u * NW3 * 32, ls = i / FR3;
+      v[u] = ls < ns && em[u] < T ? bf(__ldcg((const unsigned short *)src + (size_t)em[u] * N + erow[u])) : 0.f;
+    }
+  };
+  __syncthreads();
+  unsigned long long ck_own[3] = {0ull, 0ull, 0ull};
+  unsigned long long ck_p[UP_MAX_PEERS][3] = {};
+  uint32_t got_end = 0u;
+  bool ok = true;
+  unsigned sp = 0u;
+  int g = 0;
+  const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+#pragma unroll 1
+  for (int pass = 0; pass < 2; pass++) {
+    const bool real = pass != 0;
+    uint64_t t0 = 0;
+    if (real && tid == 0) {
+      t0 = gtime();
+      while (!own_seen(a.own_done, seq))
+        if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) { ok = false; break; }
+      if (stp && blockIdx.x == 0) a.stamps[7] = gtime();
+    }
+    __syncthreads();
+    uint4 ov[PX];
+#pragma unroll
+    for (int j = 0; j < PX; j++) {
+      int t, k8;
+      if (piece(j, t, k8)) ov[j] = __ldcg((const uint4 *)a.c_own + t * rowv + k8);
+    }
+    if (tid == 0) {
+      uint32_t got_mask = 0u;
+      if (real) {
+        uint32_t pending = ok ? ((1u << np) - 1u) : 0u;
+        while (pending != 0u) {
+          for (int p = 0; p < np; p++) {
+            if (!(pending & (1u << p))) continue;
+            const uint8_t *tr = a.c_peers[p] + (size_t)T * K * 2;
+            if (marker_seen(tr + 24, seq)) {
+              got_mask |= (1u << p);
+              pending &= ~(1u << p);
+            }
+          }
+          if (pending == 0u) break;
+          if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) { ok = false; break; }
+        }
+        if (g == 1) atomicAdd(a.status, 1);
+        __threadfence_system();
+        s_got_mask = got_mask;
+        got_end = got_mask;
+      }
+      // Peer 0 lands in xs (zero extra SMEM); peers 1..P-1 are read via __ldcg in Step 4.
+      mbar_expect_tx(&s_rows, (uint32_t)(T * K * 2));
+#pragma unroll 1
+      for (int t = 0; t < T; t++) bulk_g2s(&xs[t * XS], a.c_peers[0] + (size_t)t * K * 2, (uint32_t)(K * 2), &s_rows);
+      if (real) s_x2 = 1;
+      if (stp && real && blockIdx.x == 0) a.stamps[2] = gtime();
+      if (real && blockIdx.x == 0 && (a.my_cks != nullptr || (F != 0u && (seq & 127ull) == 1ull))) {
+        if (a.my_cks != nullptr) {
+          const volatile unsigned long long *mc = (const volatile unsigned long long *)a.my_cks;
+          ck_own[0] = mc[0]; ck_own[1] = mc[1];
+        }
+        ck_own[2] = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
+        for (int p = 0; p < np; p++) {
+          if (got_mask & (1u << p)) {
+            const volatile unsigned long long *pt = (const volatile unsigned long long *)(a.c_peers[p] + (size_t)T * K * 2);
+            ck_p[p][0] = pt[0]; ck_p[p][1] = pt[1]; ck_p[p][2] = pt[2];
+          }
+        }
+      }
+    }
+    if (real && tid == 32 && a.s_peers[0] != nullptr) {
+      uint32_t s_pending = (1u << np) - 1u;
+      uint32_t s_got = 0u;
+      do {
+        for (int p = 0; p < np; p++) {
+          if (!(s_pending & (1u << p))) continue;
+          const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+          if (marker_seen(mk, seq)) {
+            s_got |= (1u << p);
+            s_pending &= ~(1u << p);
+          }
+        }
+      } while (s_pending != 0u && !s_x2);
+      if (s_pending == 0u) {
+        __threadfence_system();
+        s_s_got_mask = s_got;
+        s_xs = 1;
+        if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+      }
+    }
+    if (real && tid == 64 && a.s_own_done != nullptr) {
+      bool seen = false;
+      do seen = own_seen(a.s_own_done, seq); while (!seen && !s_x2);
+      if (seen) s_so = 1;
+    }
+    __syncthreads();
+    const bool xs_in = a.s_peers[0] == nullptr || (real && s_xs);
+    const bool so_in = a.s_own_done == nullptr || (real && s_so);
+    const bool sh_done = xs_in && so_in;
+    auto reduce_s_peers = [&](uint32_t s_mask) {
+#pragma unroll
+      for (int u = 0; u < PERE3; u++) {
+        const int i = tid + u * NW3 * 32, ls = i / FR3;
+        if (ls < ns && em[u] < T) {
+          float acc = 0.f;
+          for (int r = 0; r < nr; r++) {
+            float vr;
+            if (r == me) {
+              vr = esh[u];
+            } else {
+              const int p = r < me ? r : r - 1;
+              vr = (s_mask & (1u << p))
+                       ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                       : 0.f;
+            }
+            acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+          }
+          esh[u] = bf(to_bf(acc));
+        }
+      }
+    };
+    if (real && a.s_own_done != nullptr && so_in) half(a.s_own, esh);
+    if (real && a.s_peers[0] != nullptr && sh_done) reduce_s_peers(s_s_got_mask);
+    mbar_wait(&s_rows, (uint32_t)pass & 1u);
+    {
+      const uint32_t got_mask = real ? s_got_mask : 0xffffffffu;
+      float ss[MT];
+#pragma unroll
+      for (int t = 0; t < MT; t++) ss[t] = 0.f;
+#pragma unroll
+      for (int j = 0; j < PX; j++) {
+        int t, k8;
+        if (piece(j, t, k8)) {
+          uint4 *pw = (uint4 *)&xs[t * XS + k8 * 4];
+          const uint4 pv0 = (got_mask & 1u) ? *pw : make_uint4(0u, 0u, 0u, 0u);
+          const uint4 gv = COLS ? g1 : gs[k8];
+          const uint32_t g4[4] = {gv.x, gv.y, gv.z, gv.w};
+          float acc_lo[4] = {}, acc_hi[4] = {};
+          for (int r = 0; r < nr; r++) {
+            uint4 v;
+            if (r == me) {
+              v = ov[j];
+            } else {
+              const int p = r < me ? r : r - 1;
+              if (p == 0) v = pv0;
+              else v = (got_mask & (1u << p)) ? __ldcg((const uint4 *)a.c_peers[p] + t * rowv + k8)
+                                              : make_uint4(0u, 0u, 0u, 0u);
+            }
+            up_accum_u4(r, v, acc_lo, acc_hi);
+          }
+          uint32_t r4[4];
+          float acc = 0.f;
+#pragma unroll
+          for (int h = 0; h < 4; h++) {
+            const uint16_t lo = to_bf(acc_lo[h]);
+            const uint16_t hi = to_bf(acc_hi[h]);
+            const float l_ = bf(lo), u_ = bf(hi);
+            acc += l_ * l_ + u_ * u_;
+            const half2 hh = __floats2half2_rn(__fmul_rn(l_, bf(g4[h] & 0xffff)), __fmul_rn(u_, bf(g4[h] >> 16)));
+            r4[h] = *(const uint32_t *)&hh;
+          }
+          *pw = make_uint4(r4[0], r4[1], r4[2], r4[3]);
+          if (COLS) {
+            ss[j] = acc;
+          } else {
+#pragma unroll
+            for (int u = 0; u < MT; u++)
+              if (u == t) ss[u] += acc;
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < MT; t++) {
+        float v = ss[t];
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) s_red[wid][t] = v;
+      }
+    }
+    __syncthreads();
+    if (real && stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[1], (unsigned long long)gtime());
+    if (tid < MT) {
+      float q = 0.f;
+#pragma unroll
+      for (int w = 0; w < NW3; w++) q += s_red[w][tid];
+      s_rinv[tid] = rsqrtf(q / (float)K + a.eps);
+    }
+    if (TR && real) asm volatile("griddepcontrol.launch_dependents;");
+    if (real) {
+      mbar_wait(&s_full, 0);
+      if (stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[9], (unsigned long long)gtime());
+    }
+    float c[NS3][4];
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++) c[ls][0] = c[ls][1] = c[ls][2] = c[ls][3] = 0.f;
+    const int xn = lane / 4, kq = (lane % 4) * 2;
+    const bool live = xn < T;
+    const uint32_t *xrow = xs + xn * XS;
+    const int kb0 = kb_n * wid / NW3, kb1 = real ? kb_n * (wid + 1) / NW3 : kb0 + 1;
+#pragma unroll 1
+    for (int kb = kb0; kb < kb1; kb++) {
+      uint32_t bb[4];
+#pragma unroll
+      for (int t = 0; t < 2; t++) {
+        const int k0 = kb * 32 + t * 16;
+        bb[2 * t] = live ? xrow[(k0 + kq) / 2] : 0u;
+        bb[2 * t + 1] = live ? xrow[(k0 + kq) / 2 + 4] : 0u;
+      }
+      uint4 q4[NS3];
+#pragma unroll
+      for (int ls = 0; ls < NS3; ls++) q4[ls] = ls < ns ? ws[(size_t)(ls * kb_n + kb) * 32 + lane] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+      for (int ls = 0; ls < NS3; ls++) {
+        const uint32_t ww[4] = {q4[ls].x, q4[ls].y, q4[ls].z, q4[ls].w};
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+          uint32_t aa[4];
+          dec_i8(ww[2 * t], aa);
+          dec_i8(ww[2 * t + 1], aa + 2);
+          mma16816(c[ls], aa, bb[2 * t], bb[2 * t + 1]);
+        }
+      }
+    }
+    if (real) {
+      if (stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
+      if (!TR) asm volatile("griddepcontrol.launch_dependents;");
+      if (!sh_done && tid == 0) {
+        const uint64_t t1 = gtime();
+        if (a.s_peers[0] != nullptr && !xs_in) {
+          uint32_t s_pending = (1u << np) - 1u;
+          uint32_t s_got = 0u;
+          while (s_pending != 0u) {
+            for (int p = 0; p < np; p++) {
+              if (!(s_pending & (1u << p))) continue;
+              const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+              if (marker_seen(mk, seq)) {
+                s_got |= (1u << p);
+                s_pending &= ~(1u << p);
+              }
+            }
+            if (s_pending == 0u) break;
+            if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
+              if (g == 1) atomicAdd(a.status, 1);
+              break;
+            }
+          }
+          __threadfence_system();
+          s_s_got_mask = s_got;
+          if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+        }
+        while (!so_in && !own_seen(a.s_own_done, seq))
+          if ((++sp & 255u) == 0u && (g = up_give_up(t1, a.timeout_ns, a.status, F)) != 0) {
+            if (g == 1) atomicAdd(a.status, 1);
+            break;
+          }
+      }
+    }
+    __syncthreads();
+    float *red = (float *)xs;
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c[ls][e];
+    if (real && !sh_done) {
+      if (!so_in) half(a.s_own, esh);
+      if (a.s_peers[0] != nullptr) reduce_s_peers(s_s_got_mask);
+    }
+    if (real && stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < PERE3; u++) {
+      const int i = tid + u * NW3 * 32, ls = i / FR3, ii = i % FR3;
+      if (ls >= ns || em[u] >= T) continue;
+      float v = 0.f;
+#pragma unroll
+      for (int w = 0; w < NW3; w++) v += red[(w * NS3 + ls) * FR3 + ii];
+      v = __fmul_rn(v, s_rinv[em[u]]);
+      const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
+      const uint16_t yv = to_bf(__fadd_rn(esh[u], bf(o)));
+      if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
+    }
+  }
+  if (tid == 0) {
+    if (blockIdx.x == 0 && (a.my_cks != nullptr || (F != 0u && (seq & 127ull) == 1ull))) {
+      for (int p = 0; p < np; p++) {
+        if (!(got_end & (1u << p))) continue;
+        if (a.my_cks != nullptr && (ck_p[p][0] != ck_own[0] || ck_p[p][1] != ck_own[1])) atomicAdd(a.status + 1, 1);
+        if (a.my_cks != nullptr && ((ck_p[p][2] ^ ck_own[2]) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
+        if (F != 0u && (seq & 127ull) == 1ull)
+          *(volatile int *)(a.status + 12 + 4 * p + (F & 3u)) =
+              (int)(((F & 0xffffffu) << 8) | (unsigned)(ck_p[p][2] >> 56));
+      }
+    }
+    if (stp) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
+  }
+}
+
+template <bool TR, int MT>
+__global__ void __maxnreg__(96) k_up_flow_n(UpArgsN a, const __grid_constant__ CUtensorMap tm) {
+  constexpr bool BIG = MT > MAXT3;
+  extern __shared__ __align__(128) uint8_t sm[];
+  __shared__ uint64_t s_full, s_own, s_sh, s_ch[FCH];
+  __shared__ uint32_t s_ch_mask[FCH], s_s_got_mask;
+  __shared__ float s_red[NW3][MT], s_rinv[MT];
+  const int tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
+  const int K = a.K, N = a.N, T = a.T, kb_n = K / 32, strips = N / 16;
+  const int nr = a.n_ranks, np = nr - 1, me = a.me;
+  const int sg0 = blockIdx.x * NS3, ns = min(NS3, strips - sg0);
+  uint4 *ws = (uint4 *)sm;
+  uint8_t *xs = sm + (size_t)NS3 * kb_n * 512;                       // peer 0's chunks ONLY (zero extra SMEM)
+  uint4 *gs = (uint4 *)(xs + (size_t)MT * K * 2);
+  const int nsh = (a.s_peers[0] != nullptr) + (a.s_own_done != nullptr);
+  if (tid == 0) {
+    mbar_init(&s_full, 1);
+    mbar_init(&s_own, 1);
+    mbar_init(&s_sh, nsh > 0 ? nsh : 1);
+    s_s_got_mask = 0u;
+#pragma unroll
+    for (int c = 0; c < FCH; c++) {
+      mbar_init(&s_ch[c], (uint32_t)np);
+      s_ch_mask[c] = 0u;
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    mbar_expect_tx(&s_full, (uint32_t)(ns * kb_n * 512));
+    for (int ls = 0; ls < ns; ls++) {
+      const int sg = sg0 + ls;
+#pragma unroll 1
+      for (int kb = 0; kb < kb_n; kb += BKL)
+        tma2d(&tm, ws + (size_t)(ls * kb_n + kb) * 32, (uint32_t)((sg % SPW) * 128),
+              (uint32_t)((sg / SPW) * kb_n + kb), &s_full);
+    }
+  }
+  const uint64_t seq = a.seq + (a.seq_ctr ? *(const volatile uint64_t *)a.seq_ctr * 256ull : 0ull);
+  const bool stp = a.stamps != nullptr && (a.stamp_mask == 0u || ((seq >> 8) & a.stamp_mask) == 0ull);
+  if (tid == 0 && stp && blockIdx.x == 0) {
+    a.stamps[0] = gtime();
+    if (a.seq_col >= 0) a.stamps[a.seq_col] = seq;
+  }
+  if (wid == NW3) {
+    __syncthreads();
+    // Poller warp: lane p * FCH + c polls peer p chunk c (for np <= 4, each marker gets its own lane; for np = 5..7,
+    // lanes 0..20 also cover peer p + 4); lane 28 polls own_done; lane 29 round-robin polls s_peers[0..np-1]; lane 30
+    // polls s_own_done.
+    const uint8_t *ptr0 = nullptr, *ptr1 = nullptr;
+    if (lane < 4 * FCH) {
+      const int c = lane % FCH, p0 = lane / FCH, p1 = p0 + 4;
+      if (p0 < np) ptr0 = a.c_peers[p0] + flow_at(c, T) + flow_chunk(T);
+      if (p1 < np) ptr1 = a.c_peers[p1] + flow_at(c, T) + flow_chunk(T);
+    } else if (lane == 28) {
+      ptr0 = (const uint8_t *)a.own_done;
+    } else if (lane == 30) {
+      ptr0 = (const uint8_t *)a.s_own_done;
+    }
+    const uint64_t t0 = gtime();
+    const unsigned F = a.seq_ctr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+    bool open0 = ptr0 != nullptr, open1 = ptr1 != nullptr, ok = true;
+    bool s_open = (lane == 29 && a.s_peers[0] != nullptr);
+    uint32_t s_pending = s_open ? ((1u << np) - 1u) : 0u;
+    uint32_t s_got = 0u;
+    unsigned sp = 0u;
+    int g = 0;
+    while (__ballot_sync(0xffffffffu, open0 || open1 || s_open) != 0u) {
+      const bool hit0 = open0 && marker_seen(ptr0, seq);
+      const bool hit1 = open1 && marker_seen(ptr1, seq);
+      if (s_open) {
+        for (int p = 0; p < np; p++) {
+          if (!(s_pending & (1u << p))) continue;
+          const uint8_t *mk = a.s_peers[p] + (size_t)T * N * 2 + 24;
+          if (marker_seen(mk, seq)) {
+            s_got |= (1u << p);
+            s_pending &= ~(1u << p);
+          }
+        }
+      }
+      bool timed_out = false;
+      if ((++sp & 255u) == 0u && ((open0 && !hit0) || (open1 && !hit1) || (s_open && s_pending != 0u)) &&
+          (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) {
+        if (g == 1) atomicAdd(a.status, 1);
+        ok = false;
+        timed_out = true;
+      }
+      if (hit0 || (timed_out && open0)) {
+        if (lane < 4 * FCH) {
+          const int c = lane % FCH, p = lane / FCH;
+          if (hit0) atomicOr(&s_ch_mask[c], 1u << p);
+          if (p == 0) {
+            mbar_expect_tx(&s_ch[c], (uint32_t)flow_chunk(T));
+            bulk_g2s(xs + (size_t)c * flow_chunk(T), a.c_peers[0] + flow_at(c, T), (uint32_t)flow_chunk(T), &s_ch[c]);
+          } else {
+            if (hit0) __threadfence_system();
+            mbar_arrive(&s_ch[c]);
+          }
+          if (stp && blockIdx.x == 0 && c == FCH - 1)
+            atomicMax((unsigned long long *)&a.stamps[2], (unsigned long long)gtime());
+        } else {
+          mbar_arrive(lane == 28 ? &s_own : &s_sh);
+          if (stp && blockIdx.x == 0 && lane == 28) a.stamps[7] = gtime();
+        }
+        open0 = false;
+      }
+      if (hit1 || (timed_out && open1)) {
+        const int c = lane % FCH, p = lane / FCH + 4;
+        if (hit1) {
+          atomicOr(&s_ch_mask[c], 1u << p);
+          __threadfence_system();
+        }
+        mbar_arrive(&s_ch[c]);
+        if (stp && blockIdx.x == 0 && c == FCH - 1)
+          atomicMax((unsigned long long *)&a.stamps[2], (unsigned long long)gtime());
+        open1 = false;
+      }
+      if (s_open && (s_pending == 0u || timed_out)) {
+        if (s_got != 0u) __threadfence_system();
+        s_s_got_mask = s_got;
+        mbar_arrive(&s_sh);
+        if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
+        s_pending = 0u;
+        s_open = false;
+      }
+    }
+    const bool all_ok = __ballot_sync(0xffffffffu, !ok) == 0u;
+    if (blockIdx.x == 0 && lane == 0 && (a.my_cks != nullptr || (F != 0u && (seq & 127ull) == 1ull)) && all_ok) {
+      const volatile unsigned long long *mc = (const volatile unsigned long long *)a.my_cks;
+      const unsigned long long plan = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
+      for (int p = 0; p < np; p++) {
+        const uint8_t *tr = a.c_peers[p] + flow_at(FCH, T);
+        bool pok = true;
+        while (!marker_seen(tr + 24, seq))
+          if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) {
+            if (g == 1) atomicAdd(a.status, 1);
+            pok = false;
+            break;
+          }
+        if (pok) {
+          const volatile unsigned long long *pt = (const volatile unsigned long long *)tr;
+          const unsigned long long theirs = pt[2];
+          if (mc != nullptr && (pt[0] != mc[0] || pt[1] != mc[1])) atomicAdd(a.status + 1, 1);
+          if (mc != nullptr && ((theirs ^ plan) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
+          if (F != 0u && (seq & 127ull) == 1ull)
+            *(volatile int *)(a.status + 12 + 4 * p + (F & 3u)) =
+                (int)(((F & 0xffffffu) << 8) | (unsigned)(theirs >> 56));
+        }
+      }
+    }
+    return;
+  }
+  const int xn = lane / 4, xq = lane % 4;
+  uint32_t g1[4] = {0u, 0u, 0u, 0u};
+  if (BIG) {
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+      if (xn < FCH) g1[h] = ((const uint32_t *)a.g)[(xn * FKB + wid) * 16 + 4 * h + xq];
+  } else if (tid < K / 8) {
+    const uint4 v = ((const uint4 *)a.g)[tid];
+    const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+    uint32_t *gw = (uint32_t *)(gs + (tid / 4) * 4);
+#pragma unroll
+    for (int q = 0; q < 4; q++) gw[q * 4 + tid % 4] = w4[q];
+  }
+  float esc[PERE3], esh[PERE3];
+  int erow[PERE3], em[PERE3];
+#pragma unroll
+  for (int u = 0; u < PERE3; u++) {
+    const int i = tid + u * NW3 * 32, ls = i / FR3, ii = i % FR3, e = ii / 32, l = ii % 32;
+    erow[u] = (sg0 + ls) * 16 + l / 4 + (e >= 2 ? 8 : 0);
+    em[u] = (l % 4) * 2 + (e & 1);
+    esc[u] = esh[u] = 0.f;
+    if (ls < ns && em[u] < T) {
+      esc[u] = a.scale[erow[u]];
+      if (a.s_own_done == nullptr) esh[u] = bf(a.s_own[(size_t)em[u] * N + erow[u]]);
+    }
+  }
+  auto half = [&](const void *src, float *v) {
+#pragma unroll
+    for (int u = 0; u < PERE3; u++) {
+      const int ls = (tid + u * NW3 * 32) / FR3;
+      v[u] = ls < ns && em[u] < T ? bf(__ldcg((const unsigned short *)src + (size_t)em[u] * N + erow[u])) : 0.f;
+    }
+  };
+  auto reduce_shared = [&]() {
+    if (a.s_own_done) half(a.s_own, esh);
+    if (a.s_peers[0] != nullptr) {
+      const uint32_t s_mask = s_s_got_mask;
+#pragma unroll
+      for (int u = 0; u < PERE3; u++) {
+        const int ls = (tid + u * NW3 * 32) / FR3;
+        if (ls < ns && em[u] < T) {
+          float acc = 0.f;
+          for (int r = 0; r < nr; r++) {
+            float vr;
+            if (r == me) {
+              vr = esh[u];
+            } else {
+              const int p = r < me ? r : r - 1;
+              vr = (s_mask & (1u << p))
+                       ? bf(__ldcg((const unsigned short *)a.s_peers[p] + (size_t)em[u] * N + erow[u]))
+                       : 0.f;
+            }
+            acc = (r == 0) ? vr : __fadd_rn(acc, vr);
+          }
+          esh[u] = bf(to_bf(acc));
+        }
+      }
+    }
+  };
+  __syncthreads();
+  const bool live = xn < T;
+  const size_t at = (size_t)(wid * T + xn) * 64 + xq * 16;
+#pragma unroll 1
+  for (int pass = 0; pass < 2; pass++) {
+    const bool real = pass != 0;
+    if (real) mbar_wait(&s_own, 0);
+    uint4 ov[FCH];
+#pragma unroll
+    for (int c = 0; c < FCH; c++)
+      ov[c] = live ? __ldcg((const uint4 *)((const uint8_t *)a.c_own + flow_at(c, T) + at)) : make_uint4(0, 0, 0, 0);
+    if (real) {
+      mbar_wait(&s_full, 0);
+      if (stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[9], (unsigned long long)gtime());
+    }
+    float c_[NS3][4], ss = 0.f;
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++) c_[ls][0] = c_[ls][1] = c_[ls][2] = c_[ls][3] = 0.f;
+    bool shared_in = nsh == 0;
+    const int nc = real ? FCH : 1;
+#pragma unroll 1
+    for (int c = 0; c < nc; c++) {
+      if (real) mbar_wait(&s_ch[c], 0);
+      if (real && c == FCH - 1 && stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[1], (unsigned long long)gtime());
+      if (TR && real && c == 0) asm volatile("griddepcontrol.launch_dependents;");
+      const int kb = c * FKB + wid;
+      const uint32_t cmask = real ? *(const volatile uint32_t *)&s_ch_mask[c] : 0xffffffffu;
+      float acc_lo[4] = {}, acc_hi[4] = {};
+      for (int r = 0; r < nr; r++) {
+        uint4 v;
+        if (r == me) {
+          v = ov[0];
+        } else {
+          const int p = r < me ? r : r - 1;
+          if (!live || !(cmask & (1u << p))) {
+            v = make_uint4(0u, 0u, 0u, 0u);
+          } else if (p == 0) {
+            v = *(const uint4 *)(xs + (size_t)c * flow_chunk(T) + at);
+          } else {
+            v = __ldcg((const uint4 *)(a.c_peers[p] + flow_at(c, T) + at));
+          }
+        }
+        up_accum_u4(r, v, acc_lo, acc_hi);
+      }
+      uint32_t g4[4];
+      if (BIG) {
+#pragma unroll
+        for (int h = 0; h < 4; h++) g4[h] = __shfl_sync(0xffffffffu, g1[h], c * 4 + xq);
+      } else {
+        const uint4 gv = gs[kb * 4 + xq];
+        g4[0] = gv.x; g4[1] = gv.y; g4[2] = gv.z; g4[3] = gv.w;
+      }
+      uint32_t bb[4];
+#pragma unroll
+      for (int h = 0; h < 4; h++) {
+        const float l_ = bf(to_bf(acc_lo[h]));
+        const float u_ = bf(to_bf(acc_hi[h]));
+        ss += l_ * l_ + u_ * u_;
+        const half2 hh = __floats2half2_rn(__fmul_rn(l_, bf(g4[h] & 0xffff)), __fmul_rn(u_, bf(g4[h] >> 16)));
+        bb[h] = *(const uint32_t *)&hh;
+      }
+#pragma unroll
+      for (int q = 0; q + 1 < FCH; q++) ov[q] = ov[q + 1];
+      uint4 q4[NS3];
+#pragma unroll
+      for (int ls = 0; ls < NS3; ls++) q4[ls] = ls < ns ? ws[(size_t)(ls * kb_n + kb) * 32 + lane] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+      for (int ls = 0; ls < NS3; ls++) {
+        const uint32_t ww[4] = {q4[ls].x, q4[ls].y, q4[ls].z, q4[ls].w};
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+          uint32_t aa[4];
+          dec_i8(ww[2 * t], aa);
+          dec_i8(ww[2 * t + 1], aa + 2);
+          mma16816(c_[ls], aa, bb[2 * t], bb[2 * t + 1]);
+        }
+      }
+      if (real && c == FCH - 3 && !shared_in && mbar_test(&s_sh, 0)) {
+        reduce_shared();
+        shared_in = true;
+      }
+    }
+    if (real) {
+      if (stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[5], (unsigned long long)gtime());
+      if (!TR) asm volatile("griddepcontrol.launch_dependents;");
+      if (!shared_in) {
+        mbar_wait(&s_sh, 0);
+        reduce_shared();
+      }
+    }
+    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+    if (xq == 0 && xn < MT) s_red[wid][xn] = ss;
+    flow_bar();
+    float *red = (float *)xs;
+#pragma unroll
+    for (int ls = 0; ls < NS3; ls++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        if (real) red[(wid * NS3 + ls) * FR3 + e * 32 + lane] = c_[ls][e];
+      }
+    if (tid < MT) {
+      float q = 0.f;
+#pragma unroll
+      for (int w = 0; w < NW3; w++) q += s_red[w][tid];
+      s_rinv[tid] = rsqrtf(q / (float)K + a.eps);
+    }
+    if (real && stp && tid == 0) atomicMax((unsigned long long *)&a.stamps[6], (unsigned long long)gtime());
+    flow_bar();
+#pragma unroll
+    for (int u = 0; u < PERE3; u++) {
+      const int i = tid + u * NW3 * 32, ls = i / FR3, ii = i % FR3;
+      if (ls >= ns || em[u] >= T) continue;
+      float v = 0.f;
+#pragma unroll
+      for (int w = 0; w < NW3; w++) v += red[(w * NS3 + ls) * FR3 + ii];
+      v = __fmul_rn(v, s_rinv[em[u]]);
+      const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
+      const uint16_t yv = to_bf(__fadd_rn(esh[u], bf(o)));
+      if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
+    }
+  }
+  if (tid == 0 && stp) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
+}
+
 // a weight's tensor map for k_up_land: its packed codes [N / 64][K / 32][4 strips][512 B] as FP32 rows of 512
 // elements, boxes of one strip by BKL k-blocks (i8rows.cu's); on the calling thread's CUDA context
 static const CUtensorMap *up_map(const void *w, int N, int K) {
@@ -1756,6 +3147,10 @@ int duo_up_carveout(int pct) {
   set(k_up_land<false, false, MAXT3>); set(k_up_land<false, true, MAXT3>); set(k_up_land<false, false, MAXR3>);
   set(k_up_land<true, false, MAXT3>); set(k_up_land<true, true, MAXT3>); set(k_up_land<false, true, MAXR3>);
   set(k_up_flow<false, MAXT3>); set(k_up_flow<true, MAXT3>); set(k_up_flow<false, MAXR3>); set(k_up_flow<true, MAXR3>);
+  set(k_up_rows_n<false>); set(k_up_rows_n<true>); set(k_up_ahead_n<false>); set(k_up_ahead_n<true>);
+  set(k_up_land_n<false, false, MAXT3>); set(k_up_land_n<false, true, MAXT3>); set(k_up_land_n<false, false, MAXR3>);
+  set(k_up_land_n<true, false, MAXT3>); set(k_up_land_n<true, true, MAXT3>); set(k_up_land_n<false, true, MAXR3>);
+  set(k_up_flow_n<false, MAXT3>); set(k_up_flow_n<true, MAXT3>); set(k_up_flow_n<false, MAXR3>); set(k_up_flow_n<true, MAXR3>);
   return (int)e;
 }
 static int g_up_evict = 0;                 // K31_LS_UP_EVICT: k_up_land's weights leave the L2 before anything else
@@ -1797,6 +3192,74 @@ int duo_up_staged4(cudaStream_t st, const void *w, const float *scale, const voi
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[0].val.programmaticStreamSerializationAllowed = 1;
   cfg.gridDim = dim3((N / 16 + NS3 - 1) / NS3, 1, 1);
+  cfg.blockDim = dim3((NW3 + (flow ? 1 : 0)) * 32, 1, 1);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = st;
+  cfg.attrs = at;
+  cfg.numAttrs = 1;
+  if (tm) {
+    alignas(64) CUtensorMap t = *tm;
+    return cudaLaunchKernelEx(&cfg, land, a, t) == cudaSuccess ? 0 : -4;
+  }
+  return cudaLaunchKernelEx(&cfg, kfn, a) == cudaSuccess ? 0 : -4;
+}
+
+int duo_up_args_n_size(void) { return (int)sizeof(UpArgsN); }
+
+int duo_up_staged3_n(cudaStream_t st, const void *args, int nblocks) {
+  if (args == nullptr) return -1;
+  const UpArgsN a = *(const UpArgsN *)args;
+  if (a.n_ranks < 2 || a.n_ranks > UP_MAX_PEERS + 1 || a.me < 0 || a.me >= a.n_ranks) return -1;
+  if (a.T < 1 || a.T > MAXR3 || a.N % (16 * SPW) != 0 || a.K % 32 != 0 || a.K > 3584 || nblocks > 0) return -1;
+  for (int p = 0; p < a.n_ranks - 1; p++)
+    if (a.c_peers[p] == nullptr) return -1;
+  if (a.s_peers[0] != nullptr) {
+    for (int p = 1; p < a.n_ranks - 1; p++)
+      if (a.s_peers[p] == nullptr) return -1;
+  }
+  const size_t smem = duo_up_rows_smem(a.K);
+  if (cudaFuncSetAttribute(k_up_rows_n<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess ||
+      cudaFuncSetAttribute(k_up_rows_n<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess)
+    return -3;
+  if (nblocks == -1) k_up_rows_n<true><<<(a.N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
+  else k_up_rows_n<false><<<(a.N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
+  return cudaGetLastError() == cudaSuccess ? 0 : -4;
+}
+
+int duo_up_staged4_n(cudaStream_t st, const void *args) {
+  if (args == nullptr) return -1;
+  const UpArgsN a = *(const UpArgsN *)args;
+  if (a.n_ranks < 2 || a.n_ranks > UP_MAX_PEERS + 1 || a.me < 0 || a.me >= a.n_ranks) return -1;
+  if (a.T < 1 || a.T > MAXR3 || a.N % (16 * SPW) || a.K % 32 || a.K > 3584 || a.own_done == nullptr) return -1;
+  for (int p = 0; p < a.n_ranks - 1; p++)
+    if (a.c_peers[p] == nullptr) return -1;
+  if (a.s_peers[0] != nullptr) {
+    for (int p = 1; p < a.n_ranks - 1; p++)
+      if (a.s_peers[p] == nullptr) return -1;
+  }
+  const bool big = a.T > MAXT3;
+  const int warm = big && g_up_warm < 3 ? 0 : g_up_warm;
+  if (a.s_own_done != nullptr && warm != 3 && warm != 4) return -6;
+  const bool flow = warm == 4;
+  if (flow && a.K != FCH * FKB * 32) return -7;
+  const size_t smem = flow ? flow_smem(a.K, big) : warm == 3 && big ? duo_up_rows_smem(a.K)
+                    : warm ? duo_up_rows_smem_(a.K) + (size_t)a.K * 2 : duo_up_rows_smem(a.K);
+  auto kfn = warm == 2 ? k_up_ahead_n<true> : warm ? k_up_ahead_n<false> : k_up_rows_n<false>;
+  const CUtensorMap *tm = warm >= 3 && (a.K / 32) % BKL == 0 ? up_map(a.w, a.N, a.K) : nullptr;
+  if (warm >= 3 && tm == nullptr) return -5;
+  auto land = flow ? (big ? (g_up_trig ? k_up_flow_n<true, MAXR3> : k_up_flow_n<false, MAXR3>)
+                          : (g_up_trig ? k_up_flow_n<true, MAXT3> : k_up_flow_n<false, MAXT3>))
+              : big ? (g_up_trig ? k_up_land_n<false, true, MAXR3> : k_up_land_n<false, false, MAXR3>)
+              : g_up_evict ? (g_up_trig ? k_up_land_n<true, true, MAXT3> : k_up_land_n<true, false, MAXT3>)
+                           : (g_up_trig ? k_up_land_n<false, true, MAXT3> : k_up_land_n<false, false, MAXT3>);
+  if ((tm ? cudaFuncSetAttribute(land, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)
+          : cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)) != cudaSuccess)
+    return -3;
+  cudaLaunchConfig_t cfg = {};
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.gridDim = dim3((a.N / 16 + NS3 - 1) / NS3, 1, 1);
   cfg.blockDim = dim3((NW3 + (flow ? 1 : 0)) * 32, 1, 1);
   cfg.dynamicSmemBytes = smem;
   cfg.stream = st;

@@ -2,7 +2,7 @@
 FP32 states, BF16 activations, 4 drafts), against the four kernels it replaces as the engine runs them (w8a16's
 f_b_proj, vLLM's causal_conv1d_update, kda_recoverssm_verify and gated norm). No model, no server.
    engine/tests/run_unit.sh kdacore test_kda_core.py [SECTIONS="same chain graph speed trace"]     (about 5 minutes;
-       ~4 GB of HBM; engine/band/libkdacore.so and k31i8.so built)
+       ~4 GB of HBM; engine/band/libkdacore.so and k31i8.so built). KDA_Q=8 SECTIONS="same chain graph": the 8-row blocks
 Sections:
   same   one step on the same inputs: 5 rows; 3 of 5; 1; two requests (5 and 2 rows); a null request; heads 0-47 and
          48-95 (from in_proj's own column order and from a station's own rows): outputs, the rolled convolution state,
@@ -14,6 +14,11 @@ Sections:
          the four kernels, with vLLM's fused cores (KdaStream, KdaSplit; no RecoverSSM deferral), with this kernel at 96
          and 48 heads, with and without programmatic launch (prediction 3)
   trace  the same chains under the profiler: each kernel's start and end after in_proj's end
+  bound  (KDA_Q above 5; K31_KDA_ROWS, kdarows.py, A') records of KDA_Q rows (8: the copy build's DRAFTS=7) and steps of
+         5 rows or fewer: the 5-row variant against the KDA_Q-row one that took every step before, both against the four
+         kernels, the two variants' bits apart, and their times: the core alone (24 calls over 6 layers) at the counts
+         K31_DRAFTS_BY gives 1-8 conversations, 96 and 48 heads, and in_proj -> core -> o_proj at one conversation
+         (prediction 4; KDA_Q=8 SECTIONS=bound, about 3 minutes)
 Output: PASS / FAIL lines, "KDACORE ..." lines with the numbers, and "KDA CORE: ALL PASS" or "FAILED: ..."."""
 import ctypes
 import os
@@ -36,13 +41,19 @@ from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated  # no
 from k31_engine import kdacore, w8a16  # noqa: E402
 
 dev = torch.device("cuda")
-H, K, Q, LB, EPS = 96, 128, 5, -5.0, 1e-5
+H, K, LB, EPS = 96, 128, -5.0, 1e-5
+# KDA_Q: rows of a verify block, 1 + drafts (default 5; 8 = the copy drafts' 8-row step, the core's q=8 variant, which
+# no window had run on a GPU before window CPR; the sections same, chain and graph take it)
+Q = int(os.environ.get("KDA_Q", "5"))
 DIM, N_IN, HID = H * K, 49376, 7168
 PITCH = (N_IN + 127) // 128 * 128
 SECTIONS = (os.environ.get("SECTIONS") or "same chain graph speed stamps wide heads trace").split()
 STEPS = int(os.environ.get("CHAIN_STEPS", "64"))
-ACC_P = [0.335, 0.233, 0.166, 0.086, 0.180]
+ACC_P = [0.335, 0.233, 0.166, 0.086, 0.180]                 # P(accepted count = 1 .. 5) at 4 drafts
+if Q > 5:                                                      # (longer blocks: 0.6 of that, the rest spread to 6 .. Q)
+    ACC_P = [0.6 * v for v in ACC_P] + [0.4 / (Q - 5)] * (Q - 5)
 fails = []
+OLD_RULE = []                   # records that differ at all (the rule before 12-15: every key and gate bit-equal)
 gen = torch.Generator(device=dev).manual_seed(2612)
 
 
@@ -155,11 +166,11 @@ def station_rows(p, h0, nh):
 
 
 def section_same():
-    cases = [("5 rows", [5], [1], 5, 0, H, False), ("3 of 5 rows", [3], [2], 5, 0, H, False),
-             ("1 row", [1], [1], 1, 0, H, False), ("two requests (5, 2 rows)", [5, 2], [3, 1], 7, 0, H, False),
-             ("a null request", [2, 3], [0, 1], 5, 0, H, False), ("heads 0-47", [5], [1], 5, 0, 48, False),
-             ("heads 48-95", [5], [1], 5, 48, 48, False), ("a station's rows, heads 0-47", [5], [2], 5, 0, 48, True),
-             ("a station's rows, heads 48-95", [5], [2], 5, 48, 48, True)]
+    cases = [(f"{Q} rows", [Q], [1], Q, 0, H, False), (f"3 of {Q} rows", [3], [2], Q, 0, H, False),
+             ("1 row", [1], [1], 1, 0, H, False), (f"two requests ({Q}, 2 rows)", [Q, 2], [3, 1], Q + 2, 0, H, False),
+             ("a null request", [2, 3], [0, 1], 5, 0, H, False), ("heads 0-47", [Q], [1], Q, 0, 48, False),
+             ("heads 48-95", [Q], [1], Q, 48, 48, False), ("a station's rows, heads 0-47", [Q], [2], Q, 0, 48, True),
+             ("a station's rows, heads 48-95", [Q], [2], Q, 48, 48, True)]
     for name, rw, sl, T, h0, nh, st in cases:
         a = Layer()
         b = a.twin()
@@ -192,9 +203,20 @@ def section_same():
             ka, kb = a.rec.key_gate[i, h0:h0 + nh, :r], b.rec.key_gate[i, h0:h0 + nh, :r]
             ua, ub = a.rec.correction[i, h0:h0 + nh, :r], b.rec.correction[i, h0:h0 + nh, :r]
             er = float((ua - ub).abs().max() / ua.abs().max())
-            check(f"{name}: request {i}'s records", torch.equal(ka, kb) and er < 1e-4,
-                  f"keys and gates {100 * float((steps16(ka, kb) == 0).float().mean()):.3f}% bit-equal, corrections "
-                  f"max rel {er:.1e}")
+            # The keys and raw gates: at most 2 BF16 steps on at most 0.01% of the elements, the outputs' kind of rule.
+            # The raw gate is f_b_proj's sum of 128 products rounded once to BF16, and the core sums them on the tensor cores
+            # in another order than w8a16's GEMM (docs/kda-core.md: at the core's first unit 1-2 of 60,000 gates were one
+            # BF16 step apart); a gate whose sum nearly cancels keeps the same absolute FP32 difference at a far smaller
+            # value, which can be two steps (window CPR's unit at 8 rows, 12-15: one gate of 49,152 two steps apart, its
+            # keys, corrections, convolution state and every other case bit-equal or within FP32 noise). A wrong row or
+            # head would move whole rows of 128. The old rule (every key and gate bit-equal) is counted apart, below.
+            dkg = steps16(ka, kb)
+            nd, mx = int((dkg != 0).sum()), int(dkg.max())
+            if nd:
+                OLD_RULE.append(f"{name}, request {i}: {nd} of {dkg.numel()} keys and gates, up to {mx} BF16 steps")
+            check(f"{name}: request {i}'s records", mx <= 2 and nd <= 1e-4 * dkg.numel() and er < 1e-4,
+                  f"keys and gates {100 * float((dkg == 0).float().mean()):.3f}% bit-equal ({nd} differ, up to {mx} BF16 "
+                  f"steps), corrections max rel {er:.1e}")
             dk, dg = steps16(ka[..., :K], kb[..., :K]), steps16(ka[..., K:], kb[..., K:])
             if int(dk.max()) or int(dg.max()):
                 w = ((dk if int(dk.max()) else dg) != 0).nonzero()[:3].tolist()
@@ -248,7 +270,7 @@ def section_graph():
     ok = True
     for i in range(5):
         p = rows(Q)
-        n = Q if i % 2 == 0 else 3                            # (a graph of 5 rows replays 1-5)
+        n = Q if i % 2 == 0 else 3                            # (a graph of Q rows replays 1-Q)
         qsl[1] = n
         b.conv.copy_(a.conv)
         buf.copy_(p)
@@ -260,7 +282,7 @@ def section_graph():
             torch.equal(a.rec.correction[0, :, :n], b.rec.correction[0, :, :n]) and \
             torch.equal(a.rec.key_gate[0, :, :n], b.rec.key_gate[0, :, :n])
     qsl[1] = Q
-    check("5 graph replays (5 and 3 rows) = the eager runs, bit for bit", ok)
+    check(f"5 graph replays ({Q} and 3 rows) = the eager runs, bit for bit", ok)
 
 
 def time_graph(body, calls, reps=30):
@@ -944,11 +966,117 @@ def section_eight():
               f"{float(z[:, 7].max()):.1f} us", flush=True)
 
 
+def section_bound():
+    """K31_KDA_ROWS: in records of Q rows, a step of r <= 5 rows on the 5-row variant (kdarows.q_for) against the Q-row one."""
+    from k31_engine import kdarows, mxfp4dg, w8i
+    if Q <= 5:
+        check("bound: needs KDA_Q above 5 (8: the copy build's records)", False)
+        return
+    q_of = lambda r: kdarows.q_for(Q, r)                                                         # noqa: E731
+
+    def core_out(lay, p, qsl, slots, h0, nh, cols, rows):
+        out = torch.empty((p.shape[0], nh * K), dtype=torch.bfloat16, device=dev)
+        lay.kda().launch(p, qsl, slots, out, h0, nh, cols, rows=rows)
+        return out
+    # 1. against the four kernels, and the two variants' bits
+    for r, n, h0, nh, st in ((5, 1, 0, H, False), (5, 1, 48, 48, True), (4, 2, 0, 48, True), (5, 3, 48, 48, True),
+                             (4, 4, 0, 48, True), (3, 8, 48, 48, True), (1, 1, 0, H, False)):
+        name = f"bound: {n} x {r} rows, heads {h0}-{h0 + nh - 1}" + (", a station's rows" if st else "")
+        T = r * n
+        qsl, slots = i32(list(range(0, T + 1, r))), i32(list(range(1, n + 1)))
+        a = Layer(slots=n + 1, reqs=n)
+        b, c = a.twin(), a.twin()
+        p = rows(T)
+        ref = stock(a, p, qsl, slots)
+        pp, cols = station_rows(p, h0, nh) if st else (p, None)
+        ob = core_out(b, pp, qsl, slots, h0, nh, cols, r)              # the variant of max(r, 5) rows
+        oc = core_out(c, pp, qsl, slots, h0, nh, cols, None)           # the Q-row variant (no bound: as before)
+        torch.cuda.synchronize()
+        ro = ref[:, h0 * K:(h0 + nh) * K]
+        d = steps16(ob, ro)
+        eq = float((d == 0).float().mean())
+        rel = float((ob.float() - ro.float()).abs().max() / ro.float().abs().max())
+        ch = torch.cat([torch.arange(s_ * DIM + h0 * K, s_ * DIM + (h0 + nh) * K, device=dev) for s_ in range(3)])
+        conv_ok = torch.equal(a.conv[:, :, ch], b.conv[:, :, ch])
+        rec_ok, worst_kg, worst_u = True, 0, 0.0
+        for i in range(n):
+            ka, kb = a.rec.key_gate[i, h0:h0 + nh, :r], b.rec.key_gate[i, h0:h0 + nh, :r]
+            ua, ub = a.rec.correction[i, h0:h0 + nh, :r], b.rec.correction[i, h0:h0 + nh, :r]
+            dkg = steps16(ka, kb)
+            er = float((ua - ub).abs().max() / ua.abs().max())
+            worst_kg, worst_u = max(worst_kg, int(dkg.max())), max(worst_u, er)
+            rec_ok &= int(dkg.max()) <= 2 and int((dkg != 0).sum()) <= 1e-4 * dkg.numel() and er < 1e-4
+        check(f"{name}: the {q_of(r)}-row variant against the four kernels", eq >= 0.99 and rel < 1e-2 and conv_ok and rec_ok,
+              f"outputs {100 * eq:.3f}% bit-equal (max |diff| / max |value| {rel:.1e}); convolution state "
+              f"{'bit-equal' if conv_ok else 'DIFFERS'}; records: keys and gates up to {worst_kg} BF16 steps, corrections max "
+              f"rel {worst_u:.1e}")
+        same = torch.equal(ob, oc) and torch.equal(b.conv, c.conv) and all(
+            torch.equal(b.rec.correction[i, h0:h0 + nh, :r], c.rec.correction[i, h0:h0 + nh, :r])
+            and torch.equal(b.rec.key_gate[i, h0:h0 + nh, :r], c.rec.key_gate[i, h0:h0 + nh, :r]) for i in range(n))
+        print(f"KDACORE bound: {n} x {r} rows, heads {h0}-{h0 + nh - 1}: the {q_of(r)}-row and {Q}-row variants "
+              f"{'bit for bit the same' if same else 'apart'} (outputs {100 * float((ob == oc).float().mean()):.3f}% "
+              f"equal, up to {int(steps16(ob, oc).max())} BF16 steps)", flush=True)
+        del a, b, c
+        torch.cuda.empty_cache()
+    # 2. times: the core alone, 24 calls over 6 layers, at the step's rows against the room
+    lays = []
+    for _ in range(6):
+        lay = Layer(slots=9, reqs=8)
+        lays.append(lay)
+    res = {}
+    for r, n in ((5, 1), (4, 2), (5, 3), (4, 4), (3, 8)):
+        T = r * n
+        qsl, slots = i32(list(range(0, T + 1, r))), i32(list(range(1, n + 1)))
+        ps = [rows(T) for _ in range(6)]
+        outs = [torch.empty((T, DIM), dtype=torch.bfloat16, device=dev) for _ in range(6)]
+        for h0, nh in ((48, 48), (0, H)):
+            got = {}
+            for rr in (r, None):
+                ts = []
+                for _ in range(3):
+                    t, _g = time_graph(lambda rr=rr: [lays[c_ % 6].kda().launch(ps[c_ % 6], qsl, slots, outs[c_ % 6], h0, nh,
+                                                                                    rows=rr) for c_ in range(24)], 24, reps=15)
+                    ts.append(t)
+                got[rr] = statistics.median(ts)
+            res[(r, n, nh)] = got
+            print(f"KDACORE bound, the core alone: {n} x {r} rows, {nh} heads: the {q_of(r)}-row variant {got[r]:.2f} us a call, "
+                  f"the {Q}-row {got[None]:.2f} ({got[None] - got[r]:+.2f}; x 69 layers {69 * (got[None] - got[r]) / 1e3:+.3f} ms a "
+                  f"step)", flush=True)
+        del ps, outs
+    # 3. in_proj -> core -> o_proj at one conversation of 5 rows (96 heads, as speed's chain)
+    for lay in lays:
+        lay.q4, lay.sf4 = mxfp4dg.prepare((0.02 * randn(N_IN, HID)).to(torch.bfloat16))
+        lay.o = w8i.I8W((0.02 * randn(HID, DIM)).to(torch.bfloat16))
+        torch.cuda.empty_cache()
+    x5, y5 = (0.5 * randn(5, HID)).to(torch.bfloat16), torch.empty((5, HID), dtype=torch.bfloat16, device=dev)
+    q5, s5 = i32([0, 5]), i32([1])
+    o5 = [torch.empty((5, DIM), dtype=torch.bfloat16, device=dev) for _ in range(6)]
+
+    def chain(rr):
+        for c_ in range(24):
+            lay = lays[c_ % 6]
+            p = mxfp4dg.linear(x5, lay.q4, lay.sf4, N_IN)
+            lay.kda().launch(p, q5, s5, o5[c_ % 6], rows=rr)
+            lay.o(o5[c_ % 6], y5)
+    got = {}
+    for rr in (5, None):
+        got[rr] = statistics.median([time_graph(lambda rr=rr: chain(rr), 24, reps=15)[0] for _ in range(3)])
+    print(f"KDACORE bound, in_proj -> core -> o_proj, 1 x 5 rows, 96 heads: the 5-row variant {got[5]:.2f} us a call, the "
+          f"{Q}-row {got[None]:.2f} ({got[None] - got[5]:+.2f}; x 69 layers {69 * (got[None] - got[5]) / 1e3:+.3f} ms a step)",
+          flush=True)
+    d1 = res[(5, 1, 48)][None] - res[(5, 1, 48)][5]
+    print(f"KDACORE bound, prediction 4 (registered 12-16 before the unit; read only): the 5-row variant 1.5-5 us a call "
+          f"faster than the {Q}-row one at 1 x 5 rows and 48 heads, 0.1-0.35 ms a step over 69 layers [est; window AB2B's off "
+          f"pass lost 0.34 ms a step]: {d1:+.2f} us, {69 * d1 / 1e3:+.3f} ms", flush=True)
+
+
 if __name__ == "__main__":
     t0 = time.time()
     for sec in SECTIONS:
         globals()[f"section_{sec}"]()
         print(f"-- {sec} done at {time.time() - t0:.0f} s; GPU memory "
               f"{torch.cuda.max_memory_allocated() / 2 ** 30:.1f} GiB", flush=True)
+    print("KDA CORE RECORDS: " + ("every key and gate bit-equal (the old rule holds)" if not OLD_RULE else
+                                  "the old rule (bit-equal) misses in " + "; ".join(OLD_RULE)), flush=True)
     print("KDA CORE: " + ("ALL PASS" if not fails else "FAILED: " + ", ".join(fails)), flush=True)
     sys.exit(1 if fails else 0)

@@ -456,7 +456,7 @@ extern "C" int duo_read(duo_qp *q, const duo_mr *dst, uint64_t dst_off, uint64_t
 
 // ------------------------------------------------------------------------------------------------------- proxy
 struct duo_proxy {
-  std::vector<duo_chan> chans;
+  std::vector<duo_chan2> chans;
   std::vector<uint64_t> last;   // the doorbells' values when the proxy started (read by the caller's thread)
   int core = -1;
   pthread_t th;
@@ -478,17 +478,29 @@ static void *proxy_main(void *arg) {
   const size_t n = p->chans.size();
   std::vector<uint64_t> &last = p->last;
   uint64_t spins = 0;
-  // a queue pair that failed (the other station is gone): from then on the doorbells are acknowledged and nothing is
+  // a queue pair that failed (a peer station is gone): from then on the doorbells are acknowledged and nothing is
   // sent, so that no kernel waits for its ring to be read (the receives find out that the station is gone)
   bool dead = false;
-  auto fail = [&]() {
+  auto fail_proxy = [&]() {
     fprintf(stderr, "duolink proxy: %s: nothing is sent from here on\n", duo_err());
     p->failed.store(1);
     dead = true;
   };
+  auto write_all = [&](const duo_chan2 &c, uint32_t src_off, uint64_t dst_off, uint32_t len, bool is_part) -> bool {
+    for (int j = 0; j < c.ndests; j++) {
+      const duo_dest &t = c.dests[j];
+      if (duo_write(t.qp, t.src, src_off, t.dst_addr + dst_off, t.rkey, len, 0)) {
+        fail_proxy();
+        return false;
+      }
+      p->posts.fetch_add(1, std::memory_order_relaxed);
+      if (is_part) p->parts.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  };
   while (!p->stop.load(std::memory_order_relaxed)) {
     for (size_t i = 0; i < n; i++) {
-      duo_chan &c = p->chans[i];
+      duo_chan2 &c = p->chans[i];
       if (c.part) {                                             // the next ring in parts (K31_FIN_PARTS)
         const uint64_t want = last[i] + 1;
         const duo_desc *dd = (const duo_desc *)(c.bell + 1);
@@ -499,9 +511,7 @@ static void *proxy_main(void *arg) {
           uint32_t k = 1;
           while (k < parts && k < 16 && __atomic_load_n(&flag[k], __ATOMIC_ACQUIRE) == want) k++;
           if (k >= parts) {
-            if (!dead && duo_write(c.qp, c.src, d.src_off, c.dst_addr + d.dst_off, c.rkey, d.len, 0)) fail();
-            p->posts.fetch_add(1, std::memory_order_relaxed);
-            p->parts.fetch_add(1, std::memory_order_relaxed);
+            if (!dead) write_all(c, d.src_off, d.dst_off, d.len, true);
             last[i] = want;
             __atomic_store_n(&c.bell->ack, want, __ATOMIC_RELEASE);
             continue;
@@ -519,11 +529,7 @@ static void *proxy_main(void *arg) {
         const duo_desc *dd = (const duo_desc *)(c.bell + 1);
         for (uint64_t r = last[i] + 1; r <= s; r++) {
           const duo_desc &d = dd[(r - 1) % c.ring];
-          if (duo_write(c.qp, c.src, d.src_off, c.dst_addr + d.dst_off, c.rkey, d.len, 0)) {
-            fail();
-            break;
-          }
-          p->posts.fetch_add(1, std::memory_order_relaxed);
+          if (!write_all(c, d.src_off, d.dst_off, d.len, false)) break;
         }
         last[i] = s;
         __atomic_store_n(&c.bell->ack, s, __ATOMIC_RELEASE);   // the descriptors up to s are read
@@ -533,20 +539,35 @@ static void *proxy_main(void *arg) {
       uint32_t len = c.bell->len, so = c.bell->src_off;
       uint64_t doff = c.bell->dst_off;
       __atomic_store_n(&c.bell->ack, s, __ATOMIC_RELEASE);     // the descriptor is read: the kernel may ring again
-      if (duo_write(c.qp, c.src, so, c.dst_addr + doff, c.rkey, len, 0)) {
-        fail();
-        continue;
-      }
-      p->posts.fetch_add(1, std::memory_order_relaxed);
+      write_all(c, so, doff, len, false);
     }
     if ((++spins & 1023) == 0 && !dead)
       for (size_t i = 0; i < n && !dead; i++)
-        if (duo_poll(p->chans[i].qp) < 0) fail();
+        for (int j = 0; j < p->chans[i].ndests && !dead; j++)
+          if (duo_poll(p->chans[i].dests[j].qp) < 0) fail_proxy();
   }
   return nullptr;
 }
 
-extern "C" duo_proxy *duo_proxy_start(const duo_chan *chans, int nchans, int core) {
+extern "C" int duo_chan2_size(void) { return (int)sizeof(duo_chan2); }
+
+extern "C" duo_proxy *duo_proxy_start_fanout(const duo_chan2 *chans, int nchans, int core) {
+  if (nchans < 0 || (nchans > 0 && chans == nullptr)) {
+    fail("duo_proxy_start_fanout: invalid nchans=%d", nchans);
+    return nullptr;
+  }
+  for (int i = 0; i < nchans; i++) {
+    if (chans[i].ndests < 1 || chans[i].ndests > DUO_MAX_PEERS || chans[i].bell == nullptr) {
+      fail("duo_proxy_start_fanout: channel %d has invalid ndests=%d or null bell", i, chans[i].ndests);
+      return nullptr;
+    }
+    for (int j = 0; j < chans[i].ndests; j++) {
+      if (chans[i].dests[j].qp == nullptr || chans[i].dests[j].src == nullptr) {
+        fail("duo_proxy_start_fanout: channel %d dest %d has null qp or src", i, j);
+        return nullptr;
+      }
+    }
+  }
   duo_proxy *p = new duo_proxy();
   p->chans.assign(chans, chans + nchans);
   // a ring after this call returns is always seen, however late the thread starts; ack = seq: nothing unread
@@ -562,6 +583,26 @@ extern "C" duo_proxy *duo_proxy_start(const duo_chan *chans, int nchans, int cor
     return nullptr;
   }
   return p;
+}
+
+extern "C" duo_proxy *duo_proxy_start(const duo_chan *chans, int nchans, int core) {
+  if (nchans < 0 || (nchans > 0 && chans == nullptr)) {
+    fail("duo_proxy_start: invalid nchans=%d", nchans);
+    return nullptr;
+  }
+  std::vector<duo_chan2> c2((size_t)nchans);
+  for (int i = 0; i < nchans; i++) {
+    memset(&c2[i], 0, sizeof c2[i]);
+    c2[i].dests[0].qp = chans[i].qp;
+    c2[i].dests[0].src = chans[i].src;
+    c2[i].dests[0].dst_addr = chans[i].dst_addr;
+    c2[i].dests[0].rkey = chans[i].rkey;
+    c2[i].ndests = 1;
+    c2[i].bell = chans[i].bell;
+    c2[i].ring = chans[i].ring;
+    c2[i].part = chans[i].part;
+  }
+  return duo_proxy_start_fanout(c2.data(), nchans, core);
 }
 
 extern "C" uint64_t duo_proxy_posts(duo_proxy *p) { return p->posts.load(); }

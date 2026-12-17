@@ -77,10 +77,78 @@ RING_TAGS = ((TAG_G, TAG_D, TAG_M) if RINGS else ()) + TAG_L + TAG_V
 M_BYTES = 8 * 7168 * 2                             # K31_LS_MLP0's largest message
 L_BYTES = 8 * 7168 * 4 + 32                        # K31_LS_DRAFT_MLP's (FP32 rows, shi8.cu's trailer)
 STATS_BLOCK, RESAMPLE_BLOCK = 8192, 1024          # rejection_sampler_utils's VOCAB_BLOCK_SIZE, RESAMPLE_BLOCK_SIZE
-MAGIC = 0x56535031                                 # "VSP1"
+MAX_RANKS = 8
+MAGIC = 0x56535031                                 # "VSP1" (N = 2 wire-compatible handshake)
+MAGIC_N = 0x56535032                               # "VSP2" (N > 2 rank-permutation handshake)
+_HS_N_FMT = "<IIIIIIIQ"                            # magic, rows, max_w, V, me, n_ranks, expected_peer_rank, region
 AFTER_HEAD: list = []       # called with a split step's half head launched, before its exchange (ctxearly.py)
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")    # noqa: E731
 _TL = threading.local()                            # the calling thread's VSplit while it samples (tests: one per thread)
+
+
+def vocab_range(rank: int, n_ranks: int, V: int = 163840) -> tuple[int, int]:
+    """Partition V (a multiple of STATS_BLOCK = 8192) across N = 2..8 ranks on 8192-token boundaries.
+    b_r = (V // 8192) // N + (1 if r < (V // 8192) % N else 0), w_r = 8192 * b_r, lo_r = 8192 * sum_{i < r} b_i.
+    Returns (lo_r, lo_r + w_r). N=2 -> [(0, 81920), (81920, 163840)]; N=3 -> [(0, 57344), (57344, 114688), (114688, 163840)]."""
+    r, nr, v = int(rank), int(n_ranks), int(V)
+    if not 2 <= nr <= MAX_RANKS:
+        raise ValueError(f"vsplit.vocab_range: n_ranks={nr} out of range 2..{MAX_RANKS}")
+    if not 0 <= r < nr:
+        raise ValueError(f"vsplit.vocab_range: rank={r} out of range 0..{nr - 1}")
+    if v <= 0 or v % STATS_BLOCK != 0:
+        raise ValueError(f"vsplit.vocab_range: V={v} must be a positive multiple of {STATS_BLOCK}")
+    blocks = v // STATS_BLOCK
+    q, rem = divmod(blocks, nr)
+    b_r = q + (1 if r < rem else 0)
+    if b_r == 0:
+        raise ValueError(f"vsplit.vocab_range: V={v} has fewer than {nr} blocks of {STATS_BLOCK}")
+    b0 = r * q + min(r, rem)
+    lo = STATS_BLOCK * b0
+    return lo, lo + STATS_BLOCK * b_r
+
+
+def max_vocab_shard(n_ranks: int, V: int = 163840) -> int:
+    """Maximum shard width across all ranks for uniform slot stride in 1 -> P fan-out."""
+    lo, hi = vocab_range(0, n_ranks, V)
+    return hi - lo
+
+
+def _pack_vsp_handshake_n(rows: int, max_w: int, V: int, me: int, n_ranks: int, expected_peer_rank: int,
+                          region: int) -> bytes:
+    return struct.pack(_HS_N_FMT, MAGIC_N, int(rows), int(max_w), int(V), int(me), int(n_ranks),
+                       int(expected_peer_rank), int(region))
+
+
+def _validate_vsp_handshakes_n(me: int, n_ranks: int, expected_cfg: tuple, peer_ranks: list, raw_by_peer: list,
+                               loop: bool = False) -> None:
+    """Validate all P = n_ranks - 1 VSP2 handshakes: exact config match (magic, rows, max_w, V, n_ranks, region),
+    pairwise rank agreement (th_me == exp_peer and th_exp == me), and full rank permutation."""
+    if len(peer_ranks) != n_ranks - 1 or len(raw_by_peer) != n_ranks - 1:
+        raise RuntimeError(f"K31_LS_VSPLIT: expected {n_ranks - 1} handshakes, got {len(raw_by_peer)}")
+    seen_me = []
+    need_len = struct.calcsize(_HS_N_FMT)
+    for p, (exp_peer, raw) in enumerate(zip(peer_ranks, raw_by_peer)):
+        if len(raw) != need_len:
+            raise RuntimeError(f"K31_LS_VSPLIT: peer rank {exp_peer} sent {len(raw)} handshake bytes "
+                               f"(expected {need_len})")
+        th_magic, th_rows, th_max_w, th_v, th_me, th_nr, th_exp, th_region = struct.unpack(_HS_N_FMT, raw)
+        got_cfg = (th_magic, th_rows, th_max_w, th_v, th_nr, th_region)
+        if got_cfg != expected_cfg:
+            raise RuntimeError(f"K31_LS_VSPLIT: peer rank {exp_peer} configuration {got_cfg} != ours {expected_cfg} "
+                               f"(magic, rows, max_w, V, n_ranks, region)")
+        if not loop:
+            if th_me != exp_peer:
+                raise RuntimeError(f"K31_LS_VSPLIT: rank mismatch on peer slot {p}: expected peer rank {exp_peer}, "
+                                   f"peer identified as rank {th_me}")
+            if th_exp != me:
+                raise RuntimeError(f"K31_LS_VSPLIT: peer rank {exp_peer} expected rank {th_exp}, "
+                                   f"but this station is rank {me}")
+        seen_me.append(th_me)
+    if not loop:
+        want_set = set(range(n_ranks)) - {me}
+        if len(set(seen_me)) != len(seen_me) or set(seen_me) != want_set:
+            raise RuntimeError(f"K31_LS_VSPLIT: invalid peer rank permutation {seen_me} for rank {me} "
+                               f"(expected {sorted(want_set)})")
 
 
 def _cur():
@@ -166,21 +234,59 @@ def ref_unpack(buf, parts, rows, tok, lo, hi) -> None:
         iv[r, c[theirs]] = vals.to(iv.dtype)
 
 
+def ref_unpack_peer(buf, parts, rows, tok, peer_lo: int, peer_hi: int) -> None:
+    """Unpack one peer's Path-S message in an N-way mesh: each part's peer columns, and the draft-token logit ONLY
+    where peer_lo <= draft[r + 1] < peer_hi (prevents another peer's 0 from clobbering the owner's logit)."""
+    off = 0
+    for t, _c0, pc0, n in parts:
+        nb = rows * n * t.element_size()
+        t[:rows, pc0:pc0 + n] = buf[off:off + nb].clone().view(t.dtype).view(rows, n)
+        off += nb
+    if tok is not None and rows > 1:
+        logits, draft = tok
+        dev = logits.device
+        v = buf[off:off + 4 * rows].clone().view(torch.int32)[:rows - 1]
+        c = draft[1:rows].to(torch.int64)
+        owned = (c >= peer_lo) & (c < peer_hi)
+        r = torch.arange(rows - 1, device=dev)[owned]
+        vals = v[owned]
+        iv = _int_view(logits)
+        iv[r, c[owned]] = vals.to(iv.dtype)
+
+
 # --------------------------------------------------------------------------------------------------------- the wires
 class TorchWire:
-    """Two stations in one process (tests): each exchange hands this station's message to the peer's thread through a
-    queue per tag and takes the peer's; GPU tensors carry an event, so the receiving stream waits for the sender's."""
+    """Two or more stations in one process (tests): each exchange hands this station's message to the peer's thread
+    through a queue per tag and takes the peer's; GPU tensors carry an event, so the receiving stream waits for the
+    sender's."""
 
-    def __init__(self):
+    def __init__(self, n_ranks: int = 2, me: int = 0, V: int = 163840):
+        self.n_ranks = int(n_ranks)
+        self.me = int(me)
+        self.V = int(V)
+        self.peer_ranks = [r for r in range(self.n_ranks) if r != self.me]
+        self.ranges = [vocab_range(r, self.n_ranks, self.V) for r in range(self.n_ranks)]
         self.inbox = {t: queue.Queue() for t in TAGS}
+        self.inboxes = [{t: queue.Queue() for t in TAGS} for _ in range(self.n_ranks - 1)]
         self.peer = None
+        self.peers = []
         self.sent = self.received = 0
 
     @staticmethod
     def pair():
         a, b = TorchWire(), TorchWire()
         a.peer, b.peer = b, a
+        a.peers, b.peers = [b], [a]
         return a, b
+
+    @staticmethod
+    def mesh(n_ranks: int, V: int = 163840) -> list:
+        wires = [TorchWire(n_ranks=n_ranks, me=r, V=V) for r in range(n_ranks)]
+        for r in range(n_ranks):
+            wires[r].peers = [wires[u] for u in range(n_ranks) if u != r]
+            if n_ranks == 2:
+                wires[r].peer = wires[1 - r]
+        return wires
 
     def _put(self, tag, t):
         ev = None
@@ -198,28 +304,78 @@ class TorchWire:
         self.received += 1
         return t
 
+    def _put_all(self, tag, t):
+        ev = None
+        if t.is_cuda:
+            ev = torch.cuda.Event()
+            ev.record()
+        for dst in self.peers:
+            p_at_dst = self.me if self.me < dst.me else self.me - 1
+            dst.inboxes[p_at_dst][tag].put((t, ev))
+        self.sent += 1
+
+    def _get_all(self, tag, timeout=600) -> list:
+        out = []
+        for p in range(self.n_ranks - 1):
+            t, ev = self.inboxes[p][tag].get(timeout=timeout)
+            if ev is not None:
+                torch.cuda.current_stream().wait_event(ev)
+                t.record_stream(torch.cuda.current_stream())
+            self.received += 1
+            out.append(t)
+        return out
+
     def s_exchange(self, tag, parts, rows, tok, lo, hi) -> None:
         self._put(tag, ref_pack(parts, rows, tok, lo, hi))
         ref_unpack(self._get(tag), parts, rows, tok, lo, hi)
 
+    def s_exchange_n(self, tag, tensors, blk: int, rows: int, tok, ranges: list) -> None:
+        lo, hi = ranges[self.me]
+        b0, nb = lo // blk, (hi - lo) // blk
+        own_parts = [(t, b0, 0, nb) for t in tensors]
+        self._put_all(tag, ref_pack(own_parts, rows, tok, lo, hi))
+        bufs = self._get_all(tag)
+        for p, r in enumerate(self.peer_ranks):
+            plo, phi = ranges[r]
+            pb0, pnb = plo // blk, (phi - plo) // blk
+            ref_unpack_peer(bufs[p], [(t, 0, pb0, pnb) for t in tensors], rows, tok, plo, phi)
+
     def g_slot(self, T, H2, device):
         return torch.empty(T, H2, dtype=torch.bfloat16, device=device)
 
-    def g_exchange(self, T, mine, out, lo, plo) -> None:
-        self._put(TAG_G, mine)
-        theirs = self._get(TAG_G)
-        H2 = mine.shape[1]
-        out[:, lo:lo + H2] = mine
-        out[:, plo:plo + H2] = theirs
+    def g_exchange(self, T, mine, out, lo, plo=None) -> None:
+        if self.n_ranks == 2:
+            self._put(TAG_G, mine)
+            theirs = self._get(TAG_G)
+            H2 = mine.shape[1]
+            out[:, lo:lo + H2] = mine
+            out[:, plo:plo + H2] = theirs
+            return
+        self._put_all(TAG_G, mine)
+        theirs = self._get_all(TAG_G)
+        lo_me, hi_me = self.ranges[self.me]
+        out[:, lo_me:hi_me] = mine
+        for p, r in enumerate(self.peer_ranks):
+            plo_r, phi_r = self.ranges[r]
+            out[:, plo_r:phi_r] = theirs[p]
 
     d_slot = g_slot
 
-    def d_exchange(self, T, mine, out, lo, plo) -> None:
-        self._put(TAG_D, mine)
-        theirs = self._get(TAG_D)
-        H2 = mine.shape[1]
-        out[:, lo:lo + H2] = mine
-        out[:, plo:plo + H2] = theirs
+    def d_exchange(self, T, mine, out, lo, plo=None) -> None:
+        if self.n_ranks == 2:
+            self._put(TAG_D, mine)
+            theirs = self._get(TAG_D)
+            H2 = mine.shape[1]
+            out[:, lo:lo + H2] = mine
+            out[:, plo:plo + H2] = theirs
+            return
+        self._put_all(TAG_D, mine)
+        theirs = self._get_all(TAG_D)
+        lo_me, hi_me = self.ranges[self.me]
+        out[:, lo_me:hi_me] = mine
+        for p, r in enumerate(self.peer_ranks):
+            plo_r, phi_r = self.ranges[r]
+            out[:, plo_r:phi_r] = theirs[p]
 
     def line(self) -> str:
         return f"{self.sent} sent, {self.received} received"
@@ -282,9 +438,19 @@ class CudaWire:
         return off, cap, o
 
     def __init__(self, lnk, mod, send_base, land_base, src_off0, region, off, cap, bell, status, seq_ptr, proxy,
-                 device):
+                 device, n_ranks: int = 2, me: int = 0, land_bases: list = None, ranges: list = None, V: int = 163840,
+                 loop: bool = False):
         self.lnk, self.mod = lnk, mod
         self.send_base, self.land_base, self.src_off0, self.region = send_base, land_base, src_off0, region
+        self.n_ranks = int(n_ranks)
+        self.n_peers = self.n_ranks - 1
+        self.me = int(me)
+        self.peer_ranks = [r for r in range(self.n_ranks) if r != self.me]
+        self.land_bases = list(land_bases) if land_bases is not None else [land_base]
+        self.V = int(V)
+        self.ranges = list(ranges) if ranges is not None else [vocab_range(r, self.n_ranks, self.V)
+                                                               for r in range(self.n_ranks)]
+        self.loop = bool(loop)
         self.off, self.cap, self.bell = off, cap, bell
         self.status_h, self.status_d = status
         self.status = torch.frombuffer((ctypes.c_int32 * 8).from_address(self.status_h), dtype=torch.int32)
@@ -294,7 +460,9 @@ class CudaWire:
         self.n = {tag: 0 for tag in TAGS}                 # messages per tag so far (the slot parity)
         self.desc = torch.zeros((4, 5), dtype=torch.int64)  # path S's descriptor rows, rewritten per message (the
         self.desc_np = self.desc.numpy()                    # launcher copies them into the kernel's parameters)
-        self.ok = torch.zeros(1, dtype=torch.int32, device=device)    # path G's wait: 1 when the trailer came
+        self.desc_n = torch.zeros((4, 4 + 2 * self.n_peers), dtype=torch.int64)
+        self.desc_n_np = self.desc_n.numpy()
+        self.ok = torch.zeros(1, dtype=torch.int32, device=device)    # path G's wait: 1 (N=2) or peer bitmask (N>2)
         self.ok_d = torch.zeros(1, dtype=torch.int32, device=device)  # the drafter's head's
         self.ok_m = torch.zeros(1, dtype=torch.int32, device=device)  # the dense layer's MLP's
         self.seen = (0, 0)                                 # (timeouts, lost rings) already reported
@@ -308,7 +476,8 @@ class CudaWire:
         self.spans_h, self.spans_d = lnk.host_alloc(len(TAGS) * 32) if FUSED else (0, 0)
 
     @classmethod
-    def connect(cls, ls, rows: int, H2: int, device, core: int = CORE, devname: str = DEVNAME, port_off: int = 1):
+    def connect(cls, ls, rows: int, H2: int, device, core: int = CORE, devname: str = DEVNAME, port_off: int = 1,
+                V: int = 163840):
         import duolink                                     # (lockstep.py put /duo-src on the path)
         if core >= 0 and core not in os.sched_getaffinity(0):
             raise RuntimeError(f"K31_LS_VSPLIT: the proxy's core {core} (K31_LS_VSPLIT_CORE) is not among this "
@@ -317,40 +486,151 @@ class CudaWire:
         mod = vsx_module()
         off, cap, region = cls.layout(rows, H2)
         cls.H2 = H2
-        arena = lnk.device_alloc(2 * region)               # [send | landing]
+        nr = int(getattr(ls, "n_ranks", 2))
+        if nr == 2:
+            arena = lnk.device_alloc(2 * region)           # [send | landing]
+            BB = duolink.BELL_BYTES + RING * duolink.DESC_BYTES
+            bells_h, bells_d = lnk.host_alloc(len(TAGS) * BB)
+            d = lnk.dev(devname or ls.devname, GID if GID >= 0 or devname else ls.gid)
+            mr = lnk.reg_gpu(d, arena, 2 * region)
+            t0 = time.time()
+            host, port = ls.peer.rsplit(":", 1)
+            port = int(port) + port_off
+            if ls.me == 0:
+                sock = lnk.check(lnk.lk.duo_tcp_connect(host.encode(), port, 1800), f"connect to B at {host}:{port}")
+            else:
+                sock = lnk.check(lnk.lk.duo_tcp_accept(None, port, 1800), f"accept A on port {port}")
+            mine = struct.pack("<IIIIQ", MAGIC, rows, H2, ls.me, region)
+            th = struct.unpack("<IIIIQ", lnk.swap(sock, mine))
+            want = (MAGIC, rows, H2, 1 - ls.me, region)
+            if th != want:
+                raise RuntimeError(f"K31_LS_VSPLIT: the peer's configuration {th} is not this station's {want} (version, "
+                                   f"rows, half width, role, region)")
+            q, rem = lnk.qp(d, sock, mr)
+            P = duolink.ctypes.pointer(mr)
+            chans = [duolink.Chan(q, P, rem.addr + region, rem.rkey, bells_h + i * BB, RING if tag in RING_TAGS else 0)
+                     for i, tag in enumerate(TAGS)]
+            from .lockstep import _keep_off
+            moved = _keep_off(core) if core >= 0 else 0
+            proxy = lnk.proxy(chans, core)
+            if struct.unpack("<i", lnk.swap(sock, struct.pack("<i", 1)))[0] != 1:
+                raise RuntimeError("K31_LS_VSPLIT: the peer is not ready")
+            status = lnk.host_alloc(64)
+            w = cls(lnk, mod, arena, arena + region, 0, region, off, cap,
+                    {tag: bells_d + i * BB for i, tag in enumerate(TAGS)}, status, ls.seq.data_ptr(),
+                    proxy, device, n_ranks=2, me=ls.me, V=V)
+            w.keep = (d, mr, q, rem, sock, chans)
+            w.moved, w.connect_s, w.core = moved, time.time() - t0, core
+            return w
+        # N > 2: reuse ls.socks, ls._swap_all, ls._run_peers (do NOT open port + 1)
+        n_peers = nr - 1
+        t0 = time.time()
+        arena = lnk.device_alloc((1 + n_peers) * region)   # [send | land_0 | ... | land_{P-1}]
         BB = duolink.BELL_BYTES + RING * duolink.DESC_BYTES
         bells_h, bells_d = lnk.host_alloc(len(TAGS) * BB)
-        d = lnk.dev(devname or ls.devname, GID if GID >= 0 or devname else ls.gid)
-        mr = lnk.reg_gpu(d, arena, 2 * region)
-        t0 = time.time()
-        host, port = ls.peer.rsplit(":", 1)
-        port = int(port) + port_off
-        if ls.me == 0:
-            sock = lnk.check(lnk.lk.duo_tcp_connect(host.encode(), port, 1800), f"connect to B at {host}:{port}")
+        if devname:
+            dev_keys = [duolink.port_for("" if ls.loop else sp["host"], devname, GID) for sp in ls.peer_specs]
         else:
-            sock = lnk.check(lnk.lk.duo_tcp_accept(None, port, 1800), f"accept A on port {port}")
-        mine = struct.pack("<IIIIQ", MAGIC, rows, H2, ls.me, region)
-        th = struct.unpack("<IIIIQ", lnk.swap(sock, mine))
-        want = (MAGIC, rows, H2, 1 - ls.me, region)
-        if th != want:
-            raise RuntimeError(f"K31_LS_VSPLIT: the peer's configuration {th} is not this station's {want} (version, "
-                               f"rows, half width, role, region)")
-        q, rem = lnk.qp(d, sock, mr)
-        P = duolink.ctypes.pointer(mr)
-        chans = [duolink.Chan(q, P, rem.addr + region, rem.rkey, bells_h + i * BB, RING if tag in RING_TAGS else 0)
-                 for i, tag in enumerate(TAGS)]
+            dev_keys = list(ls.peer_dev_keys)
+        devs = {}
+        for key in dev_keys:
+            if key not in devs:
+                devs[key] = lnk.dev(key[0], key[1])
+        mrs = {key: lnk.reg_gpu(d_, arena, (1 + n_peers) * region) for key, d_ in devs.items()}
+        mines = [_pack_vsp_handshake_n(rows, H2, V, ls.me, nr, ls.peer_ranks[p], region) for p in range(n_peers)]
+        raws = ls._swap_all(mines)
+        expected_cfg = (MAGIC_N, rows, H2, V, nr, region)
+        _validate_vsp_handshakes_n(ls.me, nr, expected_cfg, ls.peer_ranks, raws, loop=ls.loop)
+        qs, rems = [], []
+        if ls.loop:
+            for p, key in enumerate(dev_keys):
+                mr_p = mrs[key]
+                qs.append(lnk.qp_loopback(devs[key]))
+                rem_p = duolink.Remote()
+                rem_p.addr = arena + (1 + p) * region
+                rem_p.len = region
+                rem_p.rkey = mr_p.rkey
+                rems.append(rem_p)
+        else:
+            for key in dev_keys:
+                qs.append(lnk.check(lnk.lk.duo_qp_create(devs[key], 256), "create vsplit queue pair"))
+            rems = [duolink.Remote() for _ in range(n_peers)]
+            land_views = []
+            for p, key in enumerate(dev_keys):
+                mr_p = mrs[key]
+                land_views.append(duolink.MR(addr=arena + (1 + p) * region, len=region, lkey=mr_p.lkey,
+                                             rkey=mr_p.rkey, ibv_mr=mr_p.ibv_mr))
+            ls._run_peers(lambda p: lnk.check(
+                lnk.lk.duo_qp_connect(qs[p], ls.socks[p], ctypes.byref(land_views[p]), ctypes.byref(rems[p])),
+                f"connect vsplit queue pair to peer rank {ls.peer_ranks[p]}"))
+        mr_ptrs = {key: ctypes.pointer(mr_) for key, mr_ in mrs.items()}
+        dests = [duolink.Dest(qs[p], mr_ptrs[dev_keys[p]], rems[p].addr, rems[p].rkey) for p in range(n_peers)]
+        chans2 = [duolink.make_chan2(dests, bells_h + i * BB, RING if tag in RING_TAGS else 0)
+                  for i, tag in enumerate(TAGS)]
         from .lockstep import _keep_off
         moved = _keep_off(core) if core >= 0 else 0
-        proxy = lnk.proxy(chans, core)
-        if struct.unpack("<i", lnk.swap(sock, struct.pack("<i", 1)))[0] != 1:
-            raise RuntimeError("K31_LS_VSPLIT: the peer is not ready")
+        proxy = lnk.proxy_fanout(chans2, core)
+        ready = [struct.unpack("<i", raw)[0] for raw in ls._swap_all([struct.pack("<i", 1)] * n_peers)]
+        if any(r != 1 for r in ready):
+            raise RuntimeError(f"K31_LS_VSPLIT: not all peers ready ({ready})")
         status = lnk.host_alloc(64)
-        w = cls(lnk, mod, arena, arena + region, 0, region, off, cap,
+        land_bases = [arena + (1 + p) * region for p in range(n_peers)]
+        w = cls(lnk, mod, arena, land_bases[0], 0, region, off, cap,
                 {tag: bells_d + i * BB for i, tag in enumerate(TAGS)}, status, ls.seq.data_ptr(),
-                proxy, device)
-        w.keep = (d, mr, q, rem, sock, chans)
+                proxy, device, n_ranks=nr, me=ls.me, land_bases=land_bases,
+                ranges=[vocab_range(r, nr, V) for r in range(nr)], V=V, loop=ls.loop)
+        w.keep = (devs, mrs, mr_ptrs, qs, rems, chans2)
         w.moved, w.connect_s, w.core = moved, time.time() - t0, core
         return w
+
+    @classmethod
+    def loopback_mesh(cls, n_ranks: int, rows: int, max_w: int, device, seqs: list, cores=None, devname=DEVNAME,
+                      V: int = 163840) -> list:
+        """N stations in one process over NIC loopback (single-GPU N-way tests): one arena of N x (1 + P) regions
+        registered once, P loopback QPs and one fan-out proxy per station."""
+        import duolink
+        nr = int(n_ranks)
+        if not 2 <= nr <= MAX_RANKS or len(seqs) != nr:
+            raise ValueError(f"CudaWire.loopback_mesh: n_ranks={nr}, len(seqs)={len(seqs)}")
+        if cores is None:
+            cores = tuple(12 + i for i in range(nr))
+        n_peers = nr - 1
+        lnk = duolink.Link("/duo")
+        mod = vsx_module()
+        off, cap, region = cls.layout(rows, max_w)
+        cls.H2 = max_w
+        stride_rank = (1 + n_peers) * region
+        arena = lnk.device_alloc(nr * stride_rank)
+        BB = duolink.BELL_BYTES + RING * duolink.DESC_BYTES
+        bells_h, bells_d = lnk.host_alloc(nr * len(TAGS) * BB)
+        d = lnk.dev(devname, GID)
+        mr = lnk.reg_gpu(d, arena, nr * stride_rank)
+        mr_ptr = ctypes.pointer(mr)
+        ranges = [vocab_range(r, nr, V) for r in range(nr)]
+        wires = []
+        for s in range(nr):
+            lk_s = duolink.Link("/duo") if s else lnk
+            peer_ranks_s = [r for r in range(nr) if r != s]
+            qs_s = [lk_s.qp_loopback(d) for _ in range(n_peers)]
+            dests_s = []
+            for p, dst_r in enumerate(peer_ranks_s):
+                p_at_dst = s if s < dst_r else s - 1
+                land_dst = arena + dst_r * stride_rank + (1 + p_at_dst) * region
+                dests_s.append(duolink.Dest(qs_s[p], mr_ptr, land_dst, mr.rkey))
+            b0 = bells_h + s * len(TAGS) * BB
+            chans2 = [duolink.make_chan2(dests_s, b0 + i * BB, RING if tag in RING_TAGS else 0)
+                      for i, tag in enumerate(TAGS)]
+            proxy = lk_s.proxy_fanout(chans2, cores[s])
+            bd = bells_d + s * len(TAGS) * BB
+            send_s = arena + s * stride_rank
+            lands_s = [send_s + (1 + p) * region for p in range(n_peers)]
+            w = cls(lk_s, mod, send_s, lands_s[0], s * stride_rank, region, off, cap,
+                    {tag: bd + i * BB for i, tag in enumerate(TAGS)}, lk_s.host_alloc(64), seqs[s], proxy, device,
+                    n_ranks=nr, me=s, land_bases=lands_s, ranges=ranges, V=V, loop=False)
+            w.keep = (d, mr, mr_ptr, qs_s, chans2)
+            w.core = cores[s]
+            wires.append(w)
+        return wires
 
     @classmethod
     def loopback_pair(cls, rows: int, H2: int, device, seq_a: int, seq_b: int, cores=(12, 13), devname=DEVNAME):
@@ -416,6 +696,56 @@ class CudaWire:
         if rc:
             raise RuntimeError(f"K31_LS_VSPLIT: exchange {tag} failed to launch ({rc})")
 
+    def s_exchange_n(self, tag, tensors, blk: int, rows: int, tok, ranges: list) -> None:
+        """Path-S N-way exchange across all P peers with per-peer block widths and exact lo_p <= c < hi_p ownership."""
+        _outside(tag)
+        lo, hi = ranges[self.me]
+        b0_me, nb_me = lo // blk, (hi - lo) // blk
+        my_n = payload_bytes([(t, b0_me, 0, nb_me) for t in tensors], rows, tok is not None)
+        peer_len, peer_lo, peer_hi = [], [], []
+        for r in self.peer_ranks:
+            plo, phi = ranges[r]
+            pb0, pnb = plo // blk, (phi - plo) // blk
+            peer_len.append(payload_bytes([(t, 0, pb0, pnb) for t in tensors], rows, tok is not None))
+            peer_lo.append(plo)
+            peer_hi.append(phi)
+        if max([my_n] + peer_len) + 16 > self.cap[tag]:
+            raise RuntimeError(f"K31_LS_VSPLIT: a message of {max([my_n] + peer_len)} B for tag {tag} "
+                               f"(slot {self.cap[tag]} B)")
+        for i, t in enumerate(tensors):
+            es = t.element_size()
+            self.desc_np[i] = (t.data_ptr(), t.stride(0) * es, b0_me * es, 0, nb_me * es)
+            row_n = [t.data_ptr(), t.stride(0) * es, b0_me * es, nb_me * es]
+            for r in self.peer_ranks:
+                plo, phi = ranges[r]
+                row_n.extend([(plo // blk) * es, ((phi - plo) // blk) * es])
+            self.desc_n_np[i] = row_n
+        desc = self.desc[:len(tensors)]
+        desc_n = self.desc_n[:len(tensors)]
+        lg, dr = tok if tok is not None else (None, None)
+        lp = lg.data_ptr() if lg is not None else 0
+        lrb = lg.stride(0) * lg.element_size() if lg is not None else 0
+        les = lg.element_size() if lg is not None else 2
+        dp = dr.data_ptr() if dr is not None else 0
+        des = dr.element_size() if dr is not None else 4
+        off = self.off[tag][self.n[tag] & 1]
+        self.n[tag] += 1
+        peers = [b + off for b in self.land_bases]
+        if FUSED:
+            rc = self.mod.exch_n(desc_n, peers, peer_len, peer_lo, peer_hi, rows, lp, lrb, dp, les, des, lo, hi,
+                                 self.send_base + off, my_n, tag, self.seq_ptr, self.bell[tag], self.src_off0 + off,
+                                 off, TIMEOUT_NS, self.status_d,
+                                 self.spans_d + 32 * TAGS.index(tag) if self.spans_d else 0)
+            if rc:
+                raise RuntimeError(f"K31_LS_VSPLIT: N-way exchange {tag} failed to launch ({rc})")
+            return
+        rc = self.mod.pack(desc, rows, lp, lrb, dp, les, des, lo, hi, self.send_base + off, my_n, tag, self.seq_ptr,
+                           self.bell[tag], self.src_off0 + off, off, TIMEOUT_NS, self.status_d)
+        rc |= self.mod.unpack_n(desc_n, peers, peer_len, peer_lo, peer_hi, rows, lp, lrb, dp, les, des, lo, hi, tag,
+                                self.seq_ptr, TIMEOUT_NS, self.status_d)
+        if rc:
+            raise RuntimeError(f"K31_LS_VSPLIT: N-way exchange {tag} failed to launch ({rc})")
+
     def g_slot(self, T, H2, device):
         off = self.off[TAG_G][self.n[TAG_G] & 1]           # (g_exchange sends from this slot and counts the message)
         return self.send_t[off:off + T * H2 * 2].view(torch.bfloat16).view(T, H2)
@@ -436,49 +766,103 @@ class CudaWire:
              TIMEOUT_NS, self.status_d, ok.data_ptr())
         return self.mod.gather_fast(*a) if tag in RING_TAGS else self.mod.gather(*a, 0)
 
-    def g_exchange(self, T, mine, out, lo, plo) -> None:
+    def _gather_n(self, tag, off, out, T, ok) -> int:
+        """N-way wait for all P peers' variable-width vocab shards and canonical assembly into out [T, V]."""
+        w_me = self.ranges[self.me][1] - self.ranges[self.me][0]
+        peers = [b + off for b in self.land_bases]
+        peer_bytes = [T * w_me * 2] * self.n_peers if self.loop else [
+            T * (self.ranges[r][1] - self.ranges[r][0]) * 2 for r in self.peer_ranks]
+        col0_bytes = [lo * 2 for lo, _ in self.ranges]
+        cols_bytes = [(hi - lo) * 2 for lo, hi in self.ranges]
+        a = (self.send_base + off, peers, peer_bytes, col0_bytes, cols_bytes, out.data_ptr(), T, self.V * 2,
+             self.n_ranks, self.me, tag, self.seq_ptr, TIMEOUT_NS, self.status_d, ok.data_ptr())
+        return self.mod.gather_fast_n(*a) if tag in RING_TAGS else self.mod.gather_n(*a, 0)
+
+    def g_exchange(self, T, mine, out, lo, plo=None) -> None:
         H2 = mine.shape[1]
         n = T * H2 * 2
         off = self.off[TAG_G][self.n[TAG_G] & 1]
         self.n[TAG_G] += 1
         rc = self._ring(TAG_G, off, n)
-        rc |= self._gather(TAG_G, off, out, T, H2 * 2, 1 if lo < plo else 0, self.ok)
+        if self.n_ranks == 2:
+            rc |= self._gather(TAG_G, off, out, T, H2 * 2, 1 if lo < plo else 0, self.ok)
+        else:
+            rc |= self._gather_n(TAG_G, off, out, T, self.ok)
         if rc:
             raise RuntimeError(f"K31_LS_VSPLIT: the logits exchange failed to launch ({rc})")
 
-    def g_post(self, T, lo, plo) -> dict:
-        """g_exchange without the wait and the whole rows (K31_VERIFY1=2): this station's half on its way; where the two
-        halves are and what to await, and `finish`, which puts the rows together after all."""
-        n = T * self.H2 * 2
+    def g_post(self, T, lo, plo=None) -> dict:
+        """g_exchange without the wait and the whole rows (K31_VERIFY1=2): this station's shard on its way; where the
+        shards are and what to await, and `finish`, which puts the rows together after all."""
+        if self.n_ranks == 2:
+            n = T * self.H2 * 2
+            off = self.off[TAG_G][self.n[TAG_G] & 1]
+            self.n[TAG_G] += 1
+            if self._ring(TAG_G, off, n):
+                raise RuntimeError("K31_LS_VSPLIT: the logits' message failed to launch")
+            mine, theirs = self.send_base + off, self.land_base + off
+
+            def finish(out):
+                if self._gather(TAG_G, off, out, T, self.H2 * 2, 1 if lo < plo else 0, self.ok):
+                    raise RuntimeError("K31_LS_VSPLIT: the logits exchange failed to launch")
+            return {"half": (mine, theirs) if lo < plo else (theirs, mine), "trailer": theirs + n,
+                    "seq_ptr": self.seq_ptr, "status": self.status_d, "timeout_ns": TIMEOUT_NS, "tag": TAG_G,
+                    "finish": finish}
+        w_me = self.ranges[self.me][1] - self.ranges[self.me][0]
+        n = T * w_me * 2
         off = self.off[TAG_G][self.n[TAG_G] & 1]
         self.n[TAG_G] += 1
         if self._ring(TAG_G, off, n):
             raise RuntimeError("K31_LS_VSPLIT: the logits' message failed to launch")
-        mine, theirs = self.send_base + off, self.land_base + off
+        shards = [0] * self.n_ranks
+        shards[self.me] = self.send_base + off
+        peer_trailers = []
+        for p, r in enumerate(self.peer_ranks):
+            shards[r] = self.land_bases[p] + off
+            p_bytes = n if self.loop else T * (self.ranges[r][1] - self.ranges[r][0]) * 2
+            peer_trailers.append(self.land_bases[p] + off + p_bytes)
 
-        def finish(out):
-            if self._gather(TAG_G, off, out, T, self.H2 * 2, 1 if lo < plo else 0, self.ok):
-                raise RuntimeError("K31_LS_VSPLIT: the logits exchange failed to launch")
-        return {"half": (mine, theirs) if lo < plo else (theirs, mine), "trailer": theirs + n, "seq_ptr": self.seq_ptr,
-                "status": self.status_d, "timeout_ns": TIMEOUT_NS, "tag": TAG_G, "finish": finish}
+        def finish_n(out):
+            if self._gather_n(TAG_G, off, out, T, self.ok):
+                raise RuntimeError("K31_LS_VSPLIT: the N-way logits exchange failed to launch")
+        return {"n_ranks": self.n_ranks, "me": self.me, "shards": shards, "ranges": list(self.ranges),
+                "peer_trailers": peer_trailers, "seq_ptr": self.seq_ptr, "status": self.status_d,
+                "timeout_ns": TIMEOUT_NS, "tag": TAG_G, "finish": finish_n}
 
-    def v_slots(self, T, lo, plo) -> dict:
-        """K31_VERIFY1=3: this station's half stays in its slot and no logits cross, unless `finish` is called after all: what the
-        sampler's kernel needs to work on it and to send its two messages."""
+    def v_slots(self, T, lo, plo=None) -> dict:
+        """K31_VERIFY1=3: this station's shard stays in its slot and no logits cross, unless `finish` is called after
+        all: what the sampler's kernel needs to work on it and to send its two messages."""
         _outside(TAG_G)
         off = self.off[TAG_G][self.n[TAG_G] & 1]
-        mine, me = self.send_base + off, 0 if lo < plo else 1
+        if self.n_ranks == 2:
+            mine, me = self.send_base + off, 0 if lo < plo else 1
+            msgs = []
+            for tag in TAG_V:
+                o = self.off[tag][self.n[tag] & 1]
+                self.n[tag] += 1
+                msgs.append(dict(slot=self.send_base + o, land=self.land_base + o, bell=self.bell[tag],
+                                 ringst=self.ringst.data_ptr() + 16 * TAGS.index(tag), dst=o, src=self.src_off0 + o,
+                                 tag=tag))
+
+            def finish(out):
+                self.g_exchange(T, out[:, :self.H2], out, lo, plo)
+            return {"half": (mine, mine), "me": me, "msg": msgs, "ring_k": RING, "seq_ptr": self.seq_ptr,
+                    "status": self.status_d, "timeout_ns": TIMEOUT_NS, "finish": finish}
+        mine = self.send_base + off
+        w_me = self.ranges[self.me][1] - self.ranges[self.me][0]
         msgs = []
         for tag in TAG_V:
             o = self.off[tag][self.n[tag] & 1]
             self.n[tag] += 1
-            msgs.append(dict(slot=self.send_base + o, land=self.land_base + o, bell=self.bell[tag],
-                             ringst=self.ringst.data_ptr() + 16 * TAGS.index(tag), dst=o, src=self.src_off0 + o, tag=tag))
+            msgs.append(dict(slot=self.send_base + o, lands=[b + o for b in self.land_bases], bell=self.bell[tag],
+                             ringst=self.ringst.data_ptr() + 16 * TAGS.index(tag), dst=o, src=self.src_off0 + o,
+                             tag=tag))
 
-        def finish(out):
-            self.g_exchange(T, out[:, :self.H2], out, lo, plo)
-        return {"half": (mine, mine), "me": me, "msg": msgs, "ring_k": RING, "seq_ptr": self.seq_ptr, "status": self.status_d,
-                "timeout_ns": TIMEOUT_NS, "finish": finish}
+        def finish_n(out):
+            self.g_exchange(T, out[:, :w_me], out, lo)
+        return {"n_ranks": self.n_ranks, "me": self.me, "mine": mine, "ranges": list(self.ranges), "msg": msgs,
+                "ring_k": RING, "seq_ptr": self.seq_ptr, "status": self.status_d, "timeout_ns": TIMEOUT_NS,
+                "finish": finish_n}
 
     # the drafter's head (K31_LS_VSPLIT_DRAFT): launched into its captured graph, so one slot: the next message is written
     # a whole forward later, which this station ends only with the peer, after the peer has read this one
@@ -486,24 +870,33 @@ class CudaWire:
         off = self.off[TAG_D][0]
         return self.send_t[off:off + T * H2 * 2].view(torch.bfloat16).view(T, H2)
 
-    def d_exchange(self, T, mine, out, lo, plo) -> None:
+    def d_exchange(self, T, mine, out, lo, plo=None) -> None:
         H2 = mine.shape[1]
         n = T * H2 * 2
         if n + 16 > self.cap[TAG_D]:
             raise RuntimeError(f"K31_LS_VSPLIT_DRAFT: {T} rows of the drafter's head (slot {self.cap[TAG_D]} B)")
         off = self.off[TAG_D][0]
         rc = self._ring(TAG_D, off, n)
-        rc |= self._gather(TAG_D, off, out, T, H2 * 2, 1 if lo < plo else 0, self.ok_d)
+        if self.n_ranks == 2:
+            rc |= self._gather(TAG_D, off, out, T, H2 * 2, 1 if lo < plo else 0, self.ok_d)
+        else:
+            rc |= self._gather_n(TAG_D, off, out, T, self.ok_d)
         if rc:
             raise RuntimeError(f"K31_LS_VSPLIT_DRAFT: the drafter's logits exchange failed to launch ({rc})")
 
-    # the drafter's candidates (draftcand.py): this station's written into the send slot, both stations' read from the two
+    # the drafter's candidates (draftcand.py): this station's written into the send slot, all stations' read from the
     # slots in place; the drafter's head's tag and slot
     def c_slots(self, n: int) -> tuple:
         if n + 16 > self.cap[TAG_D]:
             raise RuntimeError(f"K31_DRAFT_CAND: a message of {n} B (slot {self.cap[TAG_D]} B)")
         off = self.off[TAG_D][0]
         return self.send_base + off, self.land_base + off
+
+    def c_slots_n(self, max_n: int) -> tuple:
+        if max_n + 16 > self.cap[TAG_D]:
+            raise RuntimeError(f"K31_DRAFT_CAND: a message of {max_n} B (slot {self.cap[TAG_D]} B)")
+        off = self.off[TAG_D][0]
+        return self.send_base + off, [b + off for b in self.land_bases]
 
     def c_exchange(self, n: int) -> None:
         off = self.off[TAG_D][0]
@@ -513,21 +906,38 @@ class CudaWire:
         if rc:
             raise RuntimeError(f"K31_DRAFT_CAND: the candidates' exchange failed to launch ({rc})")
 
+    def c_exchange_n(self, my_bytes: int, peer_bytes: list) -> None:
+        off = self.off[TAG_D][0]
+        rc = self._ring(TAG_D, off, my_bytes)
+        wait = self.mod.wait_fast_n if TAG_D in RING_TAGS else self.mod.wait_n
+        pbytes = [my_bytes] * self.n_peers if self.loop else list(peer_bytes)
+        rc |= wait([b + off for b in self.land_bases], pbytes, TAG_D, self.seq_ptr, TIMEOUT_NS, self.status_d,
+                   self.ok_d.data_ptr())
+        if rc:
+            raise RuntimeError(f"K31_DRAFT_CAND: the N-way candidates' exchange failed to launch ({rc})")
+
     # an MLP's sum (K31_LS_MLP0, K31_LS_DRAFT_MLP): launched into a captured graph, one message a forward and tag, one slot
     def m_slot(self, T, H, device, tag=TAG_M):
         off = self.off[tag][0]
         return self.send_t[off:off + T * H * 2].view(torch.bfloat16).view(T, H)
 
     def m_exchange(self, T, mine, out, tag=TAG_M) -> None:
-        """out [T, H] = this station's rows (in the send slot) + the peer's."""
+        """out [T, H] = canonical 0..N-1 sum of all stations' rows."""
         n = T * mine.shape[1] * 2
         if n + 16 > self.cap[tag]:
             raise RuntimeError(f"K31_LS_MLP0: {T} rows (slot {self.cap[tag]} B)")
         off = self.off[tag][0]
         rc = self._ring(tag, off, n)
-        wait = self.mod.wait_fast if tag in RING_TAGS else self.mod.wait
-        rc |= wait(self.land_base + off, n, tag, self.seq_ptr, TIMEOUT_NS, self.status_d, self.ok_m.data_ptr())
-        rc |= self.mod.add(self.send_base + off, self.land_base + off, out.data_ptr(), n, self.ok_m.data_ptr())
+        if self.n_ranks == 2:
+            wait = self.mod.wait_fast if tag in RING_TAGS else self.mod.wait
+            rc |= wait(self.land_base + off, n, tag, self.seq_ptr, TIMEOUT_NS, self.status_d, self.ok_m.data_ptr())
+            rc |= self.mod.add(self.send_base + off, self.land_base + off, out.data_ptr(), n, self.ok_m.data_ptr())
+        else:
+            peers = [b + off for b in self.land_bases]
+            wait = self.mod.wait_fast_n if tag in RING_TAGS else self.mod.wait_n
+            rc |= wait(peers, [n] * self.n_peers, tag, self.seq_ptr, TIMEOUT_NS, self.status_d, self.ok_m.data_ptr())
+            rc |= self.mod.add_n(self.send_base + off, peers, out.data_ptr(), n, self.n_ranks, self.me,
+                                 self.ok_m.data_ptr())
         if rc:
             raise RuntimeError(f"K31_LS_MLP0: the exchange failed to launch ({rc})")
 
@@ -545,10 +955,15 @@ class CudaWire:
                              tag=tag, f32=1)
 
     def l_sum(self, T, H, out, tag) -> None:
-        """out [T, H] BF16 = this station's rows + the peer's, once they are there."""
+        """out [T, H] BF16 = canonical 0..N-1 sum of all stations' FP32 rows, once they are there."""
         off = self.off[tag][0]
-        rc = self.mod.sum32(self.send_base + off, self.land_base + off, out.data_ptr(), T * H, tag, self.seq_ptr, TIMEOUT_NS,
-                            self.status_d)
+        if self.n_ranks == 2:
+            rc = self.mod.sum32(self.send_base + off, self.land_base + off, out.data_ptr(), T * H, tag, self.seq_ptr,
+                                TIMEOUT_NS, self.status_d)
+        else:
+            peers = [b + off for b in self.land_bases]
+            rc = self.mod.sum32_n(self.send_base + off, peers, out.data_ptr(), T * H, tag, self.seq_ptr, TIMEOUT_NS,
+                                  self.status_d, self.n_ranks, self.me)
         if rc:
             raise RuntimeError(f"K31_LS_DRAFT_MLP: the sum's kernel failed to launch ({rc})")
 
@@ -660,8 +1075,10 @@ class VSplit:
     """This station's half of the head and the two paths. `runner`: vLLM's GPU model runner (V2), or None in tests
     (then the head weight and the wire are given)."""
 
-    def __init__(self, ls, runner=None, weight=None, wire=None, norm=None, me=None, rows=ROWS, log=_LOG, i8=None):
+    def __init__(self, ls, runner=None, weight=None, wire=None, norm=None, me=None, rows=ROWS, log=_LOG, i8=None,
+                 n_ranks=None):
         self.ls, self.log, self.rows = ls, log, rows
+        self.n_ranks = int(getattr(ls, "n_ranks", 2) if n_ranks is None else n_ranks)
         self.me = ls.me if me is None else me
         install()
         self.lm = None
@@ -684,15 +1101,21 @@ class VSplit:
         if weight.dtype != torch.bfloat16 or weight.dim() != 2:
             raise RuntimeError(f"K31_LS_VSPLIT: the head is {weight.dtype} {tuple(weight.shape)}, not BF16")
         self.V = V = weight.shape[0]
-        if V % (2 * STATS_BLOCK) or V % (2 * RESAMPLE_BLOCK):
+        if self.n_ranks == 2 and (V % (2 * STATS_BLOCK) or V % (2 * RESAMPLE_BLOCK)):
             raise RuntimeError(f"K31_LS_VSPLIT: a vocabulary of {V} does not split on 8,192-token blocks")
-        self.H2 = H2 = V // 2
-        self.lo, self.plo = (0, H2) if self.me == 0 else (H2, 0)
-        self.hi = self.lo + H2
-        self.Wh = weight[self.lo:self.hi]                  # a view: this station's half of the head (hbmfree.py: None)
+        try:
+            self.ranges = [vocab_range(r, self.n_ranks, V) for r in range(self.n_ranks)]
+        except ValueError as ex:
+            raise RuntimeError(f"K31_LS_VSPLIT: {ex}") from ex
+        self.lo, self.hi = self.ranges[self.me]
+        self.w = self.hi - self.lo
+        self.max_w = max_vocab_shard(self.n_ranks, V)
+        self.H2 = self.w
+        self.plo = self.ranges[1 - self.me][0] if self.n_ranks == 2 else self.ranges[0 if self.me else 1][0]
+        self.Wh = weight[self.lo:self.hi]                  # a view: this station's shard of the head (hbmfree.py: None)
         self.i8 = None if i8 is None else i8.part(self.lo, self.hi)   # (K31_HEAD_W8: of the int8 copy, a w8i.I8W)
-        self.i8d = None                                    # the drafter's half (bind_draft)
-        self.wire = wire if wire is not None else CudaWire.connect(ls, rows, H2, weight.device)
+        self.i8d = None                                    # the drafter's shard (bind_draft)
+        self.wire = wire if wire is not None else CudaWire.connect(ls, rows, self.max_w, weight.device, V=V)
         self.step = None                                   # "G" / "S" while this station samples a split step
         self.lazy = False                                  # ... whose logits stay in the wire's slots (verify1.py)
         self.ctx = None
@@ -703,9 +1126,9 @@ class VSplit:
         if runner is not None:
             self.bind(runner)
         if isinstance(self.wire, CudaWire):
-            log(f"K31_LS_VSPLIT: the head by vocabulary halves{' in int8' if self.i8 is not None else ''}, this station "
-                f"[{self.lo}, {self.hi}) of {V}; mode {MODE}; "
-                f"rows {MIN_ROWS}-{rows}; own queue pair on {DEVNAME}, proxy on core {self.wire.core} "
+            log(f"K31_LS_VSPLIT: the head across {self.n_ranks} ranks{' in int8' if self.i8 is not None else ''}, "
+                f"this station [{self.lo}, {self.hi}) ({self.w} tokens) of {V}; mode {MODE}; "
+                f"rows {MIN_ROWS}-{rows}; proxy on core {self.wire.core} "
                 f"({self.wire.moved} threads moved off it), connected in {self.wire.connect_s:.1f} s; slots: "
                 f"{self.wire.region / 2**20:.1f} MiB per side")
             threading.Thread(target=self._monitor, name="k31-vsplit-monitor", daemon=True).start()
@@ -789,19 +1212,29 @@ class VSplit:
         if name == "_compute_local_logits_stats_kernel":
             N, nblk = grid
             assert kw.get("BLOCK_SIZE") == STATS_BLOCK and nblk * STATS_BLOCK == self.V == self.ctx["V"], (grid, kw)
-            b0, pb0, nb = self.lo // STATS_BLOCK, self.plo // STATS_BLOCK, self.H2 // STATS_BLOCK
-            parts = [(a[0], b0, pb0, nb), (a[2], b0, pb0, nb), (a[4], b0, pb0, nb)]
-            self.wire.s_exchange(TAG_S1, parts, N, (a[10], self.ctx["draft"]), self.lo, self.hi)
+            if self.n_ranks == 2:
+                b0, pb0, nb = self.lo // STATS_BLOCK, self.plo // STATS_BLOCK, self.H2 // STATS_BLOCK
+                parts = [(a[0], b0, pb0, nb), (a[2], b0, pb0, nb), (a[4], b0, pb0, nb)]
+                self.wire.s_exchange(TAG_S1, parts, N, (a[10], self.ctx["draft"]), self.lo, self.hi)
+            else:
+                self.wire.s_exchange_n(TAG_S1, [a[0], a[2], a[4]], STATS_BLOCK, N,
+                                       (a[10], self.ctx["draft"]), self.ranges)
         elif name == "_compute_local_residual_mass_kernel":
             N, nblk = grid
             assert kw.get("BLOCK_SIZE") == STATS_BLOCK and nblk * STATS_BLOCK == self.V, (grid, kw)
-            b0, pb0, nb = self.lo // STATS_BLOCK, self.plo // STATS_BLOCK, self.H2 // STATS_BLOCK
-            self.wire.s_exchange(TAG_S1B, [(a[0], b0, pb0, nb)], N, None, self.lo, self.hi)
+            if self.n_ranks == 2:
+                b0, pb0, nb = self.lo // STATS_BLOCK, self.plo // STATS_BLOCK, self.H2 // STATS_BLOCK
+                self.wire.s_exchange(TAG_S1B, [(a[0], b0, pb0, nb)], N, None, self.lo, self.hi)
+            else:
+                self.wire.s_exchange_n(TAG_S1B, [a[0]], STATS_BLOCK, N, None, self.ranges)
         elif name == "_resample_kernel":
             R, nblk = grid
             assert kw.get("BLOCK_SIZE") == RESAMPLE_BLOCK and nblk * RESAMPLE_BLOCK == self.V, (grid, kw)
-            b0, pb0, nb = self.lo // RESAMPLE_BLOCK, self.plo // RESAMPLE_BLOCK, self.H2 // RESAMPLE_BLOCK
-            self.wire.s_exchange(TAG_S2, [(a[0], b0, pb0, nb), (a[2], b0, pb0, nb)], R, None, self.lo, self.hi)
+            if self.n_ranks == 2:
+                b0, pb0, nb = self.lo // RESAMPLE_BLOCK, self.plo // RESAMPLE_BLOCK, self.H2 // RESAMPLE_BLOCK
+                self.wire.s_exchange(TAG_S2, [(a[0], b0, pb0, nb), (a[2], b0, pb0, nb)], R, None, self.lo, self.hi)
+            else:
+                self.wire.s_exchange_n(TAG_S2, [a[0], a[2]], RESAMPLE_BLOCK, R, None, self.ranges)
 
     # --- which path a step takes (replicated state only: both stations decide alike)
     def mode_for(self, runner, input_batch, grammar_output):

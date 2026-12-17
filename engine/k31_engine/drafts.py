@@ -16,6 +16,20 @@ import sys
 from . import flags
 
 ON = bool(os.environ.get("K31_DRAFTS_BY", "").strip())
+# K31_DRAFTS_PLAIN=n (the copy build, docs/copy-drafts.md): with one conversation decoding, a request whose prompt holds no
+# tool result (toolmark.py) drafts at most n (today's 4) while the table's count (7: DSpark's trained block, 8-row steps)
+# serves agent requests, decided from the prompt's tokens, alike on both stations. Unset: the table alone.
+PLAIN = int(os.environ.get("K31_DRAFTS_PLAIN", "0") or 0)
+# K31_DRAFTS_SEG=1 (the copy build's segment rows): an agent request, too, drafts at most PLAIN while it reasons (its answer
+# opened K3.1's think block and has not closed it), from the tokens the scheduler has. Under async scheduling those are two
+# steps behind the GPU's, but a reasoning block is long, so the late switch costs little (copyreplay/pop/poplag.py, policy
+# segX2). Both are runtime flags as well (flags.py: K31_DRAFTS_PLAIN=0 lifts the cap, for the 8-row closeness check); the
+# drafter's one-conversation graphs for PLAIN drafts exist only for the start-up's value (draftfew.py).
+SEG = os.environ.get("K31_DRAFTS_SEG", "0") not in ("", "0")
+THINK_OPEN = (163587, 39964, 163589)                 # K3.1's <|open|>think<|sep|> (the generation prompt's last tokens)
+THINK_CLOSE = (163588, 39964, 163589)                # <|close|>think<|sep|>
+_AGENT: dict = {}                    # request id -> whether its prompt holds a tool result
+_REASON: dict = {}                   # request id -> [output tokens read, whether its answer is inside the think block]
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 _S: dict = {"text": None, "table": None}
 
@@ -51,13 +65,76 @@ def skipped(r) -> bool:
         return False
 
 
+def agent(r) -> bool:
+    """Whether a request's prompt holds a tool result (cached by its id)."""
+    rid = getattr(r, "request_id", None)
+    v = _AGENT.get(rid)
+    if v is None:
+        from .toolmark import has_tool_result
+        v = _AGENT[rid] = has_tool_result(getattr(r, "prompt_token_ids", None))
+        if len(_AGENT) > 4096:
+            _AGENT.clear()
+    return v
+
+
+def plain() -> int:
+    """K31_DRAFTS_PLAIN now (the runtime flag, else the start-up's)."""
+    return flags.num("K31_DRAFTS_PLAIN", PLAIN)
+
+
+def seg() -> bool:
+    """K31_DRAFTS_SEG now."""
+    return flags.get("K31_DRAFTS_SEG", "1" if SEG else "0") not in ("", "0")
+
+
+def reasoning(r) -> bool:
+    """Whether a request's answer is inside K3.1's think block, by the tokens the scheduler has: its prompt ends with the
+    block's opening (the generation prompt with thinking on) and no closing came since (the last of the two markers seen
+    decides). Kept on the request (else by its id); each call reads only the tokens that came since the last one."""
+    st = getattr(r, "_k31_reason", None)
+    if st is None:
+        rid = getattr(r, "request_id", None)
+        st = _REASON.get(rid)
+        if st is None:
+            p = getattr(r, "prompt_token_ids", None)
+            st = [0, p is not None and len(p) >= 3 and tuple(p[-3:]) == THINK_OPEN]
+            try:
+                r._k31_reason = st
+            except AttributeError:
+                if len(_REASON) > 4096:
+                    _REASON.clear()
+                _REASON[rid] = st
+    out = getattr(r, "output_token_ids", None)
+    n = len(out) if out is not None else 0
+    if n > st[0]:
+        w = list(out[max(0, st[0] - 2):n])           # (a marker may begin in the tokens read last time)
+        for j in range(len(w) - 2):
+            m = (w[j], w[j + 1], w[j + 2])
+            if m == THINK_CLOSE:
+                st[1] = False
+            elif m == THINK_OPEN:
+                st[1] = True
+        st[0] = n
+    return st[1]
+
+
+def count_for(t: list, dec: list) -> int:
+    """The step's count for these decoding requests: the table's; with one request, at most PLAIN for one without a tool
+    result, and with SEG for one that is reasoning."""
+    k = count(t, len(dec))
+    p = plain()
+    if p and len(dec) == 1 and (not agent(dec[0]) or (seg() and reasoning(dec[0]))):
+        k = min(k, p)
+    return k
+
+
 def trim(running, t: list):
     """Every decoding request of `running` to one count of drafts; returns it (None: nothing decodes with drafts)."""
     dec = [r for r in running if not r.is_prefill_chunk and not skipped(r)]
     have = [len(r.spec_token_ids) for r in dec if len(r.spec_token_ids) > 0]
     if not have:
         return None
-    k = min(count(t, len(dec)), *have)
+    k = min(count_for(t, dec), *have)
     for r in dec:
         if len(r.spec_token_ids) > k:
             r.spec_token_ids = r.spec_token_ids[:k]
@@ -90,7 +167,14 @@ def patch(module) -> None:
             look = getattr(self, "dynamic_sd_lookup", None)
             if look is not None:                         # what vLLM takes for the steps' next drafts
                 most = self.num_spec_tokens
-                self.dynamic_sd_lookup = [0] + [min(most, count(t, n)) for n in range(1, len(look))]
+                look = [0] + [min(most, count(t, n)) for n in range(1, len(look))]
+                if plain() and len(look) > 1:            # (one conversation: its own count, K31_DRAFTS_PLAIN / _SEG)
+                    dec = [r for r in self.running if not r.is_prefill_chunk and not skipped(r)]
+                    if len(dec) == 1:
+                        look[1] = min(most, count_for(t, dec))
+                    elif not dec:                        # (a step of prompts alone: an answer's first drafts are PLAIN's,
+                        look[1] = min(most, plain())     #  so that no chat answer starts with an 8-row step)
+                self.dynamic_sd_lookup = look
             trim(self.running, t)
         return orig(self, *a, **kw)
     cls.schedule = schedule

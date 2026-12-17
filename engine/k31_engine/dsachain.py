@@ -328,9 +328,21 @@ def prepare(wrappers, shapes, dev, lut, log) -> None:
             f"{time.time() - t0:.1f} s")
 
 
+def _n_ranks() -> int:
+    """Active lockstep rank count (checks test stand-in _S['peer'], hook._LS[0], then lockstep.RANKS)."""
+    if _S["peer"] is not None:
+        return int(getattr(_S["peer"], "n_ranks", 2))
+    hook = sys.modules.get(__package__ + ".hook")
+    ls = getattr(hook, "_LS", [None])[0]
+    if ls is not None:
+        return int(getattr(ls, "n_ranks", 2))
+    from . import lockstep
+    return lockstep.RANKS
+
+
 def agreed(wrappers, log) -> bool:
-    """Under the lockstep: whether the other station prepared the same layers with the same settings (one exchange on
-    the control connection, whatever happened here: the other station waits for it)."""
+    """Under the lockstep: whether all stations prepared the same layers with the same settings (one exchange on
+    the control connection(s), whatever happened here: every peer waits for it)."""
     hook = sys.modules.get(__package__ + ".hook")
     ls = getattr(hook, "_LS", [None])[0]
     if ls is None:
@@ -338,7 +350,13 @@ def agreed(wrappers, log) -> bool:
     import zlib
     text = repr(([w.mla_attn.layer_name for w in wrappers], PARTS, GATE, BY_HEADS, MAXROWS, ATTN_SMS, SCORE_SMS))
     mine = b"dsac" + zlib.crc32(text.encode()).to_bytes(4, "little")
-    theirs = ls.lnk.swap(ls.sock, mine)
+    if getattr(ls, "n_ranks", 2) > 2:
+        all_theirs = ls._swap_all([mine] * ls.n_peers)
+        for p, theirs in enumerate(all_theirs):
+            if theirs[:4] != mine[:4]:
+                raise RuntimeError(f"K31_DSA_CHAIN: peer {p} sent {theirs!r} on the control connection")
+        return all(th == mine for th in all_theirs)
+    theirs = ls._swap(mine) if hasattr(ls, "_swap") else ls.lnk.swap(ls.sock, mine)
     if theirs[:4] != mine[:4]:
         raise RuntimeError(f"K31_DSA_CHAIN: the other station sent {theirs!r} on the control connection")
     return theirs == mine
@@ -368,11 +386,16 @@ def build(wrappers, shapes, dev, lut, not_for) -> list:
         raise RuntimeError("part R reads the query that part Q or U writes")
     if not chains:
         return chains
+    head_ranges = ()
+    if BY_HEADS:
+        from . import kdaheads
+        nr = _n_ranks()
+        head_ranges = tuple(kdaheads.head_range(r, nr) for r in range(nr))
     if "K" in PARTS:
         for c in chains:
             c.build_qkvk()
             if "W" in PARTS or "Y" in PARTS:
-                c.build_wide(((0, NH), (NH, NH)) if BY_HEADS and "W" in PARTS else ())
+                c.build_wide(head_ranges if BY_HEADS and "W" in PARTS else ())
     warm(chains[0], shapes)
     if "R" in PARTS:
         for c in chains:
@@ -381,9 +404,9 @@ def build(wrappers, shapes, dev, lut, not_for) -> list:
                     c.prepare_node(T, heads)
     if BY_HEADS:                                           # (allocations, outside a capture)
         for c in chains:
-            for h0 in (0, NH):
+            for h0, nh in head_ranges:
                 if c.g8 is not None:
-                    c.gate_rows(h0, NH)
+                    c.gate_rows(h0, nh)
     return chains
 
 
@@ -557,7 +580,11 @@ def run(w, x, imeta, mslot, c: Chain, m, dm, q: int):
     c8 = getattr(w.g_proj, "_k31_c8", None)                # (fp6.py's fp8c: its input's quantization at x already)
     g8 = c.g8                                              # (or g_proj in int8, whose blocks leave the SMs room)
     ls = peer_of(w, T) if use_q and use_r and (c8 is not None or g8 is not None) else None
-    h0, nh = (0, HEADS) if ls is None else (NH * ls.me, NH)              # the heads computed here
+    if ls is None:
+        h0, nh = 0, HEADS
+    else:
+        from . import kdaheads
+        h0, nh = kdaheads.head_range(ls.me, getattr(ls, "n_ranks", 2))       # the heads computed here
     keep = [x]                                             # every tensor two streams touch lives to the last join
 
     def fork(name, *after, main_=True):

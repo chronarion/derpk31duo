@@ -1082,9 +1082,8 @@ def _own_experts(layers) -> dict:
     """K31_BANK_OWN: {layer: this station's experts} from the lockstep's owner table (lockstep.py builds the same one)."""
     if not _LSK.on() or PROMOTE <= 0:
         raise RuntimeError("K31_BANK_OWN=1 needs the lockstep (K31_LS) and K31_PROMOTE > 0")
-    from .owner import Owners
-    own = Owners([int(k) for k in layers], _LSK.SPLIT)
-    me = own.owned(0 if _LSK.ROLE == "A" else 1)
+    own = _LSK.build_owners([int(k) for k in layers])
+    me = own.owned(_LSK.parse_rank(_LSK.ROLE, own.n_ranks))
     return {L: [int(e) for e in me[j].nonzero()[0]] for j, L in enumerate(own.layers)}
 
 
@@ -1111,9 +1110,13 @@ def _rowmap() -> dict:
                 nb = _layer_count(BAND_MAP_PATH, int(k), BAND_N) if BAND_N else 0   # K31_BAND_MAP
                 g = _layer_count(BANK_MAP_PATH, int(k), BANK)                       # K31_BANK_MAP
                 c0 = (h if (BANK_EXCL or PROMOTE <= 0) else 0) + nb
-                if BANK_EXCL and h + nb + g > len(v):
-                    raise RuntimeError(f"K31: layer {k}: {h} rows + {nb} band + {g} bank records exceed its {len(v)} "
-                                       f"ranked experts (K31_HBM_MAP / K31_BAND_MAP / K31_BANK_MAP)")
+                if BANK_EXCL:
+                    if mine is None and h + nb + g > len(v):
+                        raise RuntimeError(f"K31: layer {k}: {h} rows + {nb} band + {g} bank records exceed its {len(v)} "
+                                           f"ranked experts (K31_HBM_MAP / K31_BAND_MAP / K31_BANK_MAP)")
+                    if mine is not None and h + nb > len(v):
+                        raise RuntimeError(f"K31: layer {k}: {h} rows + {nb} band records exceed its {len(v)} "
+                                           f"ranked experts (K31_HBM_MAP / K31_BAND_MAP)")
                 _rowmap_cache[int(k)] = {"hbm": sorted(int(e) for e in v[:h]),
                                          "band": [int(e) for e in v[h:h + nb]],
                                          "bank": sorted(int(e) for e in v[c0:c0 + g]) if mine is None else mine[int(k)]}
@@ -2850,6 +2853,9 @@ def _patch_runner(module) -> None:
         if os.environ.get("K31_DRAFT_FEW", "0") not in ("", "0"):   # docs/between-many.md (around every other wrapper of
             from . import draftfew                          # the step's sampling and drafting)
             draftfew.bind(self)
+        if os.environ.get("K31_COPY", "0") not in ("", "0"):      # docs/copy-drafts.md: copy drafts (the drafter's propose,
+            from . import copydraft                         # wrapped last: the copies replace its drafts)
+            copydraft.bind(self)
         if os.environ.get("K31_CRUMBS", "0") == "1":        # which kernel the GPU was at when a step failed
             from . import crumbs
             crumbs.bind(self)
@@ -2963,21 +2969,20 @@ def _patch_runner(module) -> None:
                 raise RuntimeError("K31_RES_PLAN needs K31_LS (both stations plan; K31_RES_PLAN_SOLO=1: a one-station "
                                    "test of the plan's engine path)")
             from . import unitk as _uk
-            from .owner import Owners
             if not _uk.SCORE_INT or os.environ.get("K31_ACCEPTED", "0") != "1" or DEFER or \
                     (NOPREP and not (_nop().UNITK or _nop().FRONT)):
                 raise RuntimeError("K31_RES_PLAN needs K31_SCORE_INT=1 and K31_ACCEPTED=1, not K31_DEFER, nor "
                                    "K31_MEGAMOE_NOPREP without K31_NOPREP_FRONT or K31_NOPREP_UNITK")
             # K31_RES_PLAN_SOLO=1 (test only): this station is universe A of a local owner table (split K31_LS_SPLIT,
-            # default 0.5) and serves every pick itself; it realizes A's plan and only plans B's, as a lockstep station
-            # would (B's experts are never promoted here: their picks take the band, the bank or the mean). Its rank
-            # file must list A's experts first in the shared order (rank-pass1-own-A.json)
-            own = Owners(sorted(LAYERS), float(os.environ.get("K31_LS_SPLIT", "0.5") or 0.5))
+            # K31_LS_RANKS) and serves every pick itself; it realizes A's plan and only plans the peers', as a lockstep
+            # station would (peers' experts are never promoted here: their picks take the band, the bank or the mean).
+            # Its rank file must list A's experts first in the shared order (rank-pass1-own-A.json)
+            own = _LSK.build_owners(sorted(LAYERS))
             import numpy as _np
             _RES[0].skip = _np.ascontiguousarray(own.table != 0)
             _RES[0].bind_plan(own, 0, own.checksum())
-            _LOG(f"K31_RES_PLAN_SOLO: a one-station test of the plan (universe A of owner table {own.checksum():016x}; "
-                 f"B's {int(_RES[0].skip.sum())} experts planned, never promoted here)")
+            _LOG(f"K31_RES_PLAN_SOLO: a one-station test of the plan (universe A of {own.n_ranks}-rank owner table "
+                 f"{own.checksum():016x}; peers' {int(_RES[0].skip.sum())} experts planned, never promoted here)")
         if MEM_PEAK:                             # K31_MEM_PEAK: per-step memory peaks of prompt chunks (mempeak.py)
             from . import mempeak
             mempeak.install(self.model)
@@ -3206,6 +3211,10 @@ def _patch_kda(module) -> None:
         kdacore.patch(module, kh)
     elif _LSK.KDA_HEADS:
         raise RuntimeError("K31_LS_KDA_HEADS=1 needs K31_KDA_CORE=1")
+    if kdacore.ON or os.environ.get("K31_COMMIT_CUDA", "0") == "1":
+        from . import kdarows       # K31_KDA_ROWS (default 1): the core's and the commit's variant by the step's rows
+        kdarows.patch(sys.modules.get("vllm.models.kimi_k3.nvidia.kda_metadata")
+                      or importlib.import_module("vllm.models.kimi_k3.nvidia.kda_metadata"))
     from . import prows             # K31_PROMPT_ROWS_SPLIT: a split prompt piece's KDA layers (outermost forward)
     prows.patch_kda(module)
 

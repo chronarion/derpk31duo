@@ -120,9 +120,12 @@ def _capture(spec, orig) -> None:
     gset = _graph_set()
     for count, few in _S["few"].items():
         m = type(base)(spec.vllm_config, spec.device, base.cudagraph_mode, decode_query_len=count)
-        # (one conversation always asks for all the drafts, but for a step or two after another has ended)
+        # (one conversation always asks for all the drafts, but for a step or two after another has ended; with
+        #  K31_DRAFTS_PLAIN, one conversation without a tool result asks for that many: its graphs are kept)
+        from . import drafts as _drafts
+        one = bool(_drafts.PLAIN) and count == _drafts.PLAIN
         for mode, descs in m._capture_descs.items():
-            m._capture_descs[mode] = [d for d in descs if d.num_reqs is None or d.num_reqs > 1]
+            m._capture_descs[mode] = [d for d in descs if d.num_reqs is None or d.num_reqs > 1 or one]
         ok = {d for descs in m._capture_descs.values() for d in descs}
         for key, descs in m._candidates.items():
             m._candidates[key] = [d for d in descs if d in ok]

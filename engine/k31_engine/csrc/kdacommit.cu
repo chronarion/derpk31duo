@@ -292,17 +292,19 @@ using namespace kdacommit;
 extern "C" {
 
 int kdacommit_args_size(void) { return (int)sizeof(Args); }
-int kdacommit_smem(int q) { return (int)(q <= 5 ? sizeof(Sm<5>) : sizeof(Sm<6>)); }
+int kdacommit_smem(int q) { return (int)(q <= 5 ? sizeof(Sm<5>) : q <= 6 ? sizeof(Sm<6>) : sizeof(Sm<8>)); }
 
-// at most q tokens per request (q <= 6: the shared memory's room), on `blocks` SMs
+// at most q tokens per request (q <= 8: the shared memory's room, 229,468 bytes at 8 of the 232,448 a block may take),
+// on `blocks` SMs. q = 7 and 8: the copy drafts' 8-row steps (docs/copy-drafts.md)
 int kdacommit_launch(void *stream, const void *args, int blocks, int q) {
   const Args *a = (const Args *)args;
-  if (blocks < 1 || q < 1 || q > 6 || a->reqs < 1 || a->reqs > MAXR || a->nh < 1 || a->h0 < 0 ||
+  if (blocks < 1 || q < 1 || q > 8 || a->reqs < 1 || a->reqs > MAXR || a->nh < 1 || a->h0 < 0 ||
       a->h0 + a->nh > a->heads || a->layers < 1)
     return 1;                                        // cudaErrorInvalidValue
   const int tiles = a->reqs * a->layers * a->nh;
   const int n = blocks < tiles ? blocks : tiles;
-  return q <= 5 ? launch<5>((cudaStream_t)stream, a, n) : launch<6>((cudaStream_t)stream, a, n);
+  return q <= 5 ? launch<5>((cudaStream_t)stream, a, n) : q <= 6 ? launch<6>((cudaStream_t)stream, a, n)
+                : launch<8>((cudaStream_t)stream, a, n);
 }
 
 }  // extern "C"

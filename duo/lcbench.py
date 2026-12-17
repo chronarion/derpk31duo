@@ -64,17 +64,17 @@ def long_text(chars: int, rng):
 
 def metrics(url: str) -> dict:
     """The engine's counters this bench reads (sums over labels), and how often each draft was right ("pos0", ...)."""
-    got = {"drafts": 0.0, "accepted": 0.0, "generated": 0.0}
+    got = {"drafts": 0.0, "accepted": 0.0, "generated": 0.0, "draft_tokens": 0.0}
     if not url:
         return got
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/metrics", timeout=20) as r:
             for line in r.read().decode(errors="replace").splitlines():
-                m = re.match(r"vllm:(spec_decode_num_drafts|spec_decode_num_accepted_tokens|generation_tokens)_total"
-                             r"(?:\{[^}]*\})?\s+([0-9.eE+-]+)", line)
+                m = re.match(r"vllm:(spec_decode_num_drafts|spec_decode_num_draft_tokens|spec_decode_num_accepted_tokens|"
+                             r"generation_tokens)_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)", line)
                 if m:
                     k = {"spec_decode_num_drafts": "drafts", "spec_decode_num_accepted_tokens": "accepted",
-                         "generation_tokens": "generated"}[m.group(1)]
+                         "generation_tokens": "generated", "spec_decode_num_draft_tokens": "draft_tokens"}[m.group(1)]
                     got[k] += float(m.group(2))
                 m = re.match(r'vllm:spec_decode_num_accepted_tokens_per_pos_total\{[^}]*position="(\d+)"[^}]*\}\s+([0-9.eE+-]+)',
                              line)

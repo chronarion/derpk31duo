@@ -64,7 +64,9 @@ def decode_rows(T: int) -> int:
     """The row count of the in_proj call that a decode call of T rows will make (kdaheads.send)."""
     from . import kdaheads
     ls = kdaheads.lockstep_live() if kdaheads.ON else None
-    return T if ls is None else mxfp4dg.heads_rows(T, ls.me) or T
+    if ls is None or getattr(ls, "n_ranks", 2) > 2:
+        return T
+    return mxfp4dg.heads_rows(T, ls.me) or T
 
 
 def warm(model) -> None:

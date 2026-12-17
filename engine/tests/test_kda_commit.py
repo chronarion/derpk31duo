@@ -1,6 +1,6 @@
 """K31_COMMIT_CUDA's kernel (csrc/kdacommit.cu, docs/kda-commit.md) on the GB300 at Kimi K3.1's shapes (69 KDA layers x 96
 heads x 128 x 128 FP32 states) against vLLM's commit (the plan, the compaction and the fold in Triton). No model.
-   engine/tests/run_unit.sh kdacommit test_kda_commit.py      (under 2 minutes; ~6 GB of HBM)
+   engine/tests/run_unit.sh kdacommit test_kda_commit.py      (under 2 minutes; ~6 GB of HBM; KDA_Q=8: 8-row blocks)
   states  one request keeping 1 .. 5 tokens in place; three requests (3, 0 and 5); one that crosses a block boundary
           (kept tokens on both sides, all of them before it, one before it): every state against vLLM's, as a share of
           the state's largest value, and the convolution states bit for bit; no other slot touched
@@ -8,6 +8,8 @@ heads x 128 x 128 FP32 states) against vLLM's commit (the plan, the compaction a
   bits    the same commit twice: the same bits; in a CUDA graph too
   times   us, median of 30, alone on the GPU: vLLM's compaction + fold, ours on 96 and 48 heads, on 152 / 76 blocks;
           and beside a stand-in drafter (K31_I8 GEMVs) as the engine's side stream runs it
+  rows    (KDA_Q above 5; K31_KDA_ROWS, kdarows.py) records of KDA_Q rows, a step of 5 rows or fewer keeping 1 .. 5
+          tokens: the 5-row variant against vLLM's commit and bit for bit the KDA_Q-row one's; their times
 Output: PASS / FAIL lines, KDACOMMIT lines, "KDA COMMIT: ALL PASS" or "FAILED"."""
 import os
 import statistics
@@ -22,7 +24,8 @@ from vllm.models.kimi_k3.nvidia.ops import recoverssm as R  # noqa: E402
 from k31_engine import kdacommit  # noqa: E402
 
 dev = torch.device("cuda")
-L, H, K, Q, SLOTS, REQS = int(os.environ.get("LAYERS", "69")), 96, 128, 5, 5, 4
+L, H, K, SLOTS, REQS = int(os.environ.get("LAYERS", "69")), 96, 128, 5, 4
+Q = int(os.environ.get("KDA_Q", "5"))       # rows of a verify block (8: the copy drafts' 8-row steps, the Q=8 kernel)
 DIM = H * K
 gen = torch.Generator(device=dev).manual_seed(77)
 fails = []
@@ -183,6 +186,15 @@ def stock():
 
 print(f"KDACOMMIT times, us: vLLM's commit (plan + compaction + fold) {us(stock):.1f}; ours " + ", ".join(
     f"{h} heads on {b} blocks {us(lambda: ours(h, b)):.1f}" for h in (96, 48) for b in (152, 114, 76)), flush=True)
+if Q > 5:                                    # K31_KDA_ROWS: a step of 5 rows or fewer folds with the 5-row variant
+    from k31_engine import kdarows
+
+    def ours_rows(heads, rows):
+        st.blocks = 152
+        kdacommit.launch(st, slots1, 1, 0, heads, rows)
+    print(f"KDACOMMIT rows: records of {Q} rows, a request keeping 3 tokens, 152 blocks, us: " + "; ".join(
+        f"{h} heads: the 5-row variant {us(lambda: ours_rows(h, 5)):.1f}, the {Q}-row {us(lambda: ours_rows(h, None)):.1f}"
+        for h in (48, 96)), flush=True)
 try:
     from k31_engine import w8i
     shapes = [(8192, 7168), (7168, 6144), (28672, 7168), (7168, 14336)] * 5
@@ -214,5 +226,31 @@ try:
           f"{us(beside(lambda: ours(48, 152))):.1f}", flush=True)
 except Exception as ex:                                     # noqa: BLE001
     print(f"KDACOMMIT beside the GEMVs: not measured ({type(ex).__name__}: {ex})", flush=True)
+if Q > 5:                                    # K31_KDA_ROWS: the 5-row variant's folds against vLLM's and the Q-row one's
+    for n in range(1, 6):
+        kw = dict(keep=[n], src=[1])
+        restore()
+        commit(False, **kw)
+        ref = snapshot()
+        restore()
+        commit(True, **kw)                   # (no bound: the Q-row variant)
+        full = snapshot()
+        restore()
+        kdarows._S["commit"] = 5
+        try:
+            commit(True, **kw)
+        finally:
+            kdarows._S["commit"] = None
+        got = snapshot()
+        worst = max(float((s0 - s1).abs().max() / s0.abs().max()) for (_, s0), (_, s1) in zip(ref, got))
+        same_c = all(torch.equal(c0.view(torch.int16), c1.view(torch.int16)) for (c0, _), (c1, _) in zip(ref, got))
+        bits = all(torch.equal(x[0].view(torch.int16), y[0].view(torch.int16)) and torch.equal(x[1].view(torch.int32),
+                                                                                            y[1].view(torch.int32))
+                   for x, y in zip(full, got))
+        check(f"rows: {n} kept in records of {Q}, the 5-row variant", worst < 1e-6 and same_c and bits,
+              f"(against vLLM's: largest difference {worst:.1e}, convolution states {'bit-equal' if same_c else 'DIFFER'}; "
+              f"against the {Q}-row variant: {'bit for bit' if bits else 'APART'})")
+        del ref, full, got
+    restore()
 print("KDA COMMIT: " + ("ALL PASS" if not fails else f"FAILED: {fails}"), flush=True)
 sys.exit(1 if fails else 0)

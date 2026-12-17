@@ -33,6 +33,11 @@ between steps):
   K31_PROMPT_SPEC=1         (rounds without K31_PROMPT_AHEAD only; off by default) the scratch as a pool with copies
                             ahead of the plan: while a layer's dense phase runs, the next layer's first lane records
                             cross the link (class Pool). Same rows, same MegaMoE calls: bit-identical output
+  K31_PROMPT_SPEC_EARLY=1   (with K31_PROMPT_SPEC; off by default) the pool's copies go into the slots whose last
+                            expand (or copy) came first, and the copies ahead of a layer's plan are issued in groups by
+                            that expand, so the next layer's first records start crossing as soon as their own slots
+                            are free (after this layer's first expand, or at once into slots this layer does not use)
+                            instead of after this layer's last expand. Same rows, same MegaMoE calls
 HBM: BUFS x floor(share x 128 + 1/2) records of 9.29 MB (share 0.25: 297 MB per buffer), allocated at the first chunk
 that uses the lane. A change of the share, LANES or BUFS rebuilds the lane (after a device sync); switching the lane
 off (share 0) frees it (prompt_path.forward_prompt calls release()).
@@ -596,8 +601,12 @@ class Pool:
         self.base = lane.scratch.data_ptr()          # slot p at base + p x R: the [bufs, cap, R] scratch is one block
         self.ready = [None] * self.N
         self.reader = [None] * self.N
+        self.useq = [0] * self.N                     # (K31_PROMPT_SPEC_EARLY) when the slot's last event was recorded
+        self.seq = 0                                 # events recorded so far (copies and expands)
+        self.seq0 = 0                                # ... when the current layer's rounds began
         self.live = set()
         self.spec = None
+        self.pre = None                              # (K31_RES_PROMPT_BESIDE: the order speculate() made, for order())
         self.last = {}                               # layer idx -> the bank slots its last plan staged, in order
         self.n = {"layers": 0, "lane": 0, "ahead": 0, "used": 0, "stale": 0}
         self.logged = 0
@@ -606,15 +615,17 @@ class Pool:
         self.lo = None
         self.NL, self.RL, self.lo_base, self.lo_epoch = 0, 0, 0, 0
         self.lo_ready, self.lo_reader, self.lo_live = [], [], set()
+        self.lo_useq = []
         self.lo_failed = None
 
     # -- copies
-    def _copy_into(self, base: int, rec: int, ready: list, reader: list, src: int, pairs: list) -> None:
+    def _copy_into(self, base: int, rec: int, ready: list, reader: list, src: int, pairs: list, useq: list = None) -> None:
         """Copies of (scratch slot, source slot) pairs, in order, split between the copy streams as the lane splits a
         unit; one cudaMemcpyAsync per run of consecutive scratch slots and source slots (record `rec` bytes: slot k at
         base + k x rec, source slot s at src + s x rec). Each stream first waits for the events of the slots it writes:
         the expand that last read them, a copy still filling them."""
         lane = self.lane
+        self.seq += 1
         for s, (a, e) in zip(lane.streams, parts(len(pairs), lane.lanes)):
             if a == e:
                 continue
@@ -632,15 +643,38 @@ class Pool:
                 ev.record(s)
             for p, _ in part:
                 ready[p] = ev
+                if useq is not None:
+                    useq[p] = self.seq
 
     def _copy(self, src: int, pairs: list) -> None:
         """(pool slot, bank slot) pairs: the hi2 records from the layer's bank (src) into the pool."""
-        self._copy_into(self.base, self.R, self.ready, self.reader, src, pairs)
+        self._copy_into(self.base, self.R, self.ready, self.reader, src, pairs, self.useq)
         self.lane.n_records += len(pairs)
 
     def _copy_lo(self, src: int, pairs: list) -> None:
         """(lo2 slot, shelf slot) pairs: the lo2 records from the layer's shelf (src) into the lo2 scratch."""
-        self._copy_into(self.lo_base, self.RL, self.lo_ready, self.lo_reader, src, pairs)
+        self._copy_into(self.lo_base, self.RL, self.lo_ready, self.lo_reader, src, pairs, self.lo_useq)
+
+    def _free(self, n_slots: int, live: set, useq: list, n: int) -> list:
+        """n slots that no unexpanded unit names: the lowest first, or (K31_PROMPT_SPEC_EARLY) those whose last copy or
+        expand was recorded first."""
+        free = [p for p in range(n_slots) if p not in live]
+        if flags.on("K31_PROMPT_SPEC_EARLY"):
+            free.sort(key=lambda p: useq[p])
+        return free[:n]
+
+    def _copy_groups(self, src: int, pairs: list, useq: list, lo: bool = False) -> None:
+        """K31_PROMPT_SPEC_EARLY: the copies of `pairs` (in their order) in groups of consecutive slots last used by the
+        same expand of the current layer (one group for the slots last used before it), so each group waits only for
+        its own slots' events and a copy stream starts on the first group without waiting for a later expand."""
+        i = 0
+        while i < len(pairs):
+            g = useq[pairs[i][0]] if useq[pairs[i][0]] >= self.seq0 else -1
+            k = i + 1
+            while k < len(pairs) and (useq[pairs[k][0]] if useq[pairs[k][0]] >= self.seq0 else -1) == g:
+                k += 1
+            (self._copy_lo if lo else self._copy)(src, pairs[i:k])
+            i = k
 
     def fill(self, src: int, recs: list, lo: dict = None, lo_src: int = 0) -> list:
         """Fresh copies of the records [(bank slot, row)] into free slots -> [[pool slot, row, lo2 slot, bank slot]]
@@ -648,9 +682,12 @@ class Pool:
         records too (give_lo)."""
         if not recs:
             return []
-        free = [p for p in range(self.N) if p not in self.live][:len(recs)]
+        free = self._free(self.N, self.live, self.useq, len(recs))
         assert len(free) == len(recs), f"K31 celane pool: {len(recs)} records for {len(free)} free slots"
-        self._copy(src, [(p, b) for p, (b, _) in zip(free, recs)])
+        if flags.on("K31_PROMPT_SPEC_EARLY"):
+            self._copy_groups(src, [(p, b) for p, (b, _) in zip(free, recs)], self.useq)
+        else:
+            self._copy(src, [(p, b) for p, (b, _) in zip(free, recs)])
         self.live.update(free)
         out = [[p, row, -1, b] for p, (b, row) in zip(free, recs)]
         if lo:
@@ -663,12 +700,15 @@ class Pool:
         are in flight: lo_setup's size holds them) the entry stays expanded."""
         if not items:
             return
-        free = [q for q in range(self.NL) if q not in self.lo_live][:len(items)]
+        free = self._free(self.NL, self.lo_live, self.lo_useq, len(items))
         if len(free) < len(items):
             from . import shelf
             shelf.STATS["lo_short"] += len(items) - len(free)
             items = items[:len(free)]
-        self._copy_lo(src, [(q, s_) for q, (_, s_) in zip(free, items)])
+        if flags.on("K31_PROMPT_SPEC_EARLY"):
+            self._copy_groups(src, [(q, s_) for q, (_, s_) in zip(free, items)], self.lo_useq, lo=True)
+        else:
+            self._copy_lo(src, [(q, s_) for q, (_, s_) in zip(free, items)])
         for q, (x, _) in zip(free, items):
             x[2] = q
         self.lo_live.update(free)
@@ -686,6 +726,7 @@ class Pool:
             self.lo = None
         self.NL, self.RL, self.lo_base = 0, int(RL), 0
         self.lo_ready, self.lo_reader, self.lo_live = [], [], set()
+        self.lo_useq = []
         self.lo_epoch += 1
         if want <= 0 or self.lo_failed == (want, int(RL)):
             return 0
@@ -700,17 +741,21 @@ class Pool:
             self.lo.record_stream(s)
         self.NL, self.lo_base = want, self.lo.data_ptr()
         self.lo_ready, self.lo_reader = [None] * want, [None] * want
+        self.lo_useq = [0] * want
         _LOG(f"lo2 shelf: a lo2 scratch of {want} records ({want * RL / 2**20:.0f} MiB of GPU memory) beside the "
              f"pool's {self.N}")
         return want
 
     # -- the expand (and the merge) of a unit
-    def land(self, mod, mapping: list) -> int:
+    def land(self, mod, mapping: list, mark=None) -> int:
         """On the current stream: wait for the copies of the unit's records [[pool slot, row, lo2 slot, ...]] and write
         their rows of the module's four kernel tensors: the expand for lo2 slot -1 (2-bit), the bulk merge for the
-        others (exact: the shelf). Returns the number of records."""
+        others (exact: the shelf). mark (K31_PROMPT_PROF): called once the waits are queued. Returns the number of
+        records."""
         n = len(mapping)
         if n == 0:
+            if mark is not None:
+                mark()
             return 0
         lane = self.lane
         cur = torch.cuda.current_stream(lane.dev)
@@ -722,6 +767,8 @@ class Pool:
                     waits[id(ev)] = ev
         for ev in waits.values():
             cur.wait_event(ev)
+        if mark is not None:
+            mark()
         ex = [x for x in mapping if x[2] < 0]
         mg = [x for x in mapping if x[2] >= 0]
         if ex:
@@ -731,11 +778,14 @@ class Pool:
                       [x[1] for x in mg], mod)
         ev = torch.cuda.Event()
         ev.record(cur)
+        self.seq += 1
         for x in mapping:
             self.reader[x[0]] = ev
+            self.useq[x[0]] = self.seq
             self.live.discard(x[0])
             if x[2] >= 0:
                 self.lo_reader[x[2]] = ev
+                self.lo_useq[x[2]] = self.seq
                 self.lo_live.discard(x[2])
         lane.n_units += 1
         return n
@@ -777,17 +827,30 @@ class Pool:
         the lo2 shelf's choice {bank slot: shelf slot} ({} without it); with a choice (shelf.pick) the carried records
         lead the order (K31_PROMPT_SHELF_AT=last: they end it), each group in slot order: speculate() guesses the
         same order."""
-        m = self.mapped(st, resv, nb)
-        if m is None or m[0] is None:
-            return None
-        r, j, cand = m
-        np_ = _np()
-        lo = {}
-        if with_lo and shelf.LAYERS:
-            lo, n_on = shelf.pick(st, cand, resv, j, count=True)
+        pre = getattr(self, "pre", None)                 # (objects the tests build by hand may have none)
+        if pre is not None:
+            self.pre = None
+        r0 = resv[0] if resv else None
+        if pre is not None and with_lo and pre[0] == st.idx and pre[1] is r0 and pre[2] == getattr(r0, "ver", None) \
+                and pre[3] == bool(nb):
+            # the order speculate() made for this layer, with nothing changed since (the residency's version): its
+            # candidates, the shelf's choice and its count, as computing them again here would give
+            r, j, cand, lo, n_on = r0, pre[4], pre[5], pre[6], pre[7]
             shelf.STATS["staged"] += n_on
-            if lo:
-                cand = np_.asarray(shelf.arrange(cand.tolist(), lo, shelf.at_last()), dtype=np_.int64)
+            if hasattr(self, "n"):
+                self.n["pre"] = self.n.get("pre", 0) + 1
+        else:
+            m = self.mapped(st, resv, nb)
+            if m is None or m[0] is None:
+                return None
+            r, j, cand = m
+            lo = {}
+            if with_lo and shelf.LAYERS:
+                lo, n_on = shelf.pick(st, cand, resv, j, count=True)
+                shelf.STATS["staged"] += n_on
+                if lo:
+                    cand = _np().asarray(shelf.arrange(cand.tolist(), lo, shelf.at_last()), dtype=_np().int64)
+        np_ = _np()
         places = np_.full(896, -1, dtype=np_.int16)
         places[r.bank_owner[j, cand]] = np_.arange(len(cand), dtype=np_.int16)
         return (cand.tolist(), places, lo) if with_lo else (cand.tolist(), places)
@@ -797,6 +860,7 @@ class Pool:
         record mapped now is staged, in slot order. Called once the current layer's last unit is queued: every slot is
         free after its reader."""
         lane = self.lane
+        self.pre = None
         m = self.mapped(st, resv, nb)
         if m is None or self.live or self.lo_live:
             return
@@ -814,10 +878,17 @@ class Pool:
             rest = cand[~np_.isin(cand, keep)]
             cand = np_.concatenate([keep, rest])
         lo, lay = {}, shelf.layer_of(st.idx) if shelf.LAYERS else None
+        n_on = 0
         if lay is not None and r is not None:        # (the lo2 shelf: the static plan's order, the carried records first)
-            lo = shelf.pick(st, cand, resv, j)
+            lo, n_on = shelf.pick(st, cand, resv, j, count=True)
             if lo:
                 cand = _np().asarray(shelf.arrange(cand.tolist(), lo, shelf.at_last()), dtype=_np().int64)
+        # K31_RES_PROMPT_BESIDE: the order this layer's plan will take (Pool.order) when nothing changes before it, the
+        # same candidates and shelf choice, so that plan need not compute them again (the sub-tick that may change them
+        # ran before this call; not with K31_PROMPT_SPEC_LAST: its guess is reordered)
+        ver = getattr(r, "ver", None)
+        if r is not None and ver is not None and last is None and getattr(r, "beside", False):
+            self.pre = (st.idx, r, ver, bool(nb), j, cand, lo, n_on)
         n = int(cand.shape[0])
         slots = []
         for u in range(lane.bufs):
@@ -827,17 +898,27 @@ class Pool:
         if not slots:
             return
         src = bank_base(st)
-        self._copy(src, list(enumerate(slots)))
+        early = flags.on("K31_PROMPT_SPEC_EARLY")
+        if early:                                    # (K31_PROMPT_SPEC_EARLY: the slots used longest ago first, in
+            pslots = self._free(self.N, self.live, self.useq, len(slots))      # groups by their last expand)
+            self._copy_groups(src, list(zip(pslots, slots)), self.useq)
+        else:
+            pslots = list(range(len(slots)))
+            self._copy(src, list(enumerate(slots)))
         lo_map = {}
         if lo:                                       # their lo2 records, into lo2 slots 0, 1, ... (all free now)
             want = [(b, lo[b]) for b in slots if b in lo]
             if want and self.lo_setup(shelf.budget_records(lay.RL), lay.RL) > 0:
                 want = want[:self.NL]
-                self._copy_lo(lay.ptr, [(q, s_) for q, (_, s_) in enumerate(want)])
-                lo_map = {b: q for q, (b, _) in enumerate(want)}
+                qs = self._free(self.NL, self.lo_live, self.lo_useq, len(want)) if early else list(range(len(want)))
+                if early:
+                    self._copy_groups(lay.ptr, [(q, s_) for q, (_, s_) in zip(qs, want)], self.lo_useq, lo=True)
+                else:
+                    self._copy_lo(lay.ptr, [(q, s_) for q, (_, s_) in zip(qs, want)])
+                lo_map = {b: q for q, (b, _) in zip(qs, want)}
                 shelf.STATS["lo_copied"] += len(want)
         arr = _np().asarray(slots, dtype=_np().int64)
-        self.spec = {"idx": st.idx, "src": src, "slots": slots, "arr": arr, "res": r, "j": j,
+        self.spec = {"idx": st.idx, "src": src, "slots": slots, "pslots": pslots, "arr": arr, "res": r, "j": j,
                      "owner": None if r is None else r.bank_owner[j, arr].copy(),
                      "gen": None if r is None else r.bank_gen[j, arr].copy(),
                      "lo": lo_map, "lo_src": lay.ptr if lo_map else 0, "lo_epoch": self.lo_epoch}
@@ -856,11 +937,12 @@ class Pool:
         lo = sp.get("lo") or {}
         if lo and (sp.get("lo_epoch") != self.lo_epoch or not self.NL):
             lo = {}
+        ps = sp.get("pslots") or list(range(len(sp["slots"])))     # (the pool slot of each record copied ahead)
         if r is None:
-            return {b: (p, lo.get(b, -1)) for p, b in enumerate(sp["slots"])}
+            return {b: (p, lo.get(b, -1)) for p, b in zip(ps, sp["slots"])}
         ok = (r.bank_owner[sp["j"], sp["arr"]] == sp["owner"]) & (r.bank_gen[sp["j"], sp["arr"]] == sp["gen"])
         self.n["stale"] += int(ok.size - ok.sum())
-        return {b: (p, lo.get(b, -1)) for p, (b, o) in enumerate(zip(sp["slots"], ok.tolist())) if o}
+        return {b: (p, lo.get(b, -1)) for p, b, o in zip(ps, sp["slots"], ok.tolist()) if o}
 
     def log(self, every: int = 920) -> None:
         self.n["layers"] += 1
@@ -870,7 +952,8 @@ class Pool:
             _LOG(f"prompt path pool (K31_PROMPT_SPEC): {n['layers']} layer calls; of {n['lane']} lane records "
                  f"{n['used']} ({100.0 * n['used'] / max(1, n['lane']):.1f}%) were copied ahead of their plan; "
                  f"{n['ahead']} records copied ahead in all, {n['stale']} of them dropped because the bank slot "
-                 f"changed")
+                 f"changed" + (f"; {n['pre']} plans took the order made with their copies ahead" if n.get("pre") else "")
+                 + ("; slots by their last use (K31_PROMPT_SPEC_EARLY)" if flags.on("K31_PROMPT_SPEC_EARLY") else ""))
             if shelf.LAYERS:
                 _LOG(shelf.log_line())
 
@@ -981,6 +1064,7 @@ def rounds_pool(orig, mod, st, x, w, shared_experts, kept, kept_h, place, nat, n
         m, h = unit(r)
         return [(kept_h[r * R + k], k) for k in range(h, m)]
 
+    pool.seq0 = pool.seq                              # (K31_PROMPT_SPEC_EARLY: this layer's expands from here on)
     held = pool.claim(st, resv)
     pool.last[st.idx] = _np().asarray(kept_h[:n_kept], dtype=_np().int64)[:lane.bufs * R]    # for the next guess
     first = min(lane.bufs, n_rounds)
@@ -1013,31 +1097,43 @@ def rounds_pool(orig, mod, st, x, w, shared_experts, kept, kept_h, place, nat, n
     xs = _xside(main) if xside else None
     y = None
     merged = 0
+    prof = pp.pprof.on()                              # (K31_PROMPT_PROF: the expand's marks, the call's start)
     for r in range(n_rounds):
         m, h = unit(r)
         pool.n["lane"] += m - h
         mp = maps.pop(r)
         merged += sum(1 for e in mp if e[2] >= 0)
+        mark = (lambda r=r: pp.pprof.xmark(st.idx, r, 1)) if prof else None
         if xs is not None:                            # the expand beside the stager's launches, both after call r - 1
             xs.wait_stream(main)
             with torch.cuda.stream(xs):
-                pool.land(st.mod, mp)
+                if prof:
+                    pp.pprof.xmark(st.idx, r, 0)
+                pool.land(st.mod, mp, mark)
+                if prof:
+                    pp.pprof.xmark(st.idx, r, 2)
                 ev = torch.cuda.Event()
                 ev.record(xs)
             stage_head(st, kept, r * R, h, 0)
             main.wait_event(ev)
         else:
             stage_head(st, kept, r * R, h, 0)
-            pool.land(st.mod, mp)
+            if prof:
+                pp.pprof.xmark(st.idx, r, 0)
+            pool.land(st.mod, mp, mark)
+            if prof:
+                pp.pprof.xmark(st.idx, r, 2)
         if not lo:                                    # (merged rows are exact, the stager's 2-bit: not comparable)
             _check(st, kept, r * R, 0, h, m)
         if r + lane.bufs < n_rounds:                  # into the slots this round's expand has just read
             maps[r + lane.bufs] = pool.fill(src, recs(r + lane.bufs), lo, lo_src)
         ids = by_round[r] if by_round is not None else \
             torch.where((place >= 0) & (rnd == r), pos, nat if r == 0 else torch.full_like(nat, -1))
+        if prof:
+            pp.pprof.cmark(st.idx, r)
         out = pp._megamoe(orig, mod, x, w, ids, shared_experts if r == 0 else None, dtype)
         y = out if y is None else y + out             # out of place: a round's output may be MegaMoE's own buffer
-        if pp.pprof.on():
+        if prof:
             pp.pprof.round_mark(st.idx, r)
     if lo is not None or lay is not None:
         shelf.note(len(lo) if lo else 0, merged)

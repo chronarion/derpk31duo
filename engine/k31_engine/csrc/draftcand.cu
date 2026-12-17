@@ -589,6 +589,505 @@ __global__ void __launch_bounds__(128) k_situ(const uint4 *x, uint4 *out, int ro
   out[(long long)row * vecs + i] = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
+// ================================================================================================= N-way extensions
+// Keep all N = 2 structs, kernels, and C entry points above 100% untouched. Below: N = 2..8 (P = N - 1 <= 7)
+// candidate selection (fixed cache -inf fill for arbitrary ns), optional P-peer trailer wait (Rule 5), and
+// multi-shard step/draft with strict lowest-global-token-ID / lowest-global-rank tie-breaking.
+constexpr int DC_MAX_RANKS = 8;
+constexpr int DC_MAX_PEERS = DC_MAX_RANKS - 1;
+
+struct ArgsN {                                         // draftcand.py _ArgsN (448 bytes)
+  const uint16_t *base;
+  const uint16_t *w1, *w2;
+  uint16_t *ci[DC_MAX_RANKS];
+  uint16_t *cv[DC_MAX_RANKS];
+  const int *ids;
+  const long long *anchor;
+  long long *tok;
+  const long long *idx, *pos;
+  const float *temp;
+  const long long *seeds;
+  const float *topp;
+  const int *topk;
+  uint16_t *cache;
+  float *x, *g, *bg;
+  int *bt;
+  unsigned *done;
+  unsigned long long *turn;
+  unsigned *err;
+  const long long *seq_ctr;                            // optional P-peer trailer wait; null if already awaited
+  unsigned *status;                                    // vsx status: [0] timeouts, [4] recv, [5] exp, [6] found
+  long long base_stride, tok_stride, cs0, cs1;
+  long long timeout_ns;
+  int s_off[DC_MAX_RANKS + 1];                         // cumulative slice offsets (s_off[0]=0, s_off[n_ranks]=S)
+  uint32_t peer_bytes[DC_MAX_PEERS];                   // peer p's payload bytes (0 -> R * n * ns_p * KC * 4)
+  int op;                                              // 0=select_n, 1=step_n, 2=draft_n
+  int i, R, n;
+  int s0, ns;                                          // select_n: rank me's first slice & slice count
+  int n_ranks, me;
+  uint32_t tag, pad;
+};
+static_assert(sizeof(ArgsN) == 448, "draftcand::ArgsN must be 448 bytes");
+
+DEV uint64_t now_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+DEV uint64_t ld_acq64(const volatile uint64_t *p) {
+  uint64_t v;
+  asm volatile("ld.acquire.sys.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+
+DEV int rank_of_slice(const int *s_off, int n_ranks, int gs) {
+  int rk = 0;
+  for (int r = 1; r < n_ranks; ++r)
+    if (gs >= s_off[r]) rk = r;
+  return rk;
+}
+
+DEV void place_of_n(const ArgsN &a, int t, int j, int &rk, int &o) {
+  const int gs = j / KC;
+  rk = rank_of_slice(a.s_off, a.n_ranks, gs);
+  const int ns_rk = a.s_off[rk + 1] - a.s_off[rk];
+  const int ls = gs - a.s_off[rk];
+  o = (t * ns_rk + ls) * KC + j % KC;
+}
+
+DEV bool peer_ok_n(const ArgsN &a, uint32_t mask, int rk) {
+  if (rk == a.me) return true;
+  const int p = rk < a.me ? rk : rk - 1;
+  return (mask & (1u << p)) != 0u;
+}
+
+// One thread: round-robin poll P peer trailers at (uint8_t *)a.ci[rk] + pbytes; returns arrived peer bitmask.
+DEV uint32_t wait_peers_n(const ArgsN &a, bool count_status) {
+  const int n_peers = a.n_ranks - 1;
+  const uint32_t full = (1u << n_peers) - 1u;
+  if (a.seq_ctr == nullptr) return full;
+  const uint64_t seq = (uint64_t)(*(const volatile long long *)a.seq_ctr) * 256ull + (uint64_t)a.tag;
+  uint32_t done = 0u;
+  const uint64_t t0 = now_ns();
+  while (done != full) {
+    for (int p = 0; p < n_peers; ++p) {
+      if (done & (1u << p)) continue;
+      const int rk = p < a.me ? p : p + 1;
+      const uint32_t ns_rk = (uint32_t)(a.s_off[rk + 1] - a.s_off[rk]);
+      const uint32_t pb = a.peer_bytes[p] ? a.peer_bytes[p] : (uint32_t)(a.R * a.n) * ns_rk * (uint32_t)(KC * 4);
+      const volatile uint64_t *ps = (const volatile uint64_t *)((const uint8_t *)a.ci[rk] + pb);
+      if (ld_acq64(ps) == seq) {
+        done |= (1u << p);
+        if (count_status && a.status != nullptr) atomicAdd(a.status + 4, 1u);
+      }
+    }
+    if (done == full) break;
+    if ((long long)(now_ns() - t0) > a.timeout_ns) {
+      if (count_status && a.status != nullptr) {
+        unsigned found = 0u;
+        for (int p = 0; p < n_peers; ++p) {
+          if (!(done & (1u << p))) {
+            const int rk = p < a.me ? p : p + 1;
+            const uint32_t ns_rk = (uint32_t)(a.s_off[rk + 1] - a.s_off[rk]);
+            const uint32_t pb = a.peer_bytes[p] ? a.peer_bytes[p] : (uint32_t)(a.R * a.n) * ns_rk * (uint32_t)(KC * 4);
+            const volatile uint64_t *ps = (const volatile uint64_t *)((const uint8_t *)a.ci[rk] + pb);
+            found = (unsigned)ld_acq64(ps);
+            break;
+          }
+        }
+        atomicAdd(a.status, 1u);
+        atomicExch(a.status + 5, (unsigned)seq);
+        atomicExch(a.status + 6, found);
+      }
+      break;
+    }
+  }
+  __threadfence_system();
+  return done;
+}
+
+DEV void value_of_n(const ArgsN &a, int t, int i, int token, float base, float bias, float T, long long seed, float &v,
+                    float &g) {
+  v = bf(to_bf(base + bf(to_bf(bias))));
+  g = v;
+  if (T != 0.f) g = v / T + gumbel(seed ^ ((long long)i << 32), a.pos[t] - 1 + (1ll << 30), (uint32_t)token);
+}
+
+DEV bool truncates_n(const ArgsN &a, long long slot, float T) {
+  return slot >= 0 && T > 0.f && ((a.topp && a.topp[slot] < 1.f) || (a.topk && a.topk[slot] < V));
+}
+
+__global__ void __launch_bounds__(SL) k_select_n(ArgsN a) {
+  __shared__ unsigned long long sm[SL / 32], sg[SL / 32], se[SL / 32];
+  __shared__ int hist[NP][64];
+  const int r = blockIdx.x % a.R, sl = blockIdx.x / a.R, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+  if (tid < NP * 64) hist[tid / 64][tid % 64] = 0;
+  uint16_t v[NP];
+  int key[NP], d[NP];
+#pragma unroll
+  for (int i = 0; i < NP; i++) {
+    v[i] = NEG_INF;
+    if (i >= a.n) continue;
+    v[i] = a.base[(r * a.n + i) * a.base_stride + sl * SL + tid];
+    const long long slot = a.idx[r * a.n + i];
+    if (slot >= 0) {
+      uint16_t *c = a.cache + slot * a.cs0 + i * a.cs1 + tid;
+      for (int sg_ = sl; sg_ < S; sg_ += a.ns) c[sg_ * SL] = NEG_INF;
+    }
+  }
+  unsigned long long m = 0;
+#pragma unroll
+  for (int i = 0; i < NP; i++) {
+    key[i] = v[i] & 0x8000 ? 0x7FFF - (v[i] & 0x7FFF) : 0x8000 + v[i];
+    int k = key[i];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) k = max(k, __shfl_xor_sync(~0u, k, o));
+    m |= (unsigned long long)k << 16 * i;
+  }
+  if (l == 0) sm[w] = m;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < NP; i++) {
+    int top = 0;
+#pragma unroll
+    for (int k = 0; k < SL / 32; k++) top = max(top, (int)(sm[k] >> 16 * i & 0xFFFF));
+    d[i] = min((top - key[i]) >> 3, 63);
+    if (d[i] < 63) atomicAdd(&hist[i][d[i]], 1);
+  }
+  __syncthreads();
+  int thr[NP], cnt[NP];
+  uint32_t mg[NP], me_[NP];
+  unsigned long long pg = 0, pe = 0;
+#pragma unroll
+  for (int i = 0; i < NP; i++) {
+    const int lo = warp_scan(hist[i][l], l), hi = __shfl_sync(~0u, lo, 31) + warp_scan(hist[i][32 + l], l);
+    const int t = min(__popc(__ballot_sync(~0u, lo <= KC)) + __popc(__ballot_sync(~0u, hi <= KC)), 63);
+    const int at = (t + 31) & 31;
+    cnt[i] = t == 0 ? 0 : t <= 32 ? __shfl_sync(~0u, lo, at) : __shfl_sync(~0u, hi, at);
+    thr[i] = t;
+    mg[i] = __ballot_sync(~0u, d[i] < t);
+    me_[i] = __ballot_sync(~0u, d[i] == t);
+    pg |= (unsigned long long)__popc(mg[i]) << 16 * i;
+    pe |= (unsigned long long)__popc(me_[i]) << 16 * i;
+  }
+  if (l == 0) sg[w] = pg, se[w] = pe;
+  __syncthreads();
+  pg = pe = 0;
+#pragma unroll
+  for (int k = 0; k < SL / 32; k++)
+    if (k < w) pg += sg[k], pe += se[k];
+  const uint32_t below = (1u << l) - 1;
+#pragma unroll
+  for (int i = 0; i < NP; i++) {
+    int p = KC;
+    if (d[i] < thr[i]) p = (int)(pg >> 16 * i & 0xFFFF) + __popc(mg[i] & below);
+    else if (d[i] == thr[i]) p = cnt[i] + (int)(pe >> 16 * i & 0xFFFF) + __popc(me_[i] & below);
+    if (p < KC && i < a.n) {
+      const int o = ((r * a.n + i) * a.ns + sl) * KC + p;
+      a.ci[a.me][o] = (uint16_t)tid;
+      a.cv[a.me][o] = v[i];
+    }
+  }
+}
+
+DEV void dots_n(const ArgsN &a, uint32_t pm) {
+  const int q = blockIdx.x - a.R, r = q / D, part = q % D, tid = threadIdx.x, seg = tid & 7, t = r * a.n + a.i;
+  const int j = part * DC + (tid >> 3);
+  int rk, o;
+  place_of_n(a, t, j, rk, o);
+  const bool ok = peer_ok_n(a, pm, rk);
+  const long long slot = a.idx[t];
+  const long long prev = a.i == 0 ? (long long)a.ids[a.anchor[r]] : a.tok[r * a.tok_stride + a.i - 1];
+  const int c = (j / KC) * SL + (ok ? (int)a.ci[rk][o] : 0);
+  const uint4 *pw = (const uint4 *)(a.w2 + (long long)c * RANK) + seg * 8;
+  const uint4 *pe = (const uint4 *)(a.w1 + prev * RANK) + seg * 8;
+  uint4 x[8], y[8];
+#pragma unroll
+  for (int k = 0; k < 8; k++) x[k] = pw[k], y[k] = pe[k];
+  float acc = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    const uint32_t wx[4] = {x[k].x, x[k].y, x[k].z, x[k].w}, wy[4] = {y[k].x, y[k].y, y[k].z, y[k].w};
+#pragma unroll
+    for (int m = 0; m < 4; m++) {
+      acc = fmaf(bf(wx[m] & 0xFFFF), bf(wy[m] & 0xFFFF), acc);
+      acc = fmaf(__uint_as_float(wx[m] & 0xFFFF0000u), __uint_as_float(wy[m] & 0xFFFF0000u), acc);
+    }
+  }
+#pragma unroll
+  for (int k = 4; k; k >>= 1) acc += __shfl_xor_sync(~0u, acc, k);
+  if (seg == 0) {
+    if (ok) {
+      const float T = slot >= 0 ? a.temp[slot] : 0.f;
+      value_of_n(a, t, a.i, c, bf(a.cv[rk][o]), acc, T, slot >= 0 ? a.seeds[slot] : 0, a.x[r * N + j], a.g[r * N + j]);
+    } else {
+      a.x[r * N + j] = -INFINITY;
+      a.g[r * N + j] = -INFINITY;
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) atomicAdd(&a.done[r], 1u);
+}
+
+DEV int choose_n(const ArgsN &a, int r, int i, uint32_t pm) {
+  __shared__ float sh[8], sc[8];
+  __shared__ int cnt[H], bj[8], sn[8];
+  const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, t = r * a.n + i;
+  cnt[tid] = 0;
+  const long long slot = a.idx[t];
+  const float T = slot >= 0 ? a.temp[slot] : 0.f;
+  float x[NJ], g[NJ];
+  uint16_t ci[NJ];
+#pragma unroll
+  for (int k = 0; k < NJ; k++) {
+    const int j = tid + NT * k;
+    x[k] = ((const volatile float *)a.x)[r * N + j];
+    g[k] = ((const volatile float *)a.g)[r * N + j];
+    int rk, o;
+    place_of_n(a, t, j, rk, o);
+    ci[k] = peer_ok_n(a, pm, rk) ? ((const volatile uint16_t *)a.ci[rk])[o] : (uint16_t)0;
+  }
+  float xm = x[0];
+#pragma unroll
+  for (int k = 1; k < NJ; k++) xm = fmaxf(xm, x[k]);
+  xm = warp_max(xm);
+  if (l == 0) sh[w] = xm;
+  __syncthreads();
+#pragma unroll
+  for (int k = 0; k < 8; k++) xm = fmaxf(xm, sh[k]);
+  __syncthreads();
+  const float p = slot >= 0 && a.topp ? a.topp[slot] : 1.f;
+  const int kk = slot >= 0 && a.topk ? a.topk[slot] : V;
+  int gs = H, A = 0;
+  const float rt = T > 0.f ? 1.f / T : 0.f;
+  if (truncates_n(a, slot, T) && xm > -INFINITY) {
+    const float ym = xm * rt;
+    A = (int)floorf(fminf(fmaxf(ym * INV_W, -CLAMP), CLAMP));
+    float z = 0.f;
+    for (int k = 0; k < NJ; k++) {
+      const float y = x[k] * rt;
+      const int h = A - (int)floorf(fminf(fmaxf(y * INV_W, -CLAMP), CLAMP));
+      if (h < H) atomicAdd(&cnt[h], 1);
+      if (x[k] > -INFINITY) z += expf(y - ym);
+    }
+    z = warp_sum(z);
+    if (l == 0) sh[w] = z;
+    __syncthreads();
+    z = 0.f;
+    for (int k = 0; k < 8; k++) z += sh[k];
+    const float e = fminf((A - tid + 0.5f) * W - ym, 1.f);
+    float cm = warp_scan(cnt[tid] * expf(e) + (tid == 0 ? 1.f - expf(e) : 0.f), l);
+    int cn = warp_scan(cnt[tid], l);
+    if (l == 31) sc[w] = cm, sn[w] = cn;
+    __syncthreads();
+    float before = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+      if (k < w) before += sc[k], cn += sn[k];
+    cm += before;
+    const int gk = __syncthreads_count(cn < kk);
+    if (tid == gk) sh[0] = cm;
+    __syncthreads();
+    const float zk = gk < H ? sh[0] : z;
+    int gp = p < 1.f ? __syncthreads_count(cm < p * zk) : H;
+    if (p < 1.f && gp > gk) gp = H;
+    gs = min(gk, gp);
+    __syncthreads();
+  }
+  float best = -INFINITY;
+  int at = -1;
+#pragma unroll
+  for (int k = 0; k < NJ; k++) {
+    bool keep = x[k] > -INFINITY;
+    if (keep && gs < H)
+      keep = x[k] == xm || (int)floorf(fminf(fmaxf(x[k] * rt * INV_W, -CLAMP), CLAMP)) >= A - gs;
+    if (!keep) continue;
+    const int j = tid + NT * k, c = (j / KC) * SL + ci[k];
+    if (better(g[k], c, best, at)) best = g[k], at = c;
+    if (slot >= 0) a.cache[slot * a.cs0 + i * a.cs1 + c] = to_bf(x[k]);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    const float ob = __shfl_xor_sync(~0u, best, o);
+    const int oa = __shfl_xor_sync(~0u, at, o);
+    if (better(ob, oa, best, at)) best = ob, at = oa;
+  }
+  if (l == 0) sh[w] = best, bj[w] = at;
+  __syncthreads();
+  if (tid == 0) {
+#pragma unroll
+    for (int k = 1; k < 8; k++)
+      if (better(sh[k], bj[k], best, at)) best = sh[k], at = bj[k];
+  }
+  return max(at, 0);
+}
+
+__global__ void __launch_bounds__(NT) k_step_n(ArgsN a) {
+  __shared__ uint32_t pm;
+  const int b = blockIdx.x, tid = threadIdx.x;
+  if (tid == 0) pm = wait_peers_n(a, b == 0);
+  __syncthreads();
+  const uint32_t mask = pm;
+  if (b >= a.R) {
+    dots_n(a, mask);
+    return;
+  }
+  if (tid == 0) await32(&a.done[b], D, a.err);
+  __syncthreads();
+  const int t = choose_n(a, b, a.i, mask);
+  if (tid == 0) {
+    a.tok[b * a.tok_stride + a.i] = t;
+    atomicExch(&a.done[b], 0u);
+  }
+}
+
+DEV void dots1_n(const ArgsN &a, Sm1 &s, uint32_t pm) {
+  const int q = blockIdx.x - 1, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+  if (tid == 0) {
+#pragma unroll
+    for (int p = 0; p < NP; p++) mbar_init(&s.full[p]);
+    mbar_init_fence();
+#pragma unroll
+    for (int p = 0; p < NP; p++) mbar_expect(&s.full[p], C1 * RANK * 2);
+  }
+  int mine = 0;
+  if (tid < NP * C1) {
+    const int p = tid / C1, c = tid % C1, j = q * C1 + c;
+    int rk, o;
+    place_of_n(a, p, j, rk, o);
+    const bool ok = peer_ok_n(a, pm, rk);
+    mine = (j / KC) * SL + (ok ? (int)a.ci[rk][o] : 0);
+    s.token[p][c] = mine;
+    s.base[p][c] = ok ? a.cv[rk][o] : NEG_INF;
+  }
+  __syncthreads();
+  if (tid < NP * C1)
+    bulk_load(s.rows[tid / C1][tid % C1], a.w2 + (long long)mine * RANK, RANK * 2, &s.full[tid / C1]);
+  for (int p = 0; p < NP; p++) {
+    long long prev;
+    if (p == 0) {
+      prev = a.ids[a.anchor[0]];
+    } else {
+      if (tid == 0) s.turn = await_turn(a.turn, p, a.err);
+      __syncthreads();
+      prev = (uint32_t)s.turn;
+    }
+    const uint32_t ew = ((const uint32_t *)(a.w1 + prev * RANK))[tid];
+    s.e[2 * tid] = bf(ew & 0xFFFF);
+    s.e[2 * tid + 1] = __uint_as_float(ew & 0xFFFF0000u);
+    const long long slot = a.idx[p];
+    const float T = slot >= 0 ? a.temp[slot] : 0.f;
+    __syncthreads();
+    mbar_wait(&s.full[p], 0);
+    float e[16], acc[C1 / 8];
+#pragma unroll
+    for (int k = 0; k < 16; k++) e[k] = s.e[l * 16 + k];
+#pragma unroll
+    for (int c = 0; c < C1 / 8; c++) {
+      const uint32_t *row = (const uint32_t *)&s.rows[p][w * (C1 / 8) + c][l * 16];
+      float v = 0.f;
+#pragma unroll
+      for (int k = 0; k < 8; k++) {
+        const uint32_t x = row[k];
+        v = fmaf(bf(x & 0xFFFF), e[2 * k], v);
+        v = fmaf(__uint_as_float(x & 0xFFFF0000u), e[2 * k + 1], v);
+      }
+      acc[c] = v;
+    }
+#pragma unroll
+    for (int c = 0; c < C1 / 8; c++) acc[c] = warp_sum(acc[c]);
+    if (l < C1 / 8) {
+      float bias = acc[0];
+#pragma unroll
+      for (int c = 1; c < C1 / 8; c++)
+        if (l == c) bias = acc[c];
+      const int id = w * (C1 / 8) + l, token = s.token[p][id];
+      float v, g;
+      if (s.base[p][id] == NEG_INF) {
+        v = -INFINITY;
+        g = -INFINITY;
+      } else {
+        value_of_n(a, p, p, token, bf(s.base[p][id]), bias, T, slot >= 0 ? a.seeds[slot] : 0, v, g);
+      }
+      s.bg[id] = g;
+      if (truncates_n(a, slot, T)) {
+        a.x[q * C1 + id] = v;
+        a.g[q * C1 + id] = g;
+      } else if (slot >= 0 && v > -INFINITY) {
+        a.cache[slot * a.cs0 + p * a.cs1 + token] = to_bf(v);
+      }
+    }
+    __syncthreads();
+    if (w == 0) {
+      float best = s.bg[l];
+      int at = s.token[p][l];
+      if (l < C1 - 32 && better(s.bg[32 + l], s.token[p][32 + l], best, at)) best = s.bg[32 + l], at = s.token[p][32 + l];
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        const float ob = __shfl_xor_sync(~0u, best, o);
+        const int oa = __shfl_xor_sync(~0u, at, o);
+        if (better(ob, oa, best, at)) best = ob, at = oa;
+      }
+      if (l == 0) a.bg[q] = best, a.bt[q] = at;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) atomicAdd(a.done, 1u);
+  }
+}
+
+DEV void pick1_n(const ArgsN &a, uint32_t pm) {
+  __shared__ float sh[4];
+  __shared__ int bj[4];
+  const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+  for (int p = 0; p < NP; p++) {
+    if (tid == 0) await32(a.done, D1 * (p + 1), a.err);
+    __syncthreads();
+    const long long slot = a.idx[p];
+    int token;
+    if (truncates_n(a, slot, slot >= 0 ? a.temp[slot] : 0.f)) {
+      token = choose_n(a, 0, p, pm);
+    } else {
+      float best = -INFINITY;
+      int at = -1;
+      if (tid < D1) best = ((const volatile float *)a.bg)[tid], at = ((const volatile int *)a.bt)[tid];
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        const float ob = __shfl_xor_sync(~0u, best, o);
+        const int oa = __shfl_xor_sync(~0u, at, o);
+        if (better(ob, oa, best, at)) best = ob, at = oa;
+      }
+      if (l == 0 && w < D1 / 32) sh[w] = best, bj[w] = at;
+      __syncthreads();
+#pragma unroll
+      for (int k = 1; k < D1 / 32; k++)
+        if (better(sh[k], bj[k], best, at)) best = sh[k], at = bj[k];
+      token = max(at, 0);
+    }
+    if (tid == 0) {
+      a.tok[p] = token;
+      __threadfence();
+      if (p < NP - 1) {
+        atomicExch(a.turn, (unsigned long long)(p + 1) << 32 | (unsigned)token);
+      } else {
+        atomicExch(a.done, 0u);
+        atomicExch(a.turn, 0ull);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void __launch_bounds__(NT, 1) k_draft_n(ArgsN a) {
+  extern __shared__ __align__(128) uint8_t sm_[];
+  __shared__ uint32_t pm;
+  if (threadIdx.x == 0) pm = wait_peers_n(a, blockIdx.x == 0);
+  __syncthreads();
+  if (blockIdx.x == 0) pick1_n(a, pm);
+  else dots1_n(a, *(Sm1 *)sm_, pm);
+}
+
 }  // namespace draftcand
 
 using namespace draftcand;
@@ -640,6 +1139,38 @@ int draftcand_draft(void *stream, const void *args) {
   if (e != cudaSuccess) return (int)e;
   k_draft<<<1 + D1, NT, sizeof(Sm1), (cudaStream_t)stream>>>(a);
   return (int)cudaGetLastError();
+}
+
+int draftcand_args_n_size() { return (int)sizeof(ArgsN); }
+
+int draftcand_launch_n(void *stream, const void *args) {
+  const ArgsN a = *(const ArgsN *)args;
+  if (a.R < 1 || a.n < 1 || a.n > NP || a.n_ranks < 2 || a.n_ranks > DC_MAX_RANKS || a.me < 0 || a.me >= a.n_ranks)
+    return 1;
+  if (a.s_off[0] != 0 || a.s_off[a.n_ranks] != S) return 1;
+  for (int r = 0; r < a.n_ranks; ++r)
+    if (a.s_off[r + 1] <= a.s_off[r]) return 1;
+  if (a.op == 0) {
+    const int expect_ns = a.s_off[a.me + 1] - a.s_off[a.me];
+    if (a.s0 != a.s_off[a.me] || a.ns != expect_ns || !a.base || !a.ci[a.me] || !a.cv[a.me]) return 1;
+    k_select_n<<<a.R * a.ns, SL, 0, (cudaStream_t)stream>>>(a);
+    return (int)cudaGetLastError();
+  }
+  for (int r = 0; r < a.n_ranks; ++r)
+    if (!a.ci[r] || !a.cv[r]) return 1;
+  if (a.op == 1) {
+    if (a.i < 0 || a.i >= a.n) return 1;
+    k_step_n<<<a.R + a.R * D, NT, 0, (cudaStream_t)stream>>>(a);
+    return (int)cudaGetLastError();
+  }
+  if (a.op == 2) {
+    if (a.R != 1 || a.n != NP) return 1;
+    const cudaError_t e = cudaFuncSetAttribute(k_draft_n, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Sm1));
+    if (e != cudaSuccess) return (int)e;
+    k_draft_n<<<1 + D1, NT, sizeof(Sm1), (cudaStream_t)stream>>>(a);
+    return (int)cudaGetLastError();
+  }
+  return 1;
 }
 
 }  // extern "C"

@@ -158,20 +158,20 @@ requests (`effort_mapped`).
 
 ## GPU memory
 
-At rest each station's GB300 has about 11.3 GiB free (1.6: 10.7; 1.5: 13.5; 1.4: 15.2; 1.3: 10.8): the model, the keys
-and values (a fixed amount, set at the start), the vision tower, the places where experts being read in land and, since
-1.5, room for its larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt take the rest,
-and since 1.6 the shelf keeps 2.2 GiB of it from the first long prompt on ([below](#cpu-memory-and-the-shelf)). Since
-1.4 the keys and values of the small model that guesses words ahead sit in pinned CPU memory instead (9.06 GiB a
-station, set aside in under a second at the start). Reading a long prompt takes working memory for a few seconds and
-gives it back afterwards, and 1.5 takes 1 to 3 GiB more of it than 1.4: a joined last piece is larger, the step that
-picks what the attention looks at has more working memory, and the shared rows need room. One prompt at a time, side by
-side on 2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against 10.2 with 1.4.1's settings. With
-1.6, side by side on 2026-12-15, 4.6 to 5.1 GiB stayed free at the lowest station (two starts), against 8.2 with 1.5's
-settings; about 2 GiB of the difference is the shelf's, which `SHELF_GB=0` gives back. With 1.7, side by side on
-2026-12-15, 5.8 GiB stayed free at the lowest station, against 4.9 with 1.6's settings. Measured on 2026-12-12 with 1.4
-and images on (not again with 1.5 or 1.6), the least free memory on either station while several prompts were read at
-once was:
+At rest each station's GB300 has about 11.1 GiB free (1.7: 11.3; 1.6: 10.7; 1.5: 13.5; 1.4: 15.2; 1.3: 10.8): the model,
+the keys and values (a fixed amount, set at the start), the vision tower, the places where experts being read in land
+and, since 1.5, room for its larger prompt pieces (up to 12,288 tokens) and for the other station's rows of a prompt
+take the rest, and since 1.6 the shelf keeps 2.2 GiB of it from the first long prompt on
+([below](#cpu-memory-and-the-shelf)). Since 1.4 the keys and values of the small model that guesses words ahead sit in
+pinned CPU memory instead (9.06 GiB a station, set aside in under a second at the start). Reading a long prompt takes
+working memory for a few seconds and gives it back afterwards, and 1.5 takes 1 to 3 GiB more of it than 1.4: a joined
+last piece is larger, the step that picks what the attention looks at has more working memory, and the shared rows need
+room. One prompt at a time, side by side on 2026-12-13, at least 7.5 GiB stayed free on either station with 1.5, against
+10.2 with 1.4.1's settings. With 1.6, side by side on 2026-12-15, 4.6 to 5.1 GiB stayed free at the lowest station (two
+starts), against 8.2 with 1.5's settings; about 2 GiB of the difference is the shelf's, which `SHELF_GB=0` gives back.
+With 1.7, side by side on 2026-12-15, 5.8 GiB stayed free at the lowest station, against 4.9 with 1.6's settings; with
+1.8, on 2026-12-16, 5.6 GiB against 5.8 with 1.7.1's. Measured on 2026-12-12 with 1.4 and images on (not again since),
+the least free memory on either station while several prompts were read at once was:
 
 | at once | 1.4 | 1.3 |
 |---|---|---|
@@ -191,7 +191,7 @@ Since 1.6 each station keeps the two low bits of its own experts that only CPU m
 copy costs the most, so that the pieces of a long prompt read those experts as the official model has them
 (`SHELF_GB=auto`, the lo2 shelf). The engine sizes it once its start is over, to what the host then has while 20 GiB
 stay available, up to 52 GiB (layers 72-92 first, then from 48 on), and its memory limit grows by as much. On the
-release panel's stations each shelf held 52.0 GiB, and 40 to 41 GiB of CPU memory stayed available after the start. A
+release panel's stations each shelf held 52.0 GiB, and 38 to 44 GiB of CPU memory stayed available after the start. A
 host with less memory gets a smaller shelf of whole layers, from 72 on: `./duo.sh check` says so beforehand, and the
 engine's log at the start (`lo2 shelf: ... GiB of 52`); long prompts then gain less closeness. `./duo.sh up` ends with
 each station's shelf line. `SHELF_GB=0` turns it off; `SHELF_GB=N` asks for exactly N GiB, and the start stops with a
@@ -307,15 +307,15 @@ git pull
 ./duo.sh up        # copies the new code to the other station and builds it on both
 ```
 
-From 1.7 to 1.7.1 that is all. From 1.6 to 1.7 or 1.7.1, also fetch the model data's new `inproj/` folder (13 GB)
-into the model data's folder on one station, then copy it to the other:
+From 1.7 or 1.7.1 to 1.8 that is all. From 1.6, also fetch the model data's `inproj/` folder (13 GB, new in 1.7) into
+the model data's folder on one station, then copy it to the other:
 
 ```bash
 hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include "inproj/*" --local-dir /models/k31-derpk31pro
 ./duo.sh sync --data
 ```
 
-Without it 1.7 starts as 1.6 did, and its log and `./duo.sh check` say how to get it.
+Without it 1.7 and later start as 1.6 did, and the log and `./duo.sh check` say how to get it.
 
 ## Who can reach it
 

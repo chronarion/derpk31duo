@@ -47,6 +47,8 @@ constexpr int RING_B = NB * BUF_B;
 constexpr int RP = 2;                        // x is loaded this many ring buffers ahead
 constexpr int FR = 128;                      // a strip's accumulators per warp (and group): 4 per lane
 constexpr int MAXR = 8;                      // ring buffers per half (the peer's messages)
+constexpr int I8R_MAX_RANKS = 8;             // N-way: 2..8 stations
+constexpr int I8R_MAX_RB = 16;               // N-way: up to 16 total ring buffers (12 for K = 12,288)
 
 template <int G>
 struct Shape {                               // the block for G groups of 8 rows of x
@@ -96,6 +98,33 @@ struct Args {                                // k31_engine/i8rows.py _Args has t
   int lag;                                   // a block that started early refills a buffer this many rounds after its
                                              // own (1: at once, as the others)
 };
+
+// Multi-peer ArgsN (N = 2..8; docs/nway-reduction.md): arbitrary per-rank ring-buffer slices in global rank order
+// 0..n_ranks-1, own-first execution, zero extra dynamic SMEM (reduces through xs into part[blk][r][g][s][el]),
+// canonical global-rank 0 -> 1 -> ... -> n_ranks - 1 FP32 __fadd_rn epilogue.
+struct ArgsN {                               // k31_engine/i8rows.py _ArgsN (344 bytes)
+  const float *scale;                        // [N]
+  const uint16_t *xs[I8R_MAX_RANKS];         // xs[r]: global rank r's input slice
+  const uint8_t *trailers[I8R_MAX_RANKS];    // trailers[r]: global rank r's msg-0 trailer (nullptr for me or local)
+  uint16_t *y;                               // BF16 [T][N]
+  float *part;                               // scratch [n_blocks][n_ranks][G][NS][FR] float32
+  const unsigned long long *seq_ctr, *plan;
+  int *status;                               // [12 + 4 * P]
+  unsigned long long *stamps;
+  unsigned long long *rstamp;
+  unsigned long long tag;
+  long long timeout_ns;
+  int rb0[I8R_MAX_RANKS];                    // global rank r's first ring buffer (0..R_TOT-1)
+  int nrb[I8R_MAX_RANKS];                    // global rank r's ring buffer count (>= 1, sum == R_TOT)
+  int ldx[I8R_MAX_RANKS];                    // global rank r's row stride in uint16 elements
+  int xg, tg;                                // inter-message offset in elements (xs) and bytes (trailers)
+  int T, N, K;
+  int n_ranks, me;                           // n_ranks in 2..8, me in 0..n_ranks-1
+  int f16;                                   // 1: F16 input (kdacore / dsar), 0: BF16 input
+  unsigned stamp_mask;
+  int lag;
+};
+static_assert(sizeof(ArgsN) == 344, "ArgsN: k31_engine/i8rows.py _ArgsN has the same 344 bytes");
 
 #if !defined(KDACORE_EMU)
 typedef CUtensorMap TMap;
@@ -206,6 +235,16 @@ DEV void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> DEV void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 #endif
 
+#if defined(KDACORE_EMU)
+DEV float fadd_rn(float a, float b) { return a + b; }
+DEV float fmul_rn(float a, float b) { return a * b; }
+DEV void set_flag_val(int *p, int v) { *p = v; kda_emu::barrier_gen2++; }
+#else
+DEV float fadd_rn(float a, float b) { return __fadd_rn(a, b); }
+DEV float fmul_rn(float a, float b) { return __fmul_rn(a, b); }
+DEV void set_flag_val(int *p, int v) { *(volatile int *)p = v; }
+#endif
+
 // a lockstep forward's wait, every 256 polls: 0 go on, 1 its bound is over (the first of its forward), 2 another wait of
 // the forward gave up (status [9] = F: one bound per forward; duok.cu x_give_up, whose rule this is)
 DEV int give_up(uint64_t t0, long long timeout_ns, int *status, unsigned F) {
@@ -214,6 +253,31 @@ DEV int give_up(uint64_t t0, long long timeout_ns, int *status, unsigned F) {
   if (g > timeout_ns) timeout_ns = g;
   if ((long long)(gtime() - t0) <= timeout_ns) return 0;
   return atomicExch((unsigned *)status + 9, F) == F ? 2 : 1;
+}
+
+DEV int give_up_n(uint64_t t0, long long timeout_ns, int *status, unsigned F) {
+  if (F != 0u && status != nullptr) {
+    if (*(const volatile unsigned *)(status + 9) == F) return 2;
+    const long long g = (long long)*(const volatile unsigned *)(status + 10) * 1000000ll;
+    if (g > timeout_ns) timeout_ns = g;
+  }
+  if ((long long)(gtime() - t0) <= timeout_ns) return 0;
+  return F != 0u && status != nullptr && atomicExch((unsigned *)status + 9, F) == F ? 2 : 1;
+}
+
+DEV int rk_of_slot(int s, int me) { return s == 0 ? me : (s <= me ? s - 1 : s); }
+
+DEV void issue_n(const TMap *tm, uint4 *ring, uint64_t *full, int r, const int *kmap, int sg0, int ns, int kb_n,
+                 int nb = NB) {
+  const int kb0 = kmap[r] * BK, b = r % nb;
+#pragma unroll
+  for (int ls = 0; ls < NS; ls++)
+    if (ls < ns) {
+      const int sg = sg0 + ls;
+      tma2d(tm, ring + (b * NS + ls) * BK * 32, (uint32_t)((sg % SPW) * 128),
+            (uint32_t)((sg / SPW) * kb_n + kb0), full + b);
+    }
+  mbar_expect(full + b, (uint32_t)(ns * BK * 512));
 }
 
 // ring buffer r % NB takes round r's k-blocks: rounds 0 .. R - 1 are half `first`'s, R .. 2 R - 1 the other's
@@ -759,10 +823,546 @@ __global__ void __launch_bounds__(ShapeX<G>::NT, 1) k_i8_rows_xa(const Args a, c
   if (dbg) dbg[63] = gtime();
 }
 
+// ------------------------------------------------------------------------------------ N-way zero-extra-SMEM kernels
+// Own-first ring traversal (supports arbitrary even/odd nrb[r] >= 1 across N = 2..8), single accumulator bank
+// c[G][NS][4], per-rank warp reduction through already-free xs SMEM (NW * FR * 4 <= 8 KiB <= XS_B) into
+// part[blk][r][g][s][el], and canonical global-rank 0 -> 1 -> ... -> N - 1 FP32 __fadd_rn epilogue.
+
+template <int G>
+__global__ void __launch_bounds__(Shape<G>::NT, 1) k_i8_rows_n(const ArgsN a, const __grid_constant__ TMap tm) {
+  constexpr int NW = Shape<G>::NW, NT = Shape<G>::NT, KW = Shape<G>::KW, SUB = Shape<G>::SUB, NC = Shape<G>::NC;
+  static_assert(NW * FR * 4 <= Shape<G>::XS_B, "rank reduction fits inside xs");
+#if defined(KDACORE_EMU)
+  uint8_t *sm = KDACORE_SMEM();
+  static uint64_t full[NB], empty[NB];
+  static int s_there[I8R_MAX_RB], s_go;
+  static int s_kmap[I8R_MAX_RB], s_rmap[I8R_MAX_RB], s_lmap[I8R_MAX_RB], s_rfirst[I8R_MAX_RANKS];
+#else
+  extern __shared__ __align__(128) uint8_t sm[];
+  __shared__ uint64_t full[NB], empty[NB];
+  __shared__ int s_there[I8R_MAX_RB], s_go;   // 0: pending, 1: landed/ready, 2: timed out (substitute 0.0f)
+  __shared__ int s_kmap[I8R_MAX_RB], s_rmap[I8R_MAX_RB], s_lmap[I8R_MAX_RB], s_rfirst[I8R_MAX_RANKS];
+#endif
+  uint4 *ring = (uint4 *)sm;
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  const int T = a.T, kb_n = a.K / 32, R_TOT = kb_n / BK;
+  const int nr = a.n_ranks, me = a.me;
+  unsigned long long *dbg = nullptr;
+  if (a.rstamp != nullptr && tid == 0 && blockIdx.x % 140 == 0) dbg = a.rstamp + (blockIdx.x ? 64 : 0);
+  if (dbg) dbg[0] = gtime();
+  const int blk = blockIdx.x, sg0 = blk * NS, ns = min(NS, a.N / 16 - sg0);
+  const bool stp = a.stamps != nullptr && a.seq_ctr != nullptr &&
+                   (a.stamp_mask == 0u || (*(const volatile unsigned long long *)a.seq_ctr & a.stamp_mask) == 0ull);
+  if (stp && blk == 0 && tid == 0) a.stamps[0] = gtime();
+  if (tid == 0) {
+    int rr = 0;
+    for (int s_idx = 0; s_idx < nr; s_idx++) {
+      const int rk = rk_of_slot(s_idx, me);
+      s_rfirst[rk] = rr;
+      for (int loc = 0; loc < a.nrb[rk]; loc++, rr++) {
+        s_kmap[rr] = a.rb0[rk] + loc;
+        s_rmap[rr] = rk;
+        s_lmap[rr] = loc;
+        s_there[rr] = a.trailers[rk] == nullptr ? 1 : 0;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < NB; i++) {
+      mbar_init(full + i, 1);
+      mbar_init(empty + i, NW);
+    }
+    mbar_init_fence();
+    s_go = 0;
+    issue_n(&tm, ring, full, 0, s_kmap, sg0, ns, kb_n);
+  }
+  float sc[NC];
+  auto row_of = [&](int el) { return (sg0 + el / FR) * 16 + (el & 31) / 4 + (el & 64 ? 8 : 0); };
+#pragma unroll
+  for (int i = 0; i < NC; i++) sc[i] = tid + i * NT < ns * FR ? a.scale[row_of(tid + i * NT)] : 0.f;
+  __syncthreads();
+  int filled = 1, lag = 1;
+  if (wid == 0) {
+    if (lane == 0)
+      while (!flag(&s_go)) {
+        spin();
+        if (filled < NB && filled < R_TOT && mbar_test(full + filled - 1, 0u))
+          issue_n(&tm, ring, full, filled++, s_kmap, sg0, ns, kb_n);
+      }
+    if (filled == NB) lag = a.lag;
+    __syncwarp();
+  }
+  pdl_wait();
+  if (wid == 1 && lane == 0) set_flag(&s_go);
+  if (dbg) dbg[1] = gtime();
+  float c[G][NS][4], one[G][4];
+#pragma unroll
+  for (int g = 0; g < G; g++)
+#pragma unroll
+    for (int s = 0; s < NS; s++) c[g][s][0] = c[g][s][1] = c[g][s][2] = c[g][s][3] = 0.f;
+  const uint32_t ones[4] = {0x3c003c00u, 0x3c003c00u, 0x3c003c00u, 0x3c003c00u};
+  const int xn = lane >> 2, xq = lane & 3, xc = wid * KW * 32 + xq * 8;
+  uint32_t *xs = (uint32_t *)(sm + RING_B) + (wid * KW * G * 8 + xn) * 16;
+  const saddr_t xm = smem_u32(xs) + (saddr_t)((lane & 7) - xn) * 64 + (saddr_t)(lane >> 3) * 16;
+  auto load_x_n = [&](int r, int sub, uint4 *v) {
+    const int rk = s_rmap[r], loc = s_lmap[r];
+    const bool ok_r = flag(&s_there[r]) == 1;
+    const long long ld = a.ldx[rk];
+    const uint16_t *p = a.xs[rk] + (long long)loc * a.xg + (long long)xn * ld + xc + sub * (NW * KW * 32);
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+      for (int kj = 0; kj < KW; kj++)
+        v[g * KW + kj] = (ok_r && g * 8 + xn < T) ? ldcg4(p + (long long)g * 8 * ld + kj * 32)
+                                                  : make_uint4(0u, 0u, 0u, 0u);
+  };
+  auto operands = [&](const uint4 *v, uint32_t *bb) {
+    if (a.f16) {
+#pragma unroll
+      for (int kj = 0; kj < G * KW; kj++) *(uint4 *)&xs[kj * 128 + xq * 4] = v[kj];
+    } else {
+#pragma unroll
+      for (int kj = 0; kj < G * KW; kj++) {
+        const uint32_t v4[4] = {v[kj].x, v[kj].y, v[kj].z, v[kj].w};
+        uint32_t o[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++) o[e] = f16x2(bf((uint16_t)(v4[e] & 0xffff)), bf((uint16_t)(v4[e] >> 16)));
+        *(uint4 *)&xs[kj * 128 + xq * 4] = make_uint4(o[0], o[1], o[2], o[3]);
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int kj = 0; kj < G * KW; kj++) ldm4(xm + kj * 512, bb + kj * 4);
+  };
+  const unsigned long long step_v = a.seq_ctr != nullptr ? *(const volatile unsigned long long *)a.seq_ctr : 0ull;
+  const uint32_t seq = (uint32_t)(a.tag + step_v * 256ull);
+  const unsigned F = a.seq_ctr != nullptr ? (unsigned)(step_v & 0x7fffffffull) : 0u;
+  auto refill = [&](int r, int cur_lag) {
+    for (const int end = min(R_TOT, r - cur_lag + NB + 1); filled < end; filled++) {
+      if (filled >= NB) mbar_wait(empty + filled % NB, (uint32_t)((filled / NB - 1) & 1));
+      issue_n(&tm, ring, full, filled, s_kmap, sg0, ns, kb_n);
+    }
+  };
+  auto landed_n = [&](int r) {
+    if (wid == 0) {
+      if (lane == 0 && flag(&s_there[r]) == 0) {
+        const int rk = s_rmap[r], loc = s_lmap[r];
+        const uint8_t *tr = a.trailers[rk] + (long long)loc * a.tg;
+        const uint64_t t0 = gtime();
+        unsigned sp = 0u;
+        int ok = 1;
+        while ((uint32_t)ld_sys(tr + 24) != seq) {
+          if ((++sp & 255u) != 0u) continue;
+          const int g = give_up_n(t0, a.timeout_ns, a.status, F);
+          if (g == 0) continue;
+          if (g == 1 && a.status != nullptr) atomicAdd(a.status, 1);
+          ok = 2;
+          break;
+        }
+        __threadfence_system();
+        set_flag_val(&s_there[r], ok);
+      }
+      __syncwarp();
+    } else {
+      wait_flag(&s_there[r]);
+    }
+  };
+  uint4 xv[2][SUB][G * KW];
+  int r_cur = 0;
+  for (int s_idx = 0; s_idx < nr; s_idx++) {
+    const int rk = rk_of_slot(s_idx, me);
+    const int len = a.nrb[rk];
+    if (s_idx == 1) {
+      if (stp && tid == 0) {
+        const unsigned long long t = gtime();
+        if (blk == 0) a.stamps[1] = t;
+        atomicMax(&a.stamps[3], t);
+      }
+      pdl_launch();
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++) one[g][0] = one[g][1] = one[g][2] = one[g][3] = 0.f;
+    if (s_idx > 0 && tid == 0) refill(r_cur, 1);
+    landed_n(r_cur);
+    if (s_idx == 1 && stp && blk == 0 && tid == 0 && a.trailers[rk] != nullptr) {
+      a.stamps[2] = gtime();
+      a.stamps[5] = seq;
+    }
+#pragma unroll
+    for (int sub = 0; sub < SUB; sub++) load_x_n(r_cur, sub, xv[0][sub]);
+    for (int loc = 0; loc < len; loc++) {
+      const int r = r_cur + loc, b = r % NB, cur = loc & 1, nxt = cur ^ 1;
+#pragma unroll
+      for (int sub = 0; sub < SUB; sub++) {
+        uint32_t bb[G * KW * 4];
+        operands(xv[cur][sub], bb);
+        if (loc + 1 < len) {
+          if (sub == 0) {
+            landed_n(r + 1);
+            if (stp && blk == 0 && tid == 0 && r + 1 == R_TOT - 1) a.stamps[7] = gtime();
+          }
+          load_x_n(r + 1, sub, xv[nxt][sub]);
+        }
+        if (sub == 0) {
+          if (wid == 0 && lane < R_TOT && a.trailers[s_rmap[lane]] != nullptr && flag(&s_there[lane]) == 0) {
+            const uint8_t *tr = a.trailers[s_rmap[lane]] + (long long)s_lmap[lane] * a.tg;
+            if (ld_rlx(tr + 24) == seq) {
+              (void)ld_sys(tr + 24);
+              __threadfence_system();
+              set_flag_val(&s_there[lane], 1);
+            }
+          }
+          if (tid == 0) refill(r, s_idx ? 1 : lag);
+          if (dbg && r < 30) dbg[2 + 2 * r] = gtime();
+          mbar_wait(full + b, (uint32_t)((r / NB) & 1));
+          if (dbg && r < 30) dbg[3 + 2 * r] = gtime();
+        }
+        const uint4 *buf = ring + b * NS * BK * 32 + lane;
+        uint4 q4[KW][NS];
+#pragma unroll
+        for (int kj = 0; kj < KW; kj++)
+#pragma unroll
+          for (int s = 0; s < NS; s++) q4[kj][s] = buf[(s * BK + (sub * NW + wid) * KW + kj) * 32];
+#pragma unroll
+        for (int kj = 0; kj < KW; kj++)
+#pragma unroll
+          for (int t = 0; t < 2; t++)
+#pragma unroll
+            for (int s = 0; s < NS; s++) {
+              uint32_t aa[4];
+              dec_i8(t ? q4[kj][s].z : q4[kj][s].x, aa);
+              dec_i8(t ? q4[kj][s].w : q4[kj][s].y, aa + 2);
+#pragma unroll
+              for (int g = 0; g < G; g++) {
+                const uint32_t *bg = bb + (g * KW + kj) * 4 + 2 * t;
+                mma_f16(c[g][s], aa, bg[0], bg[1]);
+              }
+            }
+#pragma unroll
+        for (int g = 0; g < G; g++)
+#pragma unroll
+          for (int t = 0; t < KW * 2; t++) mma_f16(one[g], ones, bb[g * KW * 4 + 2 * t], bb[g * KW * 4 + 2 * t + 1]);
+        if (sub == SUB - 1 && lane == 0) mbar_arrive(empty + b);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+      for (int s = 0; s < NS; s++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) c[g][s][e] = fmaf(-OFS, one[g][e], c[g][s][e]);
+    __syncthreads();
+    float *red = (float *)(sm + RING_B);
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+#pragma unroll
+      for (int s = 0; s < NS; s++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          red[wid * FR + e * 32 + lane] = c[g][s][e];
+          c[g][s][e] = 0.f;
+        }
+        __syncthreads();
+        if (tid < FR) {
+          float sum = 0.f;
+#pragma unroll
+          for (int w = 0; w < NW; w++) sum = fadd_rn(sum, red[w * FR + tid]);
+          a.part[(((size_t)blk * nr + rk) * G + g) * NS * FR + s * FR + tid] = sum;
+        }
+        __syncthreads();
+      }
+    }
+    r_cur += len;
+  }
+  if (dbg) dbg[62] = gtime();
+#pragma unroll
+  for (int i = 0; i < NC; i++) {
+    const int el = tid + i * NT;
+    if (el >= ns * FR) break;
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      const int m = g * 8 + (lane & 3) * 2 + (el >> 5 & 1);
+      if (m >= T) break;
+      float acc = a.part[(((size_t)blk * nr + 0) * G + g) * NS * FR + el];
+      for (int rk = 1; rk < nr; rk++)
+        acc = fadd_rn(acc, a.part[(((size_t)blk * nr + rk) * G + g) * NS * FR + el]);
+      a.y[(long long)m * a.N + row_of(el)] = to_bf(fmul_rn(acc, sc[i]));
+    }
+  }
+  if (a.plan != nullptr && a.status != nullptr && blk == 0 && tid == 0) {
+    const unsigned long long my_plan = *(const volatile unsigned long long *)a.plan;
+    for (int rk = 0; rk < nr; rk++) {
+      if (a.trailers[rk] == nullptr || flag(&s_there[s_rfirst[rk]]) != 1) continue;
+      if (((*(const volatile unsigned long long *)(a.trailers[rk] + 16) ^ my_plan) & 0x00ffffffffffffffull) != 0ull)
+        atomicAdd(a.status + 2, 1);
+    }
+  }
+  if (stp && tid == 0) atomicMax(&a.stamps[4], (unsigned long long)gtime());
+  if (dbg) dbg[63] = gtime();
+}
+
+template <int G>
+__global__ void __launch_bounds__(ShapeX<G>::NT, 1) k_i8_rows_xa_n(const ArgsN a, const __grid_constant__ TMap tm) {
+  constexpr int NW = ShapeX<G>::NW, NT = ShapeX<G>::NT, KW = ShapeX<G>::KW, SUB = ShapeX<G>::SUB, LA = ShapeX<G>::LA,
+                NC = ShapeX<G>::NC, NB = ShapeX<G>::NB, RING_B = ShapeX<G>::RING_B;
+  static_assert(NW * FR * 4 <= ShapeX<G>::XS_B && LA == SUB, "XA rank reduction fits inside xs");
+#if defined(KDACORE_EMU)
+  uint8_t *sm = KDACORE_SMEM();
+  static uint64_t full[NB], empty[NB];
+  static int s_there[I8R_MAX_RB], s_go;
+  static int s_kmap[I8R_MAX_RB], s_rmap[I8R_MAX_RB], s_lmap[I8R_MAX_RB], s_rfirst[I8R_MAX_RANKS];
+#else
+  extern __shared__ __align__(128) uint8_t sm[];
+  __shared__ uint64_t full[NB], empty[NB];
+  __shared__ int s_there[I8R_MAX_RB], s_go;
+  __shared__ int s_kmap[I8R_MAX_RB], s_rmap[I8R_MAX_RB], s_lmap[I8R_MAX_RB], s_rfirst[I8R_MAX_RANKS];
+#endif
+  uint4 *ring = (uint4 *)sm;
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  const int T = a.T, kb_n = a.K / 32, R_TOT = kb_n / BK;
+  const int nr = a.n_ranks, me = a.me;
+  unsigned long long *dbg = nullptr;
+  if (a.rstamp != nullptr && tid == 0 && blockIdx.x % 140 == 0) dbg = a.rstamp + (blockIdx.x ? 64 : 0);
+  if (dbg) dbg[0] = gtime();
+  const int blk = blockIdx.x, sg0 = blk * NS, ns = min(NS, a.N / 16 - sg0);
+  const bool stp = a.stamps != nullptr && a.seq_ctr != nullptr &&
+                   (a.stamp_mask == 0u || (*(const volatile unsigned long long *)a.seq_ctr & a.stamp_mask) == 0ull);
+  if (stp && blk == 0 && tid == 0) a.stamps[0] = gtime();
+  if (tid == 0) {
+    int rr = 0;
+    for (int s_idx = 0; s_idx < nr; s_idx++) {
+      const int rk = rk_of_slot(s_idx, me);
+      s_rfirst[rk] = rr;
+      for (int loc = 0; loc < a.nrb[rk]; loc++, rr++) {
+        s_kmap[rr] = a.rb0[rk] + loc;
+        s_rmap[rr] = rk;
+        s_lmap[rr] = loc;
+        s_there[rr] = a.trailers[rk] == nullptr ? 1 : 0;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < NB; i++) {
+      mbar_init(full + i, 1);
+      mbar_init(empty + i, NW);
+    }
+    mbar_init_fence();
+    s_go = 0;
+    issue_n(&tm, ring, full, 0, s_kmap, sg0, ns, kb_n, NB);
+  }
+  float sc[NC];
+  auto row_of = [&](int el) { return (sg0 + el / FR) * 16 + (el & 31) / 4 + (el & 64 ? 8 : 0); };
+#pragma unroll
+  for (int i = 0; i < NC; i++) sc[i] = tid + i * NT < ns * FR ? a.scale[row_of(tid + i * NT)] : 0.f;
+  __syncthreads();
+  int filled = 1, lag = 1;
+  if (wid == 0) {
+    if (lane == 0)
+      while (!flag(&s_go)) {
+        spin();
+        if (filled < NB && filled < R_TOT && mbar_test(full + filled - 1, 0u))
+          issue_n(&tm, ring, full, filled++, s_kmap, sg0, ns, kb_n, NB);
+      }
+    if (filled == NB) lag = a.lag;
+    __syncwarp();
+  }
+  pdl_wait();
+  if (wid == 1 && lane == 0) set_flag(&s_go);
+  if (dbg) dbg[1] = gtime();
+  float c[G][NS][4];
+#pragma unroll
+  for (int g = 0; g < G; g++)
+#pragma unroll
+    for (int s = 0; s < NS; s++) c[g][s][0] = c[g][s][1] = c[g][s][2] = c[g][s][3] = 0.f;
+  const int xn = lane >> 2, xq = lane & 3, xc = wid * KW * 32 + xq * 8;
+  uint8_t *const xs = sm + RING_B + (size_t)wid * LA * G * KW * 512;
+  const saddr_t xm = smem_u32(xs) + (saddr_t)(lane & 7) * 64 + (saddr_t)(lane >> 3) * 16;
+  auto load_x_n = [&](int r, int sub, int q) {
+    const int rk = s_rmap[r], loc = s_lmap[r];
+    const bool ok_r = flag(&s_there[r]) == 1;
+    const long long ld = a.ldx[rk];
+    const uint16_t *p = a.xs[rk] + (long long)loc * a.xg + (long long)xn * ld + xc + sub * (NW * KW * 32);
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+      for (int kj = 0; kj < KW; kj++) {
+        uint8_t *d = xs + (size_t)(q * G * KW + g * KW + kj) * 512 + xn * 64 + xq * 16;
+        if (ok_r && g * 8 + xn < T) cp16(d, p + (long long)g * 8 * ld + kj * 32);
+        else *(uint4 *)d = make_uint4(0u, 0u, 0u, 0u);
+      }
+    cp_commit();
+  };
+  auto operands = [&](int q, uint32_t *bb) {
+    cp_wait<LA - 1>();
+    __syncwarp();
+#pragma unroll
+    for (int kj = 0; kj < G * KW; kj++) ldm4(xm + (saddr_t)((q * G * KW + kj) * 512), bb + kj * 4);
+    if (!a.f16) {
+#pragma unroll
+      for (int j = 0; j < G * KW * 4; j++) bb[j] = f16x2(bf((uint16_t)(bb[j] & 0xffff)), bf((uint16_t)(bb[j] >> 16)));
+    }
+  };
+  const unsigned long long step_v = a.seq_ctr != nullptr ? *(const volatile unsigned long long *)a.seq_ctr : 0ull;
+  const uint32_t seq = (uint32_t)(a.tag + step_v * 256ull);
+  const unsigned F = a.seq_ctr != nullptr ? (unsigned)(step_v & 0x7fffffffull) : 0u;
+  auto refill = [&](int r, int cur_lag) {
+    for (const int end = min(R_TOT, r - cur_lag + NB + 1); filled < end; filled++) {
+      if (filled >= NB) mbar_wait(empty + filled % NB, (uint32_t)((filled / NB - 1) & 1));
+      issue_n(&tm, ring, full, filled, s_kmap, sg0, ns, kb_n, NB);
+    }
+  };
+  auto landed_n = [&](int r) {
+    if (wid == 0) {
+      if (lane == 0 && flag(&s_there[r]) == 0) {
+        const int rk = s_rmap[r], loc = s_lmap[r];
+        const uint8_t *tr = a.trailers[rk] + (long long)loc * a.tg;
+        const uint64_t t0 = gtime();
+        unsigned sp = 0u;
+        int ok = 1;
+        while ((uint32_t)ld_sys(tr + 24) != seq) {
+          if ((++sp & 255u) != 0u) continue;
+          const int g = give_up_n(t0, a.timeout_ns, a.status, F);
+          if (g == 0) continue;
+          if (g == 1 && a.status != nullptr) atomicAdd(a.status, 1);
+          ok = 2;
+          break;
+        }
+        __threadfence_system();
+        set_flag_val(&s_there[r], ok);
+      }
+      __syncwarp();
+    } else {
+      wait_flag(&s_there[r]);
+    }
+  };
+  int r_cur = 0;
+  for (int s_idx = 0; s_idx < nr; s_idx++) {
+    const int rk = rk_of_slot(s_idx, me);
+    const int len = a.nrb[rk];
+    if (s_idx == 1) {
+      if (stp && tid == 0) {
+        const unsigned long long t = gtime();
+        if (blk == 0) a.stamps[1] = t;
+        atomicMax(&a.stamps[3], t);
+      }
+      pdl_launch();
+    }
+    if (s_idx > 0 && tid == 0) refill(r_cur, 1);
+    landed_n(r_cur);
+    if (s_idx == 1 && stp && blk == 0 && tid == 0 && a.trailers[rk] != nullptr) {
+      a.stamps[2] = gtime();
+      a.stamps[5] = seq;
+    }
+#pragma unroll
+    for (int sub = 0; sub < SUB; sub++) load_x_n(r_cur, sub, sub);
+    for (int loc = 0; loc < len; loc++) {
+      const int r = r_cur + loc, b = r % NB;
+#pragma unroll
+      for (int sub = 0; sub < SUB; sub++) {
+        uint32_t bb[G * KW * 4];
+        operands(sub, bb);
+        if (loc + 1 < len) {
+          if (sub == 0) {
+            landed_n(r + 1);
+            if (stp && blk == 0 && tid == 0 && r + 1 == R_TOT - 1) a.stamps[7] = gtime();
+          }
+          load_x_n(r + 1, sub, sub);
+        } else {
+          cp_commit();
+        }
+        if (sub == 0) {
+          if (wid == 0 && lane < R_TOT && a.trailers[s_rmap[lane]] != nullptr && flag(&s_there[lane]) == 0) {
+            const uint8_t *tr = a.trailers[s_rmap[lane]] + (long long)s_lmap[lane] * a.tg;
+            if (ld_rlx(tr + 24) == seq) {
+              (void)ld_sys(tr + 24);
+              __threadfence_system();
+              set_flag_val(&s_there[lane], 1);
+            }
+          }
+          if (tid == 0) refill(r, s_idx ? 1 : lag);
+          if (dbg && r < 30) dbg[2 + 2 * r] = gtime();
+          mbar_wait(full + b, (uint32_t)((r / NB) & 1));
+          if (dbg && r < 30) dbg[3 + 2 * r] = gtime();
+        }
+        const uint4 *buf = ring + b * NS * BK * 32 + lane;
+        uint4 q4[KW][NS];
+#pragma unroll
+        for (int kj = 0; kj < KW; kj++)
+#pragma unroll
+          for (int s = 0; s < NS; s++) q4[kj][s] = buf[(s * BK + (sub * NW + wid) * KW + kj) * 32];
+#pragma unroll
+        for (int kj = 0; kj < KW; kj++)
+#pragma unroll
+          for (int t = 0; t < 2; t++)
+#pragma unroll
+            for (int s = 0; s < NS; s++) {
+              uint32_t aa[4];
+              dec_i8x(t ? q4[kj][s].z : q4[kj][s].x, aa);
+              dec_i8x(t ? q4[kj][s].w : q4[kj][s].y, aa + 2);
+#pragma unroll
+              for (int g = 0; g < G; g++) {
+                const uint32_t *bg = bb + (g * KW + kj) * 4 + 2 * t;
+                mma_f16(c[g][s], aa, bg[0], bg[1]);
+              }
+            }
+        if (sub == SUB - 1 && lane == 0) mbar_arrive(empty + b);
+      }
+    }
+    cp_wait<0>();
+    __syncthreads();
+    float *red = (float *)(sm + RING_B);
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+#pragma unroll
+      for (int s = 0; s < NS; s++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          red[wid * FR + e * 32 + lane] = c[g][s][e];
+          c[g][s][e] = 0.f;
+        }
+        __syncthreads();
+        if (tid < FR) {
+          float sum = 0.f;
+#pragma unroll
+          for (int w = 0; w < NW; w++) sum = fadd_rn(sum, red[w * FR + tid]);
+          a.part[(((size_t)blk * nr + rk) * G + g) * NS * FR + s * FR + tid] = sum;
+        }
+        __syncthreads();
+      }
+    }
+    r_cur += len;
+  }
+  if (dbg) dbg[62] = gtime();
+#pragma unroll
+  for (int i = 0; i < NC; i++) {
+    const int el = tid + i * NT;
+    if (el >= ns * FR) break;
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      const int m = g * 8 + (lane & 3) * 2 + (el >> 5 & 1);
+      if (m >= T) break;
+      float acc = a.part[(((size_t)blk * nr + 0) * G + g) * NS * FR + el];
+      for (int rk = 1; rk < nr; rk++)
+        acc = fadd_rn(acc, a.part[(((size_t)blk * nr + rk) * G + g) * NS * FR + el]);
+      a.y[(long long)m * a.N + row_of(el)] = to_bf(fmul_rn(acc, sc[i]));
+    }
+  }
+  if (a.plan != nullptr && a.status != nullptr && blk == 0 && tid == 0) {
+    const unsigned long long my_plan = *(const volatile unsigned long long *)a.plan;
+    for (int rk = 0; rk < nr; rk++) {
+      if (a.trailers[rk] == nullptr || flag(&s_there[s_rfirst[rk]]) != 1) continue;
+      if (((*(const volatile unsigned long long *)(a.trailers[rk] + 16) ^ my_plan) & 0x00ffffffffffffffull) != 0ull)
+        atomicAdd(a.status + 2, 1);
+    }
+  }
+  if (stp && tid == 0) atomicMax(&a.stamps[4], (unsigned long long)gtime());
+  if (dbg) dbg[63] = gtime();
+}
+
 
 #if defined(KDACORE_EMU)
 struct EmuRun { const Args *a; const TMap *tm; };
+struct EmuRunN { const ArgsN *a; const TMap *tm; };
 bool xa_takes_emu(const Args *a) { const char *e = getenv("K31_I8_ROWS_XA"); return a->T > 8 && e && e[0] == '1'; }
+bool xa_takes_emu_n(const ArgsN *a) { const char *e = getenv("K31_I8_ROWS_XA"); return a->T > 8 && e && e[0] == '1'; }
 void emu_body(void *p) {
   const EmuRun *r = (const EmuRun *)p;
   const int G = (r->a->T + 7) / 8;
@@ -773,6 +1373,16 @@ void emu_body(void *p) {
   else if (G == 2) k_i8_rows<2>(*r->a, *r->tm);
   else k_i8_rows<3>(*r->a, *r->tm);
 }
+void emu_body_n(void *p) {
+  const EmuRunN *r = (const EmuRunN *)p;
+  const int G = (r->a->T + 7) / 8;
+  if (G > 1 && xa_takes_emu_n(r->a)) {
+    if (G == 2) k_i8_rows_xa_n<2>(*r->a, *r->tm);
+    else k_i8_rows_xa_n<3>(*r->a, *r->tm);
+  } else if (G == 1) k_i8_rows_n<1>(*r->a, *r->tm);
+  else if (G == 2) k_i8_rows_n<2>(*r->a, *r->tm);
+  else k_i8_rows_n<3>(*r->a, *r->tm);
+}
 #endif
 
 }  // namespace i8rows
@@ -782,6 +1392,7 @@ using namespace i8rows;
 extern "C" {
 
 int i8rows_args_size(void) { return (int)sizeof(Args); }
+int i8rows_args_n_size(void) { return (int)sizeof(ArgsN); }
 
 // shared memory per block
 long long i8rows_smem(int T) { return (long long)RING_B + (T <= 8 ? Shape<1>::XS_B : T <= 16 ? Shape<2>::XS_B : Shape<3>::XS_B); }
@@ -791,6 +1402,9 @@ static bool xa_on() {
   return on;
 }
 static bool xa_takes(const Args *a) { return a->T > 8 && xa_on(); }
+#ifndef KDACORE_EMU
+static bool xa_takes_n(const ArgsN *a) { return a->T > 8 && xa_on(); }
+#endif
 long long i8rows_smem_xa(int T) {
   return T <= 16 ? (long long)ShapeX<2>::RING_B + ShapeX<2>::XS_B : (long long)ShapeX<3>::RING_B + ShapeX<3>::XS_B;
 }
@@ -800,6 +1414,11 @@ bool i8rows_fits(int T, int N, int K) {
   static_assert(ShapeX<3>::RING_B + ShapeX<3>::XS_B <= 226 * 1024 && ShapeX<2>::RING_B + ShapeX<2>::XS_B <= 226 * 1024 &&
                 2 * 16 * 3 * NS * FR * 4 <= ShapeX<3>::RING_B && 2 * 16 * 2 * NS * FR * 4 <= ShapeX<2>::RING_B, "shared memory (XA)");
   return T >= 1 && T <= MAXT && N % 64 == 0 && K % (2 * RP * BK * 32) == 0 && K >= BK * 32 * NB && K <= 2 * MAXR * BK * 32;
+}
+
+bool i8rows_fits_n(int T, int N, int K, int n_ranks) {
+  return T >= 1 && T <= MAXT && N % 64 == 0 && K % (BK * 32) == 0 && K >= BK * 32 * NB &&
+         K <= I8R_MAX_RB * BK * 32 && n_ranks >= 2 && n_ranks <= I8R_MAX_RANKS;
 }
 
 // the weights' tensor map (128 bytes into `tm`): packed codes [N / 64][K / 32][4 strips][512 B] as a 2-D tensor of FP32
@@ -853,6 +1472,30 @@ static int launch(void *stream, const Args *a, const void *tm, int pdl) {
   if (a->T <= 16) return go(k_i8_rows<2>, Shape<2>::NT);
   return go(k_i8_rows<3>, Shape<3>::NT);
 }
+
+static int launch_n(void *stream, const ArgsN *a, const void *tm, int pdl) {
+  auto go = [&](auto kernel, int NT) {
+    const int smem = (int)(xa_takes_n(a) ? i8rows_smem_xa(a->T) : i8rows_smem(a->T));
+    cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if (e != cudaSuccess) return (int)e;
+    cudaLaunchConfig_t cfg = {};
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.gridDim = dim3((a->N / 16 + NS - 1) / NS);
+    cfg.blockDim = dim3(NT);
+    cfg.dynamicSmemBytes = (size_t)smem;
+    cfg.stream = (cudaStream_t)stream;
+    cfg.attrs = at;
+    cfg.numAttrs = pdl ? 1 : 0;
+    alignas(64) CUtensorMap t = *(const CUtensorMap *)tm;
+    return (int)cudaLaunchKernelEx(&cfg, kernel, *a, t);
+  };
+  if (a->T <= 8) return go(k_i8_rows_n<1>, Shape<1>::NT);
+  if (xa_takes_n(a)) return a->T <= 16 ? go(k_i8_rows_xa_n<2>, ShapeX<2>::NT) : go(k_i8_rows_xa_n<3>, ShapeX<3>::NT);
+  if (a->T <= 16) return go(k_i8_rows_n<2>, Shape<2>::NT);
+  return go(k_i8_rows_n<3>, Shape<3>::NT);
+}
 #endif
 
 // K31_CARVEOUT: the share (%) of an SM's 256 KB asked for as shared memory (a block joins an SM only if the split that
@@ -871,6 +1514,11 @@ int i8rows_carveout(int pct) {
   set(k_i8_rows<3>);
   set(k_i8_rows_xa<2>);
   set(k_i8_rows_xa<3>);
+  set(k_i8_rows_n<1>);
+  set(k_i8_rows_n<2>);
+  set(k_i8_rows_n<3>);
+  set(k_i8_rows_xa_n<2>);
+  set(k_i8_rows_xa_n<3>);
   return rc;
 #endif
 }
@@ -889,6 +1537,34 @@ int i8rows_launch(void *stream, const void *args, const void *tm, int pdl) {
   return 0;
 #else
   return launch(stream, a, tm, pdl);
+#endif
+}
+
+int i8rows_launch_n(void *stream, const void *args, const void *tm, int pdl) {
+  if (args == nullptr) return 1;
+  const ArgsN *a = (const ArgsN *)args;
+  if (!i8rows_fits_n(a->T, a->N, a->K, a->n_ranks) || a->me < 0 || a->me >= a->n_ranks || a->lag < 1 || a->lag > 2 ||
+      a->scale == nullptr || a->y == nullptr || a->part == nullptr)
+    return 1;
+  const int r_tot = a->K / (BK * 32);
+  int sum_rb = 0;
+  for (int r = 0; r < a->n_ranks; r++) {
+    if (a->xs[r] == nullptr || a->nrb[r] < 1 || a->rb0[r] < 0 || a->rb0[r] + a->nrb[r] > r_tot) return 1;
+    sum_rb += a->nrb[r];
+  }
+  if (sum_rb != r_tot) return 1;
+#if defined(KDACORE_EMU)
+  EmuRunN run{a, (const TMap *)tm};
+  for (int b = 0; b < (a->N / 16 + NS - 1) / NS; b++) {
+    blockIdx.x = b;
+    const bool xa = xa_takes_emu_n(a);
+    const int nt = a->T <= 8 ? Shape<1>::NT : xa ? ShapeX<2>::NT : (a->T <= 16 ? Shape<2>::NT : Shape<3>::NT);
+    if (!kda_emu::run_block(nt, (size_t)(xa ? i8rows_smem_xa(a->T) : i8rows_smem(a->T)), emu_body_n, &run))
+      return 2;
+  }
+  return 0;
+#else
+  return launch_n(stream, a, tm, pdl);
 #endif
 }
 

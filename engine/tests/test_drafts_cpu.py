@@ -159,5 +159,113 @@ took, r = step(5, 5, 2, per_row[:5], uniform=False)
 check("requests of different lengths", took and r[0][4:6] == (8, 1) and r[0][0] == (8, 32, 128))
 check("a table that fits neither, or prompt rows: not taken", not step(5, 5, 2, per_req[:2], uniform=False)[0] and
       not step(5, 5, 1, per_row[:5], prefills=1)[0])
+# K31_DRAFTS_PLAIN (the copy build's plan B): one conversation without a tool result drafts at most PLAIN
+from k31_engine import toolmark  # noqa: E402
+drafts.PLAIN = 4
+t7 = drafts.table("7,3,4,3,2,2,2,2")
+ag, ch = req(7), req(7)
+ag.request_id, ag.prompt_token_ids = "a", [1, 2] + list(toolmark.MARK) + [5]
+ch.request_id, ch.prompt_token_ids = "c", [1, 2, 3]
+check("K31_DRAFTS_PLAIN: one agent conversation keeps the table's 7", drafts.trim([ag], t7) == 7 and counts([ag]) == [7])
+check("K31_DRAFTS_PLAIN: one chat conversation drafts 4", drafts.trim([ch], t7) == 4 and counts([ch]) == [4])
+two = [req(7), req(7)]
+for r_, i in zip(two, "xy"):
+    r_.request_id, r_.prompt_token_ids = i, [1]
+check("K31_DRAFTS_PLAIN: two conversations take the table's count for two", drafts.trim(two, t7) == 3)
+flags._over["K31_DRAFTS_BY"] = "7,3,4,3,2,2,2,2"
+s = m.Scheduler()
+ch2 = req(7)
+ch2.request_id, ch2.prompt_token_ids = "c2", [9, 9, 9]
+s.running, s.dynamic_sd_lookup, s.num_spec_tokens = [ch2], [0, 7, 7, 7], 7
+got = s.schedule()
+check(f"K31_DRAFTS_PLAIN: the scheduler's lookup for one chat conversation is 4, the table's for more ({got})",
+      got == ([4], [0, 4, 3, 4]))
+ag2 = req(7)
+ag2.request_id, ag2.prompt_token_ids = "a2", list(toolmark.MARK)
+s = m.Scheduler()
+s.running, s.dynamic_sd_lookup, s.num_spec_tokens = [ag2], [0, 7, 7, 7], 7
+check("K31_DRAFTS_PLAIN: ... and 7 for one agent conversation", s.schedule() == ([7], [0, 7, 3, 4]))
+# K31_DRAFTS_SEG (the copy build's segment rows): one agent conversation drafts PLAIN while it reasons (K3.1's think block
+# opened by the generation prompt, not yet closed in its answer), the table's count after it
+drafts.SEG = True
+OPEN, CLOSE = list(drafts.THINK_OPEN), list(drafts.THINK_CLOSE)
+
+
+def agent_req(rid, out, think=True, d=7):
+    r_ = req(d)
+    r_.request_id = rid
+    r_.prompt_token_ids = [1, 2] + list(toolmark.MARK) + [5, 163587, 2778] + (OPEN if think else [9])
+    r_.output_token_ids = list(out)
+    return r_
+
+
+r1 = agent_req("s1", [11, 12, 13])
+check("K31_DRAFTS_SEG: an agent answer still reasoning drafts 4", drafts.reasoning(r1) and drafts.trim([r1], t7) == 4)
+r2 = agent_req("s2", [11, 12] + CLOSE + [163587, 12092, 163589, 40])
+check("... once its think block closed, the table's 7", not drafts.reasoning(r2) and drafts.trim([r2], t7) == 7)
+r3 = agent_req("s3", [11, 12, 13], think=False)
+check("... an answer whose prompt opened no think block (thinking off) is not reasoning: 7",
+      not drafts.reasoning(r3) and drafts.trim([r3], t7) == 7)
+r4 = agent_req("s4", [11, 12])
+seen = [drafts.reasoning(r4)]
+r4.output_token_ids += [13, CLOSE[0]]                     # (the closing marker split between two of the scheduler's steps)
+seen.append(drafts.reasoning(r4))
+r4.output_token_ids += CLOSE[1:] + [14]
+seen.append(drafts.reasoning(r4))
+r4.output_token_ids += [15, 16]
+seen.append(drafts.reasoning(r4))
+check(f"... a closing marker split between steps is found once whole, and the state kept after it ({seen})",
+      seen == [True, True, False, False] and r4._k31_reason[0] == len(r4.output_token_ids))
+r5 = agent_req("s5", [11] + CLOSE + [12] + OPEN + [13])
+check("... the last marker decides (a block opened again: reasoning)", drafts.reasoning(r5))
+c5 = req(7)
+c5.request_id, c5.prompt_token_ids, c5.output_token_ids = "c5", [1, 2] + OPEN, [11] + CLOSE
+check("... a chat request drafts 4 in any segment", drafts.trim([c5], t7) == 4)
+two = [agent_req("s6", [11]), agent_req("s7", [11])]
+check("... two conversations take the table's count for two", drafts.trim(two, t7) == 3)
+flags._over["K31_DRAFTS_SEG"] = "0"
+r8 = agent_req("s8", [11, 12])
+check("... the runtime flag K31_DRAFTS_SEG=0: plan B's rule (an agent request keeps 7 while reasoning)",
+      drafts.trim([r8], t7) == 7)
+flags._over.clear()
+flags._over["K31_DRAFTS_PLAIN"] = "0"
+c9 = req(7)
+c9.request_id, c9.prompt_token_ids = "c9", [3, 3]
+r9 = agent_req("s9", [11, 12])
+check("... the runtime flag K31_DRAFTS_PLAIN=0 lifts the cap (the 8-row closeness check): chat and reasoning at 7",
+      drafts.trim([c9], t7) == 7 and drafts.trim([r9], t7) == 7)
+flags._over.clear()
+flags._over["K31_DRAFTS_BY"] = "7,3,4,3,2,2,2,2"
+s = m.Scheduler()
+r10 = agent_req("s10", [11, 12])
+s.running, s.dynamic_sd_lookup, s.num_spec_tokens = [r10], [0, 7, 7, 7], 7
+got1 = s.schedule()
+r10.output_token_ids += CLOSE + [20]
+s.running = [r10]
+got2 = s.schedule()
+check(f"... the scheduler: 4 while reasoning, 7 once the block closed ({got1}, {got2})",
+      got1 == ([4], [0, 4, 3, 4]) and got2[1] == [0, 7, 3, 4])
+pre = req(0, prefill=True)
+pre.request_id, pre.prompt_token_ids = "p1", [1, 2] + OPEN
+s = m.Scheduler()
+s.running, s.dynamic_sd_lookup, s.num_spec_tokens = [pre], [0, 7, 7, 7], 7
+got = s.schedule()
+check(f"... a step of a prompt alone: its answer's first drafts are PLAIN's, not the table's 7 ({got})",
+      got == ([0], [0, 4, 3, 4]))
+s = m.Scheduler()
+s.running, s.dynamic_sd_lookup, s.num_spec_tokens = [], [0, 7, 7, 7], 7
+check("... and with nothing running", s.schedule() == ([], [0, 4, 3, 4]))
+flags._over["K31_DRAFTS_BY"] = "4,3,4,3,2,2,2,2"
+s = m.Scheduler()
+r11 = agent_req("s11", [11] + CLOSE + [12])
+s.running, s.dynamic_sd_lookup, s.num_spec_tokens = [r11], [0, 7, 7, 7], 7
+check("... the off arm's table (4 at one conversation): 4 for an agent request outside reasoning too",
+      s.schedule() == ([4], [0, 4, 3, 4]))
+flags._over.clear()
+drafts.PLAIN = 0
+drafts.SEG = False
+check("PLAIN and SEG unset (today): the table alone", drafts.trim([agent_req("s12", [11])], t7) == 7 and
+      drafts.trim([req(7)], t7) == 7)
+
 print("DRAFTS: " + ("ALL PASS" if ok else "FAILED"))
 sys.exit(0 if ok else 1)

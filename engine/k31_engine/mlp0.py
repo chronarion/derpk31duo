@@ -17,24 +17,53 @@ import torch
 GU_CFG = tuple(int(v) for v in os.environ.get("K31_LS_MLP0_GU", "8,1").split(","))     # warps per block, blocks per group
 DN_CFG = tuple(int(v) for v in os.environ.get("K31_LS_MLP0_DN", "8,4").split(","))
 MAXT = 8                                             # rows
+MAX_RANKS = 8
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 
 
-class Half:
-    """Station e's half of the MLP whose gate/up [2 units, H] and down [H, units] are int8 rows g, d (w8i.I8W)."""
+def mlp_unit_range(total_units: int, rank: int, n_ranks: int = 2) -> tuple[int, int]:
+    """Partition `total_units` on 64-unit boundaries across N = 2..8 ranks: returns (u0, U) for `rank`.
+    b_r = (total_units // 64) // N + (1 if r < (total_units // 64) % N else 0),
+    u0 = 64 * sum_{i < r} b_i, U = 64 * b_r.
+    33,792 -> [11,264]*3 (N=3); 14,336 -> [4,800, 4,800, 4,736] (N=3); % 64 == 0 and >= 1,024 for N = 2..8."""
+    tot, r, nr = int(total_units), int(rank), int(n_ranks)
+    if not 2 <= nr <= MAX_RANKS:
+        raise ValueError(f"mlp0.mlp_unit_range: n_ranks={nr} out of range 2..{MAX_RANKS}")
+    if not 0 <= r < nr:
+        raise ValueError(f"mlp0.mlp_unit_range: rank={r} out of range 0..{nr - 1}")
+    if tot <= 0 or tot % 64 != 0:
+        raise ValueError(f"mlp0.mlp_unit_range: total_units={tot} must be a positive multiple of 64")
+    blocks = tot // 64
+    q, rem = divmod(blocks, nr)
+    b_r = q + (1 if r < rem else 0)
+    if b_r == 0:
+        raise ValueError(f"mlp0.mlp_unit_range: total_units={tot} too small for n_ranks={nr}")
+    b0 = r * q + min(r, rem)
+    return 64 * b0, 64 * b_r
 
-    def __init__(self, g, d, beta: float, linear_beta, e: int):
+
+class Half:
+    """Station e's slice [u0, u0 + U) of the MLP whose gate/up [2 units, H] and down [H, units] are int8 rows g, d (w8i.I8W)."""
+
+    def __init__(self, g, d, beta: float, linear_beta, e: int, n_ranks: int = 2):
         self.H, units = g.K, g.N // 2
-        U = self.U = units // 2
-        if g.spw != 4 or d.spw != 4 or (d.N, d.K) != (g.K, units) or U % 64 or U % 32 or e not in (0, 1):
-            raise RuntimeError(f"K31_LS_MLP0: an MLP of {g.N} x {g.K} and {d.N} x {d.K}, strips {g.spw} and {d.spw}")
+        self.total_units = units
+        self.n_ranks = int(n_ranks)
+        try:
+            self.u0, self.U = mlp_unit_range(units, e, self.n_ranks)
+        except ValueError as ex:
+            raise RuntimeError(f"K31_LS_MLP0: {ex}") from ex
+        U = self.U
+        if g.spw != 4 or d.spw != 4 or (d.N, d.K) != (g.K, units) or U % 64 or U % 32 or U < 1024:
+            raise RuntimeError(f"K31_LS_MLP0: an MLP of {g.N} x {g.K} and {d.N} x {d.K}, strips {g.spw} and {d.spw}, "
+                               f"rank {e}/{self.n_ranks} ({U} units)")
         self.w, self.e = (g, d), e                   # (kept: the pointers below are theirs)
         self.kg, self.kd = g.K // 32, d.K // 32
         grp = self.kg * 2048                         # bytes of a 64-row group's codes
         q, s = g.q.data_ptr(), g.s.data_ptr()
-        self.wg, self.sg = q + e * U // 64 * grp, s + 4 * e * U
-        self.wu, self.su = q + (units + e * U) // 64 * grp, s + 4 * (units + e * U)
-        self.wd, self.sd = d.q.data_ptr() + e * U // 32 * 2048, d.s.data_ptr()      # its columns' first block of group 0
+        self.wg, self.sg = q + self.u0 // 64 * grp, s + 4 * self.u0
+        self.wu, self.su = q + (units + self.u0) // 64 * grp, s + 4 * (units + self.u0)
+        self.wd, self.sd = d.q.data_ptr() + self.u0 // 32 * 2048, d.s.data_ptr()      # its columns' first block of group 0
         self.beta, self.lbeta = float(beta), float(linear_beta) if linear_beta else -1.0
 
     def __call__(self, x, out) -> None:
@@ -90,16 +119,17 @@ def bind_draft(model, vs) -> None:
     layers = getattr(getattr(model, "model", None), "layers", None)
     if layers is None or len(layers) > len(vsplit.TAG_L):
         raise RuntimeError("K31_LS_DRAFT_MLP: no drafter of up to five layers")
+    n_ranks = getattr(vs, "n_ranks", 2)
     halves = []
     for x in layers:
         g, d = (getattr(getattr(x.mlp, n, None), "_k31_w8d", (None,))[0] for n in ("gate_up_proj", "down_proj"))
         if type(g).__name__ != "I8W" or type(d).__name__ != "I8W" or type(x.mlp.act_fn).__name__ not in ("SiluAndMul", "Act"):
             raise RuntimeError("K31_LS_DRAFT_MLP: the drafter's MLPs are not int8 rows with a SiLU between them")
-        halves.append(Half(g, d, 1e6, None, vs.me))            # (1e6 tanh(g / 1e6) is g)
+        halves.append(Half(g, d, 1e6, None, vs.me, n_ranks))    # (1e6 tanh(g / 1e6) is g)
     for x, half, tag in zip(layers, halves, vsplit.TAG_L):
         _halved(x.mlp, half, vs, tag, x.mlp.forward, f32=True)
-    _LOG(f"K31_LS_DRAFT_MLP: the drafter's {len(halves)} MLPs by halves in decode calls: this station's {halves[0].U} of "
-         f"{2 * halves[0].U} units")
+    _LOG(f"K31_LS_DRAFT_MLP: the drafter's {len(halves)} MLPs across {n_ranks} ranks in decode calls: this station's "
+         f"{halves[0].U} of {halves[0].total_units} units [{halves[0].u0}, {halves[0].u0 + halves[0].U})")
 
 
 def bind(model, vs) -> None:
@@ -109,8 +139,9 @@ def bind(model, vs) -> None:
     g, d = (getattr(getattr(mlp, n, None), "_k31_i8", None) for n in ("gate_up_proj", "down_proj"))
     if g is None or d is None or type(getattr(mlp, "act_fn", None)).__name__ != "SituAndMul":
         raise RuntimeError("K31_LS_MLP0: the first layer's MLP is not int8 rows with a SiTU between them")
-    half = Half(g[0], d[0], mlp.act_fn.beta, mlp.act_fn.linear_beta, vs.me)
+    n_ranks = getattr(vs, "n_ranks", 2)
+    half = Half(g[0], d[0], mlp.act_fn.beta, mlp.act_fn.linear_beta, vs.me, n_ranks)
     from . import vsplit
     _halved(mlp, half, vs, vsplit.TAG_M, mlp.forward)
-    _LOG(f"K31_LS_MLP0: the dense layer's MLP by halves in decode calls: this station's {half.U} of {2 * half.U} units, "
-         f"int8, up to {MAXT} rows")
+    _LOG(f"K31_LS_MLP0: the dense layer's MLP across {n_ranks} ranks in decode calls: this station's {half.U} of "
+         f"{half.total_units} units [{half.u0}, {half.u0 + half.U}), int8, up to {MAXT} rows")

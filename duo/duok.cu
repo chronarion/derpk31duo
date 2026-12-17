@@ -1037,6 +1037,294 @@ __global__ void k_x_recv(const uint8_t *land, int T, int H, int nch, int wire, c
   if (stamps != nullptr && threadIdx.x == 0) atomicMax((unsigned long long *)&stamps[nch], (unsigned long long)gtime());
 }
 
+// ------------------------------------------------------------------------------------ N-way canonical FP32 receive
+// Cross-station determinism contract (docs/nway-reduction.md):
+//   Every station sums the exact same N wire-rounded partials in strict global rank order 0 -> 1 -> ... -> N - 1
+//   using explicit FP32 __fadd_rn (no FMA contraction, no intermediate BF16 rounding) and a single round-to-nearest-even
+//   BF16 conversion at the end. Peer slot p (0 .. N - 2) holds global rank (p < me ? p : p + 1).
+struct XRecvNArgs {
+  const uint8_t *peers[DUO_MAX_PEERS];   // peers[0..n_ranks-2]: landing slot base per peer (canonical rank order)
+  const uint16_t *own;                   // [T, H] BF16
+  const unsigned long long *my_cks;      // [2] checksums of h (or nullptr)
+  const unsigned long long *owner_p;     // plan word pointer (or nullptr -> my_owner)
+  uint16_t *out;                         // [T, H] BF16 output
+  uint64_t *stamps;                      // [nch + 2] (or nullptr)
+  unsigned *status;                      // [12 + 4 * P]
+  const uint64_t *seq_ctr;               // forward counter (or nullptr)
+  const uint16_t *hsrc;                  // dump h source (or nullptr)
+  const long long *nrows;                // step real rows (or nullptr)
+  uint8_t *dump;                         // mapped dump buffer (or nullptr)
+  uint64_t seq;                          // tag (+ *seq_ctr * 256)
+  unsigned long long my_owner;           // fallback if owner_p == nullptr
+  uint64_t timeout_ns;
+  long long row0;
+  int T, H, nch, wire;
+  int hcols, dump_rows;
+  unsigned stamp_mask;
+  int seq_col;
+  int n_ranks;                           // 2 .. 8
+  int me;                                // 0 .. n_ranks - 1
+};
+
+template <int NR>
+DEV float x_reduce_f32([[maybe_unused]] int nr, int me, float vo, const float *vp) {
+  if constexpr (NR > 0) {
+    float acc = (me == 0) ? vo : vp[0];
+#pragma unroll
+    for (int r = 1; r < NR; r++) {
+      const float v = (r == me) ? vo : vp[r < me ? r : r - 1];
+      acc = __fadd_rn(acc, v);
+    }
+    return acc;
+  } else {
+    float acc = (me == 0) ? vo : vp[0];
+    for (int r = 1; r < nr; r++) {
+      const float v = (r == me) ? vo : vp[r < me ? r : r - 1];
+      acc = __fadd_rn(acc, v);
+    }
+    return acc;
+  }
+}
+
+template <int NR>
+__global__ void k_x_recv_n(XRecvNArgs a, int bpc) {
+  constexpr int NP_CAP = NR > 0 ? NR - 1 : DUO_MAX_PEERS;
+  const int nr = NR > 0 ? NR : a.n_ranks;
+  const int np = nr - 1;
+  uint64_t seq = a.seq;
+  if (a.seq_ctr != nullptr) seq += *(const volatile uint64_t *)a.seq_ctr * 256ull;
+  uint64_t *stamps = a.stamps;
+  if (stamps != nullptr && a.stamp_mask != 0u && ((seq >> 8) & a.stamp_mask) != 0ull) stamps = nullptr;
+  const unsigned long long my_owner = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
+  const int c = blockIdx.x / bpc, part = blockIdx.x % bpc, ck = a.H / a.nch;
+  const size_t sl = x_slot(a.T, ck, a.wire), pay = x_payload(a.T, ck, a.wire);
+  __shared__ uint32_t s_ok_mask;
+  __shared__ int dumpit;
+  __shared__ unsigned long long dk[2];
+  if (threadIdx.x == 0) {
+    dumpit = 0;
+    const unsigned F = a.seq_ctr != nullptr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+    const uint64_t t0 = gtime();
+    unsigned sp = 0u;
+    uint32_t pending = (1u << np) - 1u;
+    uint32_t got_mask = 0u;
+    while (pending != 0u) {
+      for (int p = 0; p < np; p++) {
+        if (!(pending & (1u << p))) continue;
+        const uint8_t *tr = a.peers[p] + c * sl + pay;
+        if (ld_acq(tr + 24) == seq) {
+          got_mask |= (1u << p);
+          pending &= ~(1u << p);
+        }
+      }
+      if (pending == 0u) break;
+      if ((++sp & 255u) != 0u) continue;
+      const int g = x_give_up(t0, a.timeout_ns, a.status, F);
+      if (g == 0) continue;
+      if (g == 1 && (F != 0u || part == 0) && a.status != nullptr) {
+        int mp = 0;
+        while (mp < np && !(pending & (1u << mp))) mp++;
+        const uint8_t *tr = a.peers[mp] + c * sl + pay;
+        atomicAdd(a.status, 1u);
+        atomicExch(a.status + 5, (unsigned)seq);
+        atomicExch(a.status + 6, (unsigned)ld_acq(tr + 24));
+      }
+      break;
+    }
+    __threadfence_system();
+    s_ok_mask = got_mask;
+    if (part == 0) {
+      for (int p = 0; p < np; p++) {
+        if (!(got_mask & (1u << p))) continue;
+        const volatile uint64_t *pt = (const volatile uint64_t *)(a.peers[p] + c * sl + pay);
+        if (a.status != nullptr) {
+          if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) {
+            atomicAdd(a.status + 1, 1u);
+            if (atomicCAS(a.status + 7, 0u, (unsigned)seq) == 0u && a.dump != nullptr && a.hsrc != nullptr) {
+              dumpit = 1;
+              dk[0] = pt[0];
+              dk[1] = pt[1];
+            }
+          }
+          if (((pt[2] ^ my_owner) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1u);
+          if (F != 0u && (seq & 127ull) == 1ull)
+            *(volatile unsigned *)(a.status + 12 + 4 * p + (F & 3u)) =
+                ((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56);
+        }
+      }
+      if (pending == 0u && stamps != nullptr) {
+        stamps[c] = gtime();
+        if (a.seq_col >= 0) stamps[a.seq_col] = seq;
+      }
+    }
+  }
+  __syncthreads();
+  if (dumpit) {
+    const int rows = a.T < a.dump_rows ? a.T : a.dump_rows;
+    const size_t words = (size_t)rows * a.hcols;
+    uint16_t *dst = (uint16_t *)(a.dump + 128);
+    for (size_t i = threadIdx.x; i < words; i += blockDim.x) dst[i] = a.hsrc[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      volatile unsigned long long *hd = (volatile unsigned long long *)a.dump;
+      hd[1] = seq;
+      hd[2] = (unsigned long long)a.T;
+      hd[3] = a.nrows != nullptr ? (unsigned long long)*(const volatile long long *)a.nrows : ~0ull;
+      hd[4] = (unsigned long long)a.row0;
+      hd[5] = (unsigned long long)rows;
+      hd[6] = dk[0];
+      hd[7] = dk[1];
+      hd[8] = a.my_cks[0];
+      hd[9] = a.my_cks[1];
+      hd[10] = (unsigned long long)a.hcols;
+      __threadfence_system();
+      hd[0] = 0x4C53444D50ull;
+      __threadfence_system();
+    }
+  }
+  const uint32_t ok_mask = s_ok_mask;
+  if (!a.wire) {
+    const int n8 = a.T * ck / 8;
+    for (int i = part * blockDim.x + threadIdx.x; i < n8; i += bpc * blockDim.x) {
+      const int t = i / (ck / 8), k8 = i - t * (ck / 8);
+      const size_t at = (size_t)t * a.H + (size_t)c * ck + k8 * 8;
+      const uint4 o = *(const uint4 *)(a.own + at);
+      const uint32_t o4[4] = {o.x, o.y, o.z, o.w};
+      uint4 pv[NP_CAP];
+#pragma unroll
+      for (int p = 0; p < NP_CAP; p++) {
+        if (NR > 0 || p < np) {
+          const uint8_t *src = a.peers[p] + c * sl;
+          pv[p] = (ok_mask & (1u << p)) ? __ldcg((const uint4 *)src + i) : make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      uint32_t r4[4];
+#pragma unroll
+      for (int h = 0; h < 4; h++) {
+        float plo[NP_CAP], phi[NP_CAP];
+#pragma unroll
+        for (int p = 0; p < NP_CAP; p++) {
+          if (NR > 0 || p < np) {
+            const uint32_t w = (h == 0) ? pv[p].x : (h == 1) ? pv[p].y : (h == 2) ? pv[p].z : pv[p].w;
+            plo[p] = bf2f(w & 0xffffu);
+            phi[p] = bf2f(w >> 16);
+          }
+        }
+        const uint16_t lo = f2bf(x_reduce_f32<NR>(nr, a.me, bf2f(o4[h] & 0xffffu), plo));
+        const uint16_t hi = f2bf(x_reduce_f32<NR>(nr, a.me, bf2f(o4[h] >> 16), phi));
+        r4[h] = (uint32_t)lo | ((uint32_t)hi << 16);
+      }
+      *(uint4 *)(a.out + at) = make_uint4(r4[0], r4[1], r4[2], r4[3]);
+    }
+  } else {
+    const int ng = ck / X_QG, lane = threadIdx.x & 31, wpb = blockDim.x / 32;
+    for (int gi = part * wpb + threadIdx.x / 32; gi < a.T * ng; gi += bpc * wpb) {
+      const int t = gi / ng, q = gi - t * ng;
+      const size_t at = (size_t)t * a.H + (size_t)c * ck + q * X_QG + lane;
+      float sc_own;
+      const int8_t qo = x_q8(bf2f(a.own[at]), sc_own);
+      const float vo = __fmul_rn((float)qo, sc_own);
+      float vp[NP_CAP];
+#pragma unroll
+      for (int p = 0; p < NP_CAP; p++) {
+        if (NR > 0 || p < np) {
+          if (ok_mask & (1u << p)) {
+            const uint8_t *src = a.peers[p] + c * sl;
+            const float *scales = (const float *)(src + (size_t)a.T * ck);
+            vp[p] = __fmul_rn((float)(int8_t)__ldcg((const unsigned char *)src + (size_t)t * ck + q * X_QG + lane),
+                              __ldcg(scales + gi));
+          } else {
+            vp[p] = 0.f;
+          }
+        }
+      }
+      a.out[at] = f2bf(x_reduce_f32<NR>(nr, a.me, vo, vp));
+    }
+  }
+  __syncthreads();
+  if (stamps != nullptr && threadIdx.x == 0)
+    atomicMax((unsigned long long *)&stamps[a.nch], (unsigned long long)gtime());
+}
+
+// ------------------------------------------------------------------------------------ N-way KDA head-slice gather
+// Variable-width column gather for K31_LS_KDA_HEADS (N > 2, kda_exchange): each station sends its own [T, cols[me]]
+// BF16 head slice as a 1-chunk message; this kernel polls every peer p's trailer at peers[p] + T * cols[r_p] * 2,
+// checks the plan word (low 56 bits) and control byte (per-peer status slot 12 + 4 * p + (F & 3)), and scatters own
+// plus all arrived peers (zeros on Rule 5 timeout) into canonical [T, H_total] output at [col0[r] : col0[r] + cols[r]).
+struct GatherArgsN {
+  const uint8_t *peers[DUO_MAX_PEERS];   // peers[0..n_ranks-2]: landing slot base per peer (canonical rank order)
+  const uint16_t *own;                   // [T, cols[me]] BF16
+  const unsigned long long *owner_p;     // plan word pointer (or nullptr -> my_owner)
+  uint16_t *out;                         // [T, H_total] BF16 output
+  unsigned *status;                      // [12 + 4 * P] (or nullptr)
+  const uint64_t *seq_ctr;               // forward counter (or nullptr)
+  uint64_t seq;                          // tag (+ *seq_ctr * 256)
+  unsigned long long my_owner;           // fallback if owner_p == nullptr
+  uint64_t timeout_ns;
+  int col0[DUO_MAX_PEERS + 1];           // starting column in out for global rank r (multiple of 8)
+  int cols[DUO_MAX_PEERS + 1];           // column width for global rank r (multiple of 8)
+  int T;                                 // rows (1 .. X_MAXT)
+  int H_total;                           // output width (multiple of 8)
+  int n_ranks;                           // 2 .. DUO_MAX_PEERS + 1
+  int me;                                // 0 .. n_ranks - 1
+};
+static_assert(sizeof(GatherArgsN) == 200, "GatherArgsN ABI mismatch with duo/duolink.py");
+
+__global__ void k_x_gather_n(GatherArgsN a, int bpc) {
+  const int r = blockIdx.x / bpc, part = blockIdx.x % bpc;
+  const int cols = a.cols[r], col0 = a.col0[r];
+  const int c8 = cols / 8, n8 = a.T * c8;
+  if (r == a.me) {
+    for (int i = part * blockDim.x + threadIdx.x; i < n8; i += bpc * blockDim.x) {
+      const int t = i / c8, k8 = i - t * c8;
+      *(uint4 *)(a.out + (size_t)t * a.H_total + col0 + k8 * 8) = ((const uint4 *)a.own)[i];
+    }
+    return;
+  }
+  const int p = r < a.me ? r : r - 1;
+  const uint8_t *src = a.peers[p];
+  const uint8_t *tr = src + (size_t)a.T * cols * 2;
+  __shared__ int ok;
+  if (threadIdx.x == 0) {
+    uint64_t seq = a.seq;
+    if (a.seq_ctr != nullptr) seq += *(const volatile uint64_t *)a.seq_ctr * 256ull;
+    const unsigned long long my_owner =
+        a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
+    const unsigned F = a.seq_ctr != nullptr ? (unsigned)((seq >> 8) & 0x7fffffffull) : 0u;
+    const volatile uint64_t *ps = (const volatile uint64_t *)(tr + 24);
+    const uint64_t t0 = gtime();
+    unsigned sp = 0u;
+    ok = 1;
+    while (ld_acq(ps) != seq) {
+      if ((++sp & 255u) != 0u) continue;
+      const int g = x_give_up(t0, a.timeout_ns, a.status, F);
+      if (g == 0) continue;
+      if (g == 1 && (F != 0u || part == 0) && a.status != nullptr) {
+        atomicAdd(a.status, 1u);
+        atomicExch(a.status + 5, (unsigned)seq);
+        atomicExch(a.status + 6, (unsigned)ld_acq(ps));
+      }
+      ok = 0;
+      break;
+    }
+    __threadfence_system();
+    if (ok && part == 0 && a.status != nullptr) {
+      const volatile uint64_t *pt = (const volatile uint64_t *)tr;
+      if (((pt[2] ^ my_owner) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1u);
+      if (F != 0u && (seq & 127ull) == 1ull)
+        *(volatile unsigned *)(a.status + 12 + 4 * p + (F & 3u)) =
+            ((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56);
+    }
+  }
+  __syncthreads();
+  const bool got = ok != 0;
+  for (int i = part * blockDim.x + threadIdx.x; i < n8; i += bpc * blockDim.x) {
+    const int t = i / c8, k8 = i - t * c8;
+    const uint4 v = got ? __ldcg((const uint4 *)src + i) : make_uint4(0u, 0u, 0u, 0u);
+    *(uint4 *)(a.out + (size_t)t * a.H_total + col0 + k8 * 8) = v;
+  }
+}
+
 // A big message's thread blocks per chunk (both kernels of duok_x_send3 / duok_x_recv3): X_BPC, or with duok_x_blocks(n) one
 // per 32 KiB of the chunk's payload, X_BPC .. n. A block's loop waits for memory once a value group, so eight of them took
 // 2.9 ms each way for a prompt chunk of 8,192 rows
@@ -1415,6 +1703,61 @@ int duok_x_recv3(void *stream, const void *land, int T, int H, int nch, int wire
                                                   (const uint64_t *)seq_ctr, (const uint16_t *)hsrc, hcols,
                                                   (const long long *)nrows, row0, (uint8_t *)dump, dump_rows,
                                                   (const unsigned long long *)owner_p, stamp_mask, seq_col, bpc);
+  return (int)cudaGetLastError();
+}
+
+int duok_x_recv_n_size(void) { return (int)sizeof(XRecvNArgs); }
+
+int duok_x_recv_n(void *stream, const void *args) {
+  if (args == nullptr) return (int)cudaErrorInvalidValue;
+  const XRecvNArgs a = *(const XRecvNArgs *)args;
+  if (a.n_ranks < 2 || a.n_ranks > DUO_MAX_PEERS + 1 || a.me < 0 || a.me >= a.n_ranks)
+    return (int)cudaErrorInvalidValue;
+  if (a.T < 1 || a.T > X_MAXT || a.nch < 1 || a.H % a.nch || (a.H / a.nch) % (a.wire ? X_QG : 8))
+    return (int)cudaErrorInvalidValue;
+  if (a.own == nullptr || a.out == nullptr) return (int)cudaErrorInvalidValue;
+  for (int p = 0; p < a.n_ranks - 1; p++)
+    if (a.peers[p] == nullptr) return (int)cudaErrorInvalidValue;
+  const int bpc = x_bpc(a.T, a.H / a.nch, a.wire);
+  const cudaStream_t st = (cudaStream_t)stream;
+  switch (a.n_ranks) {
+    case 2:
+      k_x_recv_n<2><<<a.nch * bpc, 256, 0, st>>>(a, bpc);
+      break;
+    case 3:
+      k_x_recv_n<3><<<a.nch * bpc, 256, 0, st>>>(a, bpc);
+      break;
+    case 4:
+      k_x_recv_n<4><<<a.nch * bpc, 256, 0, st>>>(a, bpc);
+      break;
+    default:
+      k_x_recv_n<0><<<a.nch * bpc, 256, 0, st>>>(a, bpc);
+      break;
+  }
+  return (int)cudaGetLastError();
+}
+
+int duok_gather_args_n_size(void) { return (int)sizeof(GatherArgsN); }
+
+int duok_x_gather_n(void *stream, const void *args) {
+  if (args == nullptr) return (int)cudaErrorInvalidValue;
+  const GatherArgsN a = *(const GatherArgsN *)args;
+  if (a.n_ranks < 2 || a.n_ranks > DUO_MAX_PEERS + 1 || a.me < 0 || a.me >= a.n_ranks)
+    return (int)cudaErrorInvalidValue;
+  if (a.T < 1 || a.T > X_MAXT || a.H_total < 8 || (a.H_total & 7) != 0)
+    return (int)cudaErrorInvalidValue;
+  if (a.own == nullptr || a.out == nullptr) return (int)cudaErrorInvalidValue;
+  for (int p = 0; p < a.n_ranks - 1; p++)
+    if (a.peers[p] == nullptr) return (int)cudaErrorInvalidValue;
+  int max_cols = 0;
+  for (int r = 0; r < a.n_ranks; r++) {
+    if (a.cols[r] < 8 || (a.cols[r] & 7) != 0 || a.col0[r] < 0 || (a.col0[r] & 7) != 0 ||
+        a.col0[r] + a.cols[r] > a.H_total)
+      return (int)cudaErrorInvalidValue;
+    if (a.cols[r] > max_cols) max_cols = a.cols[r];
+  }
+  const int bpc = x_bpc(a.T, max_cols, 0);
+  k_x_gather_n<<<a.n_ranks * bpc, 256, 0, (cudaStream_t)stream>>>(a, bpc);
   return (int)cudaGetLastError();
 }
 }

@@ -9,18 +9,23 @@ context, logged), else both stock kernels as they were called.
 K31_COMMIT_HEADS (default 1; used only with K31_LS_KDA_HEADS=1): where the lockstep splits the KDA layers' decode by heads,
 a station folds its own 48 heads only (commitcap.own_heads): the others' states are stale there and never read.
 
-With this, K31_COMMIT_CAP and K31_COMMIT_F32 (other forms of the same two kernels) do nothing."""
+With this, K31_COMMIT_CAP and K31_COMMIT_F32 (other forms of the same two kernels) do nothing.
+
+K31_KDA_ROWS (kdarows.py, default 1): the kernel's variant (5, 6 or 8 tokens a request at most) by the committing step's
+rows, not the records' room (8 at DRAFTS=7), which stays their stride: a step of 5 rows or fewer folds with today's."""
 import ctypes
 import os
 import sys
 
 import torch
 
+from . import kdarows
+
 ON = os.environ.get("K31_COMMIT_CUDA", "0") == "1"
 LIB = os.environ.get("K31_COMMIT_CUDA_LIB", "/engine/band/libkdacommit.so")
 BLOCKS = int(os.environ.get("K31_COMMIT_CUDA_BLOCKS", "0") or 0)          # 0: one per SM
 STOCK, STOCK_CONV = "_commit_kda_state_kernel", "_compact_conv_state_kernel"
-K, HIST, MAXQ, MAXR = 128, 3, 6, 16
+K, HIST, MAXQ, MAXR = 128, 3, 8, 16               # (MAXQ 8 since the copy drafts' 8-row steps; 6 before)
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 _S: dict = {"lib": None, "ctx": None, "static": {}, "held": None, "n": 0, "said": set()}
 
@@ -117,9 +122,11 @@ def _static(ctx):
     return a
 
 
-def launch(a, slots: torch.Tensor, reqs: int, h0: int, nh: int) -> None:
+def launch(a, slots: torch.Tensor, reqs: int, h0: int, nh: int, rows: int = None) -> None:
+    """rows: the most rows a request had in the committing step (kdarows), which picks the variant; None: the room a.q."""
     a.slots, a.slot_stride, a.reqs, a.h0, a.nh = slots.data_ptr(), max(1, slots.stride(0)), reqs, h0, nh
-    rc = lib().kdacommit_launch(torch.cuda.current_stream().cuda_stream, ctypes.byref(a), a.blocks, a.q)
+    rc = lib().kdacommit_launch(torch.cuda.current_stream().cuda_stream, ctypes.byref(a), a.blocks,
+                                kdarows.q_for(a.q, rows))
     if rc:
         raise RuntimeError(f"K31_COMMIT_CUDA: launch failed ({rc})")
 
@@ -154,7 +161,7 @@ class _Fold:
                 return self.stock[grid](*args, **kw)
             from .commitcap import own_heads
             h0, nh = own_heads(a.heads)
-            launch(a, args[11], grid[1], h0, nh)          # (args[11]: the requests' source slots)
+            launch(a, args[11], grid[1], h0, nh, kdarows.commit_rows())     # (args[11]: the requests' source slots)
             _S["n"] += 1
             if _S["n"] in (1, 1000):
                 _LOG(f"K31_COMMIT_CUDA: {_S['n']} commits (heads {h0}-{h0 + nh - 1}, {grid[1]} requests)")

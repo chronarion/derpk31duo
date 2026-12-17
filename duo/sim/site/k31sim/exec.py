@@ -43,56 +43,129 @@ class _Event:
     wait = synchronize
 
 
+def parse_link_fails(spec: str) -> set:
+    """Parse comma-separated pairwise link specs (e.g. 'A-B' or 'A-B,C-A') into unordered role pairs."""
+    out = set()
+    for item in (spec or "").split(","):
+        parts = [p.strip() for p in item.split("-") if p.strip()]
+        if len(parts) == 2 and parts[0] != parts[1]:
+            out.add(frozenset(parts))
+    return out
+
+
 class FakeLS:
-    """What duomode.py and lsadmit.py use of lockstep.LockStep."""
+    """What duomode.py and lsadmit.py use of lockstep.LockStep (N >= 2 simulated stations over UDP)."""
 
     def __init__(self, role: str):
         self.role, self.serving = role, True
         self.seq = torch.zeros(1, dtype=torch.int64)
         self.status = torch.zeros(16, dtype=torch.int32)
         self.ctl = 0
-        self.peer = {}                         # forward -> (control byte, batch signature)
+        self.link_file = os.environ.get("SIM_LINK_FILE", "")
+        self.link_fail_env = os.environ.get("SIM_LINK_FAIL", "")
+        raw_peers = os.environ.get("SIM_PEERS", "") or os.environ["SIM_PEER"]
+        self.peers = [(h.strip(), int(p.strip())) for item in raw_peers.split(",") if item.strip()
+                      for h, p in (item.rsplit(":", 1),)]
+        raw_roles = os.environ.get("SIM_PEER_ROLES", "")
+        if raw_roles.strip():
+            self.peer_roles = [x.strip() for x in raw_roles.split(",") if x.strip()]
+        elif len(self.peers) == 1:
+            self.peer_roles = ["B" if role == "A" else "A"]
+        else:
+            self.peer_roles = [f"P{i}" for i in range(len(self.peers))]
+        self.peer_idx = {r: i for i, r in enumerate(self.peer_roles)}
+        self.peers_recv = {}                   # forward -> {peer_idx: (control byte, batch signature)}
+        self.peer = {}                         # forward -> (control byte, batch signature) of peer 0 (N = 2 compat)
         self.mine = {}
+        self.checked = set()
         self.cond = threading.Condition()
-        host, port = os.environ["SIM_PEER"].rsplit(":", 1)
-        self.to = (host, int(port))
+        self.to = self.peers[0]
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", int(os.environ["SIM_PORT"])))
         self.out = queue.Queue()
         threading.Thread(target=self._recv, daemon=True).start()
         threading.Thread(target=self._send, daemon=True).start()
 
+    def _dropped_links(self) -> set:
+        """Pairwise links currently cut (from SIM_LINK_FILE when configured, else SIM_LINK_FAIL)."""
+        if self.link_file:
+            if not os.path.exists(self.link_file):
+                return set()
+            try:
+                with open(self.link_file) as f:
+                    text = f.read().strip()
+            except OSError:
+                return set()
+            return parse_link_fails(text or self.link_fail_env or "A-B")
+        return parse_link_fails(self.link_fail_env)
+
     def _send(self):
-        """This station's messages leave when its own half of the forward is done (a station that dies before: lost)."""
+        """This station's messages leave when its own share of the forward is done (a station that dies before: lost)."""
         while True:
-            at, msg = self.out.get()
+            item = self.out.get()
+            if item is None:
+                break
+            at, msg = item
             time.sleep(max(0.0, at - time.monotonic()))
-            self.sock.sendto(msg, self.to)
+            dropped = self._dropped_links()
+            for peer_role, to in zip(self.peer_roles, self.peers):
+                if frozenset((self.role, peer_role)) in dropped:
+                    continue
+                try:
+                    self.sock.sendto(msg, to)
+                except OSError:
+                    break
 
     def _recv(self):
         while True:
-            d = json.loads(self.sock.recv(65536))
+            try:
+                raw = self.sock.recv(65536)
+            except OSError:
+                break
+            d = json.loads(raw)
+            sender = d.get("r")
+            if sender and frozenset((self.role, sender)) in self._dropped_links():
+                continue
             with self.cond:
-                self.peer[d["s"]] = (d["b"], d["sig"])
-                self._match(d["s"])
+                idx = self.peer_idx.get(sender, 0)
+                s = d["s"]
+                self.peers_recv.setdefault(s, {})[idx] = (d["b"], d["sig"])
+                if idx == 0:
+                    self.peer[s] = (d["b"], d["sig"])
+                self._match(s)
                 self.cond.notify_all()
 
+    def close(self):
+        self.out.put(None)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
     def _match(self, s):
-        if s in self.peer and s in self.mine and self.peer[s][1] != self.mine[s]:
-            if int(self.status[1]) == 0:
-                self.status[7] = (s * 256 + 1) & 0x7FFFFFFF
-                LOG(f"forward {s}: this station's batch {self.mine[s]}, the other's {self.peer[s][1]}")
-            self.status[1] += 1
+        if s not in self.mine:
+            return
+        for idx, (_b, sig) in self.peers_recv.get(s, {}).items():
+            if (s, idx) in self.checked:
+                continue
+            self.checked.add((s, idx))
+            if sig != self.mine[s]:
+                if int(self.status[1]) == 0:
+                    self.status[7] = (s * 256 + 1) & 0x7FFFFFFF
+                    who = self.peer_roles[idx] if idx < len(self.peer_roles) else str(idx)
+                    LOG(f"forward {s}: this station's batch {self.mine[s]}, station {who}'s {sig}")
+                self.status[1] += 1
 
     def send(self, s, sig, at):
         with self.cond:
             self.mine[s] = sig
-            self.out.put((at, json.dumps({"s": s, "b": self.ctl, "sig": sig}).encode()))
+            self.out.put((at, json.dumps({"r": self.role, "s": s, "b": self.ctl, "sig": sig}).encode()))
             self._match(s)
 
     def wait(self, s, until) -> bool:
+        want = len(self.peers)
         with self.cond:
-            while s not in self.peer:
+            while len(self.peers_recv.get(s, ())) < want:
                 t = until - time.monotonic()
                 if t <= 0:
                     return False
@@ -106,8 +179,12 @@ class FakeLS:
         self.set_ctl(0x80 if on else 0, 0x80)
 
     def peer_byte(self, f):
-        v = self.peer.get(int(f))
+        v = self.peers_recv.get(int(f), {}).get(0)
         return None if v is None else v[0]
+
+    def peer_bytes(self, f):
+        rec = self.peers_recv.get(int(f), {})
+        return tuple(rec[i][0] if i in rec else None for i in range(len(self.peers)))
 
 
 class Req:
@@ -149,11 +226,12 @@ class SimExecutor(Executor):
             from k31_engine import drafts
             if drafts.ON:                      # (as hook.py's _patch_scheduler: the drafts' trim innermost, then the
                 drafts.patch(S)                # admission around it; without it the simulation's steps are not the GPU's)
-            lsadmit.patch(S, LOG)
+            fls = FakeLS(os.environ["SIM_ROLE"])
+            lsadmit.patch(S, LOG, n_ranks=1 + len(fls.peers))
             lsadmit.patch_core(C)
             self.dm = duomode
             self.duo = d = duomode.DUO
-            d.ls = FakeLS(os.environ["SIM_ROLE"])
+            d.ls = fls
             d.cur = duomode.HOME
             d.ls.status[10] = d.hold_ms
             if duomode.CTL:

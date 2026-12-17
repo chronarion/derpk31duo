@@ -2,7 +2,9 @@
 (-DKDACORE_EMU, kdacore_emu.h: one block as 256 fibers, the tensor-core operations written out from their fragment
 layouts) against plain-torch references of the four kernels it replaces (recoverssm_standins.py for the convolution
 and the verify). Indices, layouts, the chunked form of the verify, short and null requests, head ranges and
-by-heads column orders; not the GPU's instructions (tests/test_kda_core.py).
+by-heads column orders; not the GPU's instructions (tests/test_kda_core.py). K31_KDA_ROWS (kdarows.py): the 5-row variant in
+records of 8 rows (a 4-draft step of the copy build) against the references, and bit for bit what it computes in records
+of 5 (today's DRAFTS=4).
   nice -n 19 python3 -I tests/test_kda_core_cpu.py     (in the image; cores 60-63; about a minute)"""
 import os
 import subprocess
@@ -105,7 +107,8 @@ def ulp16(a, b):
     return (o(a) - o(b)).abs()
 
 
-def run(name, H, Q, rows, slot_ids, T=None, h0=0, nh=None, byheads=False, message=False):
+def run(name, H, Q, rows, slot_ids, T=None, h0=0, nh=None, byheads=False, message=False, q=None):
+    """q: the variant's rows (kdarows.q_for); None: the room Q, as Core.launch without a bound."""
     nh = H - h0 if nh is None else nh
     lay = Layer(H, Q)
     dim, n = lay.dim, len(rows)
@@ -155,7 +158,7 @@ def run(name, H, Q, rows, slot_ids, T=None, h0=0, nh=None, byheads=False, messag
                           cnt=ctypes.addressof(cnt), status=ctypes.addressof(status), tag=9, f16=1, payload=T * 16 * K, src_off=4096,
                           dst_base=8192, ring_k=16, timeout_ns=10 ** 9).items():
             setattr(a, nm, v)
-    rc = kdacore.lib().kdacore_launch(None, ctypes.byref(a), nh, n, core.q, 0)
+    rc = kdacore.lib().kdacore_launch(None, ctypes.byref(a), nh, n, core.q if q is None else q, 0)
     check(f"{name}: runs", rc == 0, f"(rc {rc})")
     if rc:
         return
@@ -209,5 +212,51 @@ run("by heads: heads 2-3 of 4", 4, 5, [4], [2], T=5, h0=2, nh=2, byheads=True)
 run("7 rows (6 drafts)", 2, 7, [7], [1])
 run("8 rows", 2, 8, [8], [1])
 run("16 heads of 24, two messages, two requests", 24, 5, [5, 5], [1, 2], h0=8, nh=16, message=True)
+# K31_KDA_ROWS: records of 8 rows (DRAFTS=7), a step of 5 rows or fewer on the 5-row variant
+run("5 rows in records of 8, the 5-row variant", 2, 8, [5], [1], q=5)
+run("3 of 8 rows in records of 8, the 5-row variant", 2, 8, [3], [2], T=5, q=5)
+run("two requests (5, 2 rows) in records of 8, the 5-row variant", 2, 8, [5, 2], [3, 1], q=5)
+run("by heads in records of 8, the 5-row variant: heads 2-3 of 4", 4, 8, [5], [1], h0=2, nh=2, byheads=True, q=5)
+run("16 heads of 24 in records of 8, two messages, the 5-row variant", 24, 8, [5, 4], [1, 2], h0=8, nh=16, message=True,
+    q=5)
+
+
+def rooms_alike():
+    """The 5-row variant on the same rows in records of 5 and of 8: the same bits (the records' room is only their stride,
+    and the convolution state's length)."""
+    torch.manual_seed(31)
+    H, dim = 4, 4 * K
+    five = Layer(H, 5)
+    eight = Layer(H, 8)
+    for k_ in ("conv_w", "A_log", "dt_bias", "fb_w", "fb", "fb_s", "nw"):
+        setattr(eight, k_, getattr(five, k_))
+    eight.state = five.state
+    eight.conv[:, :7] = five.conv
+    rows, slot_ids = [5, 3], [1, 2]
+    qsl = torch.tensor([0, 5, 8], dtype=torch.int32)
+    slots = torch.tensor(slot_ids, dtype=torch.int32)
+    p = torch.randn(8, (4 * dim + K + H + 127) // 128 * 128).to(torch.bfloat16)
+    outs = []
+    for lay in (five, eight):
+        st0 = lay.state.clone()
+        core = kdacore.Core(**lay.ops())
+        out = torch.full((8, dim), 7.0, dtype=torch.bfloat16)
+        a = core.a
+        a.cq, a.ck, a.cv, a.cg, a.cfa, a.cbeta = 0, dim, 2 * dim, 3 * dim, 4 * dim, 4 * dim + K
+        a.p, a.ld, a.out, a.out_ld, a.out_g = p.data_ptr(), p.stride(0), out.data_ptr(), dim, 8 * K
+        a.qsl, a.slots, a.slot_stride, a.h0 = qsl.data_ptr(), slots.data_ptr(), 1, 0
+        rc = kdacore.lib().kdacore_launch(None, ctypes.byref(a), H, 2, 5, 0)
+        outs.append((rc, out, lay.conv[:, :7].clone(), lay.rec.correction[:, :, :5].clone(),
+                     lay.rec.key_gate[:, :, :5].clone(), torch.equal(lay.state, st0)))
+    (r5, o5, c5, u5, k5, s5), (r8, o8, c8, u8, k8, s8) = outs
+    eq = lambda x, y: torch.equal(x.view(torch.int16) if x.dtype == torch.bfloat16 else x.view(torch.int32),   # noqa: E731
+                                  y.view(torch.int16) if y.dtype == torch.bfloat16 else y.view(torch.int32))
+    rec = all(eq(u5[b, :, :r], u8[b, :, :r]) and eq(k5[b, :, :r], k8[b, :, :r]) for b, r in enumerate(rows))
+    check("the 5-row variant in records of 8 and of 5: the same bits (outputs, convolution states, records)",
+          r5 == 0 and r8 == 0 and eq(o5, o8) and eq(c5, c8) and rec and s5 and s8,
+          f"(rc {r5}/{r8}; outputs {eq(o5, o8)}, convolution states {eq(c5, c8)}, records {rec})")
+
+
+rooms_alike()
 print("KDA CORE CPU: " + ("ALL PASS" if not fails else "FAILED: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

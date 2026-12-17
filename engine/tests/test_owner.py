@@ -72,8 +72,9 @@ worse = (np.abs(s1 - 0.5) > np.abs(s0 - 0.5) + 1e-12) & ~inside
 check(f"no moved layer ends farther from the target ({int(worse.sum())})", not worse.any())
 mv = o.moved(th)
 diff = o.table != o3.table
-check(f"moved(): {int((mv == 1).sum())} experts to A, {int((mv == -1).sum())} to B, exactly where the tables differ",
-      np.array_equal(mv != 0, diff) and np.array_equal(mv == -1, diff & (o3.table == 1)))
+check(f"moved(): {int((mv == 1).sum())} experts to A, {int((mv == 2).sum())} to B, exactly where the tables differ",
+      np.array_equal(mv != 0, diff) and np.array_equal(mv == 1, diff & (o3.table == 0))
+      and np.array_equal(mv == 2, diff & (o3.table == 1)))
 th2 = o.rebalance(load, 0.5, max_move=128, dead=0.02)
 check("rebalance twice on the same load: the same theta", np.array_equal(th, th2))
 

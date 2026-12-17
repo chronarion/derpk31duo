@@ -16,7 +16,7 @@ import sys
 
 import torch
 
-from . import i8rows
+from . import i8rows, kdarows
 
 ON = os.environ.get("K31_KDA_CORE", "0") == "1"
 PDL = os.environ.get("K31_PDL", "1") == "1"
@@ -121,13 +121,15 @@ class Core:
         return "; ".join(bad) or None
 
     def launch(self, p: torch.Tensor, qsl: torch.Tensor, slots: torch.Tensor, out: torch.Tensor, h0: int = 0,
-               nh: int = None, cols=None, pdl: bool = None, message: dict = None) -> None:
+               nh: int = None, cols=None, pdl: bool = None, message: dict = None, rows: int = None) -> None:
         """The heads [h0, h0 + nh) for the requests of `slots` [B] (rows qsl[b] .. qsl[b + 1] - 1 of p). p: in_proj's
         output [T, >= columns] BF16, rows any distance apart; out [T, >= nh * 128] BF16, head h0 + i in columns
         128 i .. 128 i + 127. cols: p's columns of (q, k, v, output gate) of head h0, of f_b_proj's input and of
         head h0's beta; None: in_proj's own order for all the heads (q | k | v | gate | f_a | beta). message (by heads):
         out is an address (a lockstep send slot) the rows go to, in groups of 8 heads: rows of 1,024 values, a group
-        message["out_g"] values after the one before; the other fields of _Args in it make the kernel ring for them."""
+        message["out_g"] values after the one before; the other fields of _Args in it make the kernel ring for them.
+        rows: the most rows a request has in this call (kdarows: the step's bound; at a capture, the rows the graph
+        replays), which picks the kernel's variant; None: the records' room (self.q)."""
         for f in BEFORE_LAUNCH:
             f(self)
         a, d = self.a, self.dim
@@ -147,7 +149,7 @@ class Core:
         if (p.data_ptr() + 2 * a.cfa) % 16 or (2 * a.ld) % 16:
             raise RuntimeError("K31_KDA_CORE: in_proj's rows are not on 16-byte boundaries")
         rc = lib().kdacore_launch(torch.cuda.current_stream().cuda_stream, ctypes.byref(a), nh, slots.shape[0],
-                                  self.q, int(PDL if pdl is None else pdl))
+                                  kdarows.q_for(self.q, rows), int(PDL if pdl is None else pdl))
         if rc:
             raise RuntimeError(f"K31_KDA_CORE: launch failed ({rc})")
         _S["n"] += 1
@@ -187,7 +189,8 @@ def core_of(layer):
     if core is None:
         _say("off:" + why, f"layer {layer.prefix}: vLLM's kernels ({why})")
     else:
-        _say("on", f"the KDA decode core as one kernel ({core.heads} heads, up to {core.q} rows per request"
+        by = ", the variant by the step's rows (K31_KDA_ROWS)" if kdarows.ON and core.q > kdarows.FLOOR else ""
+        _say("on", f"the KDA decode core as one kernel ({core.heads} heads, up to {core.q} rows per request{by}"
                    f"{', programmatic launch' if PDL else ''})")
     return core
 
@@ -230,7 +233,8 @@ def patch(module, heads=None) -> None:
         T = hidden_states.shape[0]
         out = torch.empty((T, core.dim), dtype=hidden_states.dtype, device=hidden_states.device)
         n = m.num_spec_decodes
-        core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], out)
+        core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], out,
+                    rows=kdarows.rows_of(m))
         i8 = getattr(self.o_proj, "_k31_i8", None)
         if T <= i8rows.MAXT and i8 is not None and i8rows.wanted(i8[1], i8[0].K):    # K31_I8_WIDE
             return i8rows.of(self.o_proj)(out)

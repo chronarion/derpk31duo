@@ -17,6 +17,13 @@ the host 1 sub-tick ahead of the GPU) and with K31_RES_PROMPT_SAME (every 4, lan
   3. stream order: a sub-tick that lands something queues, in order, the residency stream's wait for the forward's
      stream, the merges and map writes on it, an event after them, and the forward's stream waiting for that event; while
      a graph is captured, or with K31_RES_PROMPT_SUB=0 (the switch off), it queues nothing and changes nothing.
+  4. K31_RES_PROMPT_BESIDE (the sub-tick at a layer's end, joined per layer) and K31_RES_PROMPT_SUB_LAND (a cap a
+     sub-tick): the residency stream still waits for the forward's stream before its merges and writes, but the forward's
+     stream does not wait at the sub-tick; the layers it changed get its event (join_layer waits for it once, before the
+     layer's plan; an untouched layer waits for nothing; nothing while capturing); in whole runs, before every layer's plan
+     the forward's stream has waited for an event after every merge and map write of that layer queued so far (the
+     forward's tick joins the rest), the invariants of 1 hold and the end is the plan's exact set; the plan hash is that
+     of the same stream without either switch; with the cap no sub-tick lands more than it allows and some are put off.
   python3 -I tests/test_prompt_sub_cpu.py            (in the image, no GPU; "PROMPT SUB CPU: PASS")"""
 import contextlib
 import os
@@ -77,7 +84,8 @@ R.torch.cuda.Stream = lambda dev=None: FStream("res")
 R.torch.cuda.is_current_stream_capturing = lambda: CAPTURING[0]
 R.RES_STREAM = 2
 R.MERGE_BLOCKS = 8                                               # (the merge path as served: K31_MERGE's kernel, stubbed)
-sys.modules["k31_engine.stager"] = types.SimpleNamespace(merge=lambda *a, **k: OPS.append(("merge", "res")))
+sys.modules["k31_engine.stager"] = types.SimpleNamespace(              # (the layer: part 4 sets st.mod to its index)
+    merge=lambda *a, **k: OPS.append(("merge", "res", a[2] if len(a) > 2 else None)))
 
 
 class DPtr:
@@ -151,7 +159,7 @@ class Sim:
         ns._wb_start = lambda ev, items: None
 
         def write(tbl, upd, gs):
-            OPS.append(("write", gs.name, tbl))
+            OPS.append(("write", gs.name, tbl, sorted({int(t[0]) + 1 for t in upd})))   # (the layers: index j + 1)
             if tbl == "row_map":
                 for j, e, v in upd:
                     if v < 0:
@@ -159,7 +167,8 @@ class Sim:
                     else:
                         self.dmap[j][e] = v
         ns._write = write
-        for name in ("_plan_start_waiting", "_plan_stray", "_read_done", "_det_land_promo", "_due", "det_prompt_sub"):
+        for name in ("_plan_start_waiting", "_plan_stray", "_read_done", "_det_land_promo", "_due", "det_prompt_sub",
+                     "sub_layer", "join_layer"):
             setattr(ns, name, types.MethodType(getattr(R.Residency, name), ns))
         land = ns._det_land_promo
         self.uses = {}                                        # (forward, buffer) -> landings: a buffer's turns a forward
@@ -366,5 +375,173 @@ OPS.clear()
 r2 = ns.det_prompt_sub(16, 1)
 check("3. the switch off (K31_RES_PROMPT_SUB 0): nothing queued, nothing changed",
       r2 == 0 and not OPS and before == (dict(ns.det_apply), list(ns.free), {k: v[:1] for k, v in ns.flight.items()}, ns.n_sub))
+
+# 4. K31_RES_PROMPT_BESIDE and K31_RES_PROMPT_SUB_LAND
+class Cover:
+    """What the forward's stream has waited for: the residency stream's work (merges, map writes) in queue order, the
+    events recorded after it, and per layer its last merge or map write; read from OPS as it grows."""
+
+    def __init__(self):
+        self.k, self.seq, self.cov, self.ev, self.last = 0, 0, 0, {}, {}
+
+    def scan(self):
+        for o in OPS[self.k:]:
+            if o[0] == "merge" and o[1] == "res":
+                self.seq += 1
+                if o[2] is not None:
+                    self.last[o[2]] = self.seq
+            elif o[0] == "write" and o[1] == "res":
+                self.seq += 1
+                for L in o[3]:
+                    self.last[L] = self.seq
+            elif o[0] == "record" and o[1] == "res":
+                self.ev[o[2]] = self.seq
+            elif o[0] == "wait_event" and o[1] == "main":
+                self.cov = max(self.cov, self.ev.get(o[2], 0))
+        self.k = len(OPS)
+
+    def covered(self, L):
+        self.scan()
+        return self.last.get(L, 0) <= self.cov
+
+    def join_all(self):                                          # (the forward's tick: the next forward joins tick_ev)
+        self.scan()
+        self.cov = self.seq
+
+
+def run_beside(seed, dseed, me, rate, forwards=900, cap=0, check_cover=True, no_join=False):
+    """Sim's forwards with the sub-ticks at each layer's end (BESIDE), join_layer before each layer's plan; the forward's
+    tick as Sim.forward runs it (its merges go to the forward's stream; it joins everything)."""
+    R.BESIDE, R.SUB_LAND = True, cap
+    sim = Sim(seed, dseed, me, rate, sub=11)
+    ns = sim.ns
+    for st in ns.st:
+        st.mod = st.idx                                          # (the merge stub logs the layer)
+    nl = len(ns.st)
+    cov = Cover()
+    OPS.clear()
+    bad, hashes, most, uncovered = [], [], 0, 0
+    real_sub = ns.det_prompt_sub
+    if no_join:                                                  # (the control: the joins switched off)
+        ns.join_layer = lambda idx: False
+
+    def sub_logged(layer, first):
+        k0 = ns.n_sub_land
+        n = real_sub(layer, first)
+        nonlocal most
+        most = max(most, ns.n_sub_land - k0)
+        return n
+    for f in range(forwards + 300):
+        if f == forwards:
+            sim.rate = 1e6                                       # (then the drain: scores frozen, fast reads)
+        S, moving = sim.S, f < forwards
+        prompt = bool(sim.every) and moving and S % sim.every >= sim.every - 4
+        if prompt:
+            ns.det_step = S
+            for k in range(8 * sim.sub):                         # the forward's MoE layers: the residency's layers in
+                idx, layer = k % nl + 1, k + 1                   # turn, a sub-tick every K31_RES_PROMPT_SUB of them
+                sim.now = S + layer / (8 * sim.sub + 1)
+                ns.join_layer(idx)                               # (before the layer's plan)
+                if check_cover and not cov.covered(idx):
+                    uncovered += 1
+                sub_logged(layer, 1)                             # (at the layer's end)
+                if layer % R.PROMPT_SUB == 0:
+                    b = sim.check()
+                    if b and not bad:
+                        bad = [f"layer {layer} of forward {S}: " + x for x in b[:3]]
+        # the forward's tick (Sim.forward without its prompt part: its sub-ticks ran above)
+        sub_save, sim.sub = sim.sub, 0
+        ns.land_ev.clear() if getattr(ns, "land_ev", None) else None
+        b = sim.forward(moving=moving)
+        sim.sub = sub_save
+        cov.join_all()
+        hashes.append(sim.plan.hash())
+        if b and not bad:
+            bad = [f"forward {sim.S}: " + x for x in b[:3]]
+    end = sim.check(exact_now=True)
+    R.BESIDE, R.SUB_LAND = False, 0
+    return sim, bad, end, hashes, most, uncovered
+
+
+R.PROMPT_SUB, R.PROMPT_SAME, R.PROMPT_LAG = 4, True, 2
+# 4a. one sub-tick's stream order (a station with promotions due and read)
+R.BESIDE = True
+sim = Sim(3, 33, 0, rate=1e6, sub=0)
+for _ in range(400):
+    sim.forward()
+    if any(k[0] == 1 for k in sim.ns.det_apply):
+        break
+ns = sim.ns
+for st in ns.st:
+    st.mod = st.idx
+ns.det_step = max(a for k, a in ns.det_apply.items() if k[0] == 1)
+sim.now = ns.det_step + 0.5
+due_layers = sorted({k[1] + 1 for k in ns._due(ns.det_step) if k[0] == 1})
+OPS.clear()
+landed = ns.det_prompt_sub(8, 1)
+ops = list(OPS)
+ws = [i for i, o in enumerate(ops) if o[:3] == ("wait_stream", "res", "main")]
+wr = [i for i, o in enumerate(ops) if o[0] in ("write", "merge")]
+rec = [i for i, o in enumerate(ops) if o[0] == "record" and o[1] == "res"]
+we = [i for i, o in enumerate(ops) if o[0] == "wait_event" and o[1] == "main"]
+ev_last = ops[rec[-1]][2] if rec else None
+touched = sorted(ns.land_ev)
+check("4a. beside: res waits for main, then the merges and map writes on res and an event after them; main waits for "
+      "nothing at the sub-tick", landed > 0 and ws and wr and rec and ws[0] < min(wr) and max(wr) < rec[-1] and not we,
+      f"landed {landed}; ops {[o[:2] for o in ops][:12]}")
+check("4a. beside: the layers it landed in (and only those) get its last event; tick_ev is that event",
+      touched and set(touched) <= set(due_layers) and all(getattr(v, "id", None) == ev_last for v in ns.land_ev.values())
+      and getattr(ns.tick_ev, "id", None) == ev_last, f"land_ev layers {touched}, due in {due_layers}")
+OPS.clear()
+L0 = touched[0]
+other = next((L for L in range(1, len(ns.st) + 1) if L not in ns.land_ev), 99)   # (99: a layer it has nothing of)
+CAPTURING[0] = True
+w_cap = ns.join_layer(L0)
+CAPTURING[0] = False
+cap_ops = list(OPS)
+w1, w2, w3 = ns.join_layer(L0), ns.join_layer(L0), ns.join_layer(other)
+waits = [o for o in OPS if o[0] == "wait_event" and o[1] == "main"]
+check("4a. join_layer: a changed layer waits once for that event (not while a graph is captured); again, or an "
+      "unchanged layer: no wait", not w_cap and not cap_ops and w1 and not w2 and not w3 and len(waits) == 1
+      and waits[0][2] == ev_last, f"waits {waits}, capture ops {cap_ops}")
+before = (dict(ns.det_apply), list(ns.free), dict(ns.land_ev))
+sim.now = ns.det_step + 0.5
+OPS.clear()
+for k in list(ns.det_apply):                                     # (nothing due: a sub-tick that lands nothing)
+    if k[0] == 1:
+        ns.det_apply[k] = ns.det_step + 5
+ns.plan_wait = []
+r0 = ns.det_prompt_sub(12, 1)
+check("4a. beside: a sub-tick that lands and starts nothing records no event and changes no join",
+      r0 == 0 and not any(o[:2] in (("record", "res"), ("wait_event", "main")) for o in OPS)
+      and dict(ns.land_ev) == before[2], f"ops {OPS[:6]}")
+R.BESIDE = False
+
+# 4b. whole runs: coverage, invariants, the end, the plan hash (against the same stream without the switches)
+ref_h = {}
+for me in (0, 1):
+    R.BESIDE = False
+    _, _, _, h_ref = run(5, 50 + me, me, rate=60.0, sub=11)
+    ref_h[me] = h_ref
+for cap in (0, 3):
+    for me in (0, 1):
+        sim, bad, end, hb, most, unc = run_beside(5, 50 + me, me, rate=60.0, cap=cap)
+        ns = sim.ns
+        tag = f"beside, cap {cap or 'none'}, station {'AB'[me]}"
+        check(f"4b. ({tag}) before every layer's plan the forward's stream has waited for that layer's merges and map "
+              f"writes", unc == 0 and getattr(ns, "n_join", 0) > 0, f"{unc} plans without; joins {getattr(ns, 'n_join', 0)}")
+        check(f"4b. ({tag}) invariants after every sub-tick and tick; the end is the plan's exact set",
+              not bad and not end and not ns.flight and not ns.plan_wait and ns.n_sub_land > 0,
+              "; ".join(bad[:2] + end[:2]) or f"sub-tick landings {ns.n_sub_land}")
+        nd = sum(x != y for x, y in zip(hb[:len(ref_h[me])], ref_h[me]))
+        check(f"4b. ({tag}) the plan hash at every tick equals the run without the switches", nd == 0,
+              f"{nd} of {min(len(hb), len(ref_h[me]))} differ")
+        if cap:
+            check(f"4b. ({tag}) no sub-tick lands more than the cap, and some landings are put off by it",
+                  most <= cap and getattr(ns, "n_sub_cap", 0) > 0, f"most {most}, put off {getattr(ns, 'n_sub_cap', 0)}")
+_, _, _, _, _, unc0 = run_beside(5, 50, 0, rate=60.0, forwards=200, no_join=True)
+check("4b. the control: without the joins, some layer's plan comes before an event after its own landings (the check "
+      "sees the hazard)", unc0 > 0, f"{unc0} plans")
+
 print("PROMPT SUB CPU: " + ("PASS" if not fails else f"FAIL ({len(fails)})"), flush=True)
 sys.exit(1 if fails else 0)

@@ -24,6 +24,7 @@ The status lives in mapped host memory: a monitor thread logs it every 5 s whene
 waits; a receive that gives up records the sequence it expected and the one in its landing slot.
 """
 import ctypes
+import math
 import os
 import struct
 import sys
@@ -34,9 +35,14 @@ import torch
 
 from . import owner as _owner
 
+MAX_RANKS = 8
+MAX_PEERS = MAX_RANKS - 1
+RANKS = int(os.environ.get("K31_LS_RANKS", "2") or 2)
+if not 2 <= RANKS <= MAX_RANKS:
+    raise RuntimeError(f"K31_LS_RANKS={RANKS}: expected 2..{MAX_RANKS}")
 ROLE = os.environ.get("K31_LS", "")
 PEER = os.environ.get("K31_LS_PEER", "")
-SPLIT = float(os.environ.get("K31_LS_SPLIT", "0.5") or 0.5)
+PEERS = os.environ.get("K31_LS_PEERS", "")
 WIRE = int(os.environ.get("K31_LS_WIRE", "0") or 0)
 # K31_LS_WIRE_BIG=1: prompt chunks (more than WIRE_BIG_ROWS rows) cross as int8 with one scale per row and 32 columns, about
 # half the bytes of BF16 (both stations sum the same two rounded partials). Decode calls keep K31_LS_WIRE
@@ -133,16 +139,260 @@ RING_K = int(os.environ.get("K31_LS_RING", "16") or 16)
 # behind the lean bell's descriptors, and the proxy posts the message once they are all there (band_finish_parts)
 FIN_PARTS = os.environ.get("K31_FIN_PARTS", "0") == "1"
 H = 3584                               # the routed latent width
-MAGIC = 0x4C534B34                     # "LSK4" (a slot per call of a layer; the stations tell each other how CUDA
+MAGIC = 0x4C534B34                     # "LSK4" (N = 2: a slot per call of a layer; the stations tell each other how CUDA
                                        # loads their kernels, and which KDA input projection folder they loaded)
-HELLO = "<IIIIIIIIQIQ"                  # the handshake: MAGIC, layers, chunks, wire, slot, calls, role, loading, owner
+HELLO = "<IIIIIIIIQIQ"                  # the N = 2 handshake: MAGIC, layers, chunks, wire, slot, calls, role, loading, owner
                                        # table checksum, switches, the K31_INPROJ_DIR folder (inprojfile.digest())
+MAGIC_N = 0x4C534E34                   # "LSN4" (N > 2 handshake with n_ranks, expected_peer_rank and the K31_INPROJ_DIR
+                                       # folder; a value of its own: 1.7's N = 2 handshake took "LSK4")
+_HS_N_FMT = "<IIIIIIIIIIQIQ"           # magic, n_layers, nch, wire, slot, calls, me, n_ranks, exp_peer, loading, cks, flags,
+                                       # the K31_INPROJ_DIR folder (inprojfile.digest(), 0 = none)
 # a decode split runs a batch of 9-40 rows as up to 8 calls per MoE layer: each call has its own send and landing
 # slots (with one slot per layer, a station ahead of its peer sent call k + 1 into the slot before the peer had read
 # call k there, and the peer took it for call k: L4 / L5's input checksum mismatches)
 CALLS = int(os.environ.get("K31_LS_CALLS", "8") or 8)
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 LOADING = {1: "eagerly", 2: "lazily"}
+
+
+def parse_rank(role, n_ranks: int = None) -> int:
+    """Parse a station role ('A'..'H' or 0..n_ranks-1) into its integer global rank in 0..n_ranks-1."""
+    nr = RANKS if n_ranks is None else int(n_ranks)
+    if not 2 <= nr <= MAX_RANKS:
+        raise ValueError(f"K31_LS_RANKS={nr}: expected 2..{MAX_RANKS}")
+    if isinstance(role, bool):
+        raise ValueError(f"K31_LS={role!r}: invalid rank")
+    if isinstance(role, int):
+        me = role
+    else:
+        s = str(role).strip()
+        if not s:
+            raise ValueError(f"K31_LS={role!r}: empty rank")
+        if s.isdigit():
+            me = int(s)
+        elif len(s) == 1 and "A" <= s <= "H":
+            me = ord(s) - ord("A")
+        else:
+            raise ValueError(f"K31_LS={role!r}: expected A..{_owner.rank_name(nr - 1)} or 0..{nr - 1}")
+    if not 0 <= me < nr:
+        raise ValueError(f"K31_LS={role!r} (rank {me}) out of range 0..{nr - 1} for n_ranks={nr}")
+    return me
+
+
+def parse_split(raw, n_ranks: int = None):
+    """Parse K31_LS_SPLIT: scalar float for N=2; None/'uniform' or N-1 ordered floats in [0, 1] for N>2."""
+    nr = RANKS if n_ranks is None else int(n_ranks)
+    if not 2 <= nr <= MAX_RANKS:
+        raise ValueError(f"K31_LS_RANKS={nr}: expected 2..{MAX_RANKS}")
+    if raw is None:
+        return 0.5 if nr == 2 else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() == "uniform":
+            return 0.5 if nr == 2 else None
+        if s.lower().startswith("uniform:"):
+            k = int(s.split(":", 1)[1])
+            if k != nr:
+                raise ValueError(f"K31_LS_SPLIT={raw!r} does not match n_ranks={nr}")
+            return 0.5 if nr == 2 else None
+        parts = [p.strip() for p in s.split(",")]
+        if len(parts) != nr - 1:
+            raise ValueError(f"K31_LS_SPLIT={raw!r}: expected {nr - 1} threshold(s) for n_ranks={nr}")
+        vals = [float(p) for p in parts]
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if nr != 2:
+            raise ValueError(f"K31_LS_SPLIT={raw!r}: scalar split is only valid for n_ranks=2 (got {nr})")
+        vals = [float(raw)]
+    else:
+        vals = [float(x) for x in raw]
+        if len(vals) != nr - 1:
+            raise ValueError(f"K31_LS_SPLIT={raw!r}: expected {nr - 1} threshold(s) for n_ranks={nr}")
+    for v in vals:
+        if not math.isfinite(v) or not 0.0 <= v <= 1.0:
+            raise ValueError(f"K31_LS_SPLIT={raw!r}: threshold {v} outside [0, 1]")
+    for i in range(len(vals) - 1):
+        if vals[i] > vals[i + 1]:
+            raise ValueError(f"K31_LS_SPLIT={raw!r}: thresholds must be non-decreasing")
+    return vals[0] if nr == 2 else tuple(vals)
+
+
+SPLIT = parse_split(os.environ.get("K31_LS_SPLIT", ""), RANKS)
+
+
+def build_owners(layers, split=None, n_ranks: int = None) -> _owner.Owners:
+    """Shared Owners constructor used by LockStep, hook._own_experts, and K31_RES_PLAN_SOLO."""
+    nr = RANKS if n_ranks is None else int(n_ranks)
+    if split is None:
+        sp = SPLIT if nr == RANKS else parse_split(None, nr)
+    else:
+        sp = parse_split(split, nr)
+    return _owner.Owners(layers, split=sp, n_ranks=nr)
+
+
+def _parse_endpoint(ep: str, default_dev: str, default_gid: int) -> tuple:
+    """Parse host:port[@dev[:gid]] -> (host, port, dev, gid)."""
+    s = ep.strip()
+    dev_s, gid_i = default_dev, default_gid
+    if "@" in s:
+        hp, dg = s.split("@", 1)
+        if not dg:
+            raise ValueError(f"K31_LS_PEERS: empty @dev in {ep!r}")
+        if ":" in dg:
+            dev_s, gid_s = dg.rsplit(":", 1)
+            gid_i = int(gid_s)
+        else:
+            dev_s, gid_i = dg, -1
+    else:
+        hp = s
+    if ":" not in hp:
+        raise ValueError(f"K31_LS_PEERS: expected host:port in {ep!r}")
+    host, port_s = hp.rsplit(":", 1)
+    port = int(port_s)
+    if not host or not 1 <= port <= 65535:
+        raise ValueError(f"K31_LS_PEERS: invalid host:port in {ep!r}")
+    return host, port, dev_s, gid_i
+
+
+def parse_peers(peers_spec: str, me: int, n_ranks: int, legacy_peer: str = "", default_dev: str = "",
+                default_gid: int = -1) -> tuple:
+    """Parse K31_LS_PEERS (or legacy K31_LS_PEER for N=2 / loop[:N]) -> (is_loop, [peer_dict...]) in canonical
+    ascending global-rank order. Validates peer count == n_ranks - 1, distinct ranks, and {me} | peers == 0..N-1."""
+    nr = int(n_ranks)
+    if not 2 <= nr <= MAX_RANKS:
+        raise ValueError(f"K31_LS_RANKS={nr}: expected 2..{MAX_RANKS}")
+    me = parse_rank(me, nr)
+    raw = (peers_spec or "").strip()
+    leg = (legacy_peer or "").strip()
+    spec = raw or leg
+    if not spec:
+        raise ValueError("K31_LS needs K31_LS_PEERS (or K31_LS_PEER for N=2)")
+    if spec == "loop" or spec.startswith("loop:"):
+        if ":" in spec:
+            k = int(spec.split(":", 1)[1])
+            if k != nr:
+                raise ValueError(f"K31_LS_PEERS={spec!r}: loop rank count {k} != n_ranks={nr}")
+        peers = [{"rank": r, "host": "", "port": 0, "dev": default_dev, "gid": default_gid}
+                 for r in range(nr) if r != me]
+        return True, peers
+    if not raw and leg:
+        if nr > 2:
+            raise ValueError(f"K31_LS_RANKS={nr} requires K31_LS_PEERS (RANK=host:port[@dev[:gid]],... or loop[:N])")
+        host, port, dev_s, gid_i = _parse_endpoint(leg, default_dev, default_gid)
+        return False, [{"rank": 1 - me, "host": host, "port": port, "dev": dev_s, "gid": gid_i}]
+    seen = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"K31_LS_PEERS: expected RANK=host:port[@dev[:gid]], got {item!r}")
+        r_str, ep = item.split("=", 1)
+        r = parse_rank(r_str, nr)
+        if r == me:
+            raise ValueError(f"K31_LS_PEERS: peer entry {item!r} names this station's own rank {me}")
+        if r in seen:
+            raise ValueError(f"K31_LS_PEERS: duplicate peer rank {_owner.rank_name(r)} ({r})")
+        host, port, dev_s, gid_i = _parse_endpoint(ep, default_dev, default_gid)
+        seen[r] = {"rank": r, "host": host, "port": port, "dev": dev_s, "gid": gid_i}
+    want_peers = set(range(nr)) - {me}
+    if len(seen) != nr - 1 or set(seen) != want_peers:
+        got_s = ",".join(_owner.rank_name(r) for r in sorted(seen))
+        want_s = ",".join(_owner.rank_name(r) for r in sorted(want_peers))
+        raise ValueError(f"K31_LS_PEERS: expected {nr - 1} peers {{{want_s}}} for rank {_owner.rank_name(me)} "
+                         f"(n_ranks={nr}), got {{{got_s}}}")
+    return False, [seen[r] for r in sorted(seen)]
+
+
+def check_nway_guards(n_ranks: int, env=None) -> None:
+    """Fail closed when n_ranks > 2 if an intentionally N=2-only feature is enabled (KDA prompt-row split, DEV2, 1.6's
+    prompt promotions by price, 1.8's copy drafts, 1.8's prompt landings beside the attention and their cap)."""
+    if int(n_ranks) <= 2:
+        return
+    src = os.environ if env is None else env
+    bad = []
+    prs = (src.get("K31_PROMPT_ROWS_SPLIT", "0") or "0").strip().lower()
+    if prs not in ("", "0", "false", "off", "none", "dsa"):
+        bad.append(f"K31_PROMPT_ROWS_SPLIT={src.get('K31_PROMPT_ROWS_SPLIT')} (only 'dsa' or off supported for N > 2)")
+    if src.get("K31_LS_DEV2", "") or (env is None and DEV2):
+        bad.append("K31_LS_DEV2 (N=2 only; use per-peer @dev[:gid] in K31_LS_PEERS)")
+    # 1.6's prompt promotions by price (owner.Plan's price order, residency.PRICE_FILE): written and measured for two
+    # stations; refused with more until a three-station window measures it (unset, empty or 0: off)
+    if (src.get("K31_RES_PROMPT_PRICE", "") or "").strip() not in ("", "0"):
+        bad.append(f"K31_RES_PROMPT_PRICE={src.get('K31_RES_PROMPT_PRICE')} (1.6's prompt promotions by price: "
+                   f"measured with two stations only; set it empty or 0)")
+    # 1.8's copy drafts (docs/copy-drafts.md): the copies, the segment rows and steps of more than 4 drafts (DRAFTS=7's
+    # 8-row steps) were measured with two stations only; refused with more (unset, empty or 0: off)
+    for k in ("K31_COPY", "K31_DRAFTS_PLAIN", "K31_DRAFTS_SEG"):
+        if (src.get(k, "") or "").strip() not in ("", "0"):
+            bad.append(f"{k}={src.get(k)} (copy drafts: measured with two stations only; set it empty or 0)")
+    # 1.8's prompt landings beside the attention and their cap (residency.BESIDE, residency.SUB_LAND; docs/prefill.md):
+    # station-local by construction (each station lands its own universe's promotions; the plan is not touched), but
+    # measured with two stations only (window LB); refused with more until a three-station window measures them (unset,
+    # empty or 0: off)
+    for k in ("K31_RES_PROMPT_BESIDE", "K31_RES_PROMPT_SUB_LAND"):
+        if (src.get(k, "") or "").strip() not in ("", "0"):
+            bad.append(f"{k}={src.get(k)} (the prompt landings beside the attention and their cap: measured with two "
+                       f"stations only; set it empty or 0)")
+    by = [x.strip() for x in (src.get("K31_DRAFTS_BY", "") or "").split(",") if x.strip()]
+    if any(not x.isdigit() or int(x) > 4 for x in by):
+        bad.append(f"K31_DRAFTS_BY={src.get('K31_DRAFTS_BY')} (more than 4 drafts a step, copy drafts' 8-row steps: measured "
+                   f"with two stations only)")
+    if bad:
+        raise RuntimeError(f"K31_LS_RANKS={n_ranks}: unsupported feature(s) for N > 2: {', '.join(bad)}")
+
+
+def _pack_handshake_n(n_layers: int, nch: int, wire: int, slot: int, calls: int, me: int, n_ranks: int,
+                      expected_peer_rank: int, loading: int, owner_cks: int, flags: int, inproj: int = 0) -> bytes:
+    return struct.pack(_HS_N_FMT, MAGIC_N, int(n_layers), int(nch), int(wire), int(slot), int(calls), int(me),
+                       int(n_ranks), int(expected_peer_rank), int(loading), int(owner_cks), int(flags), int(inproj))
+
+
+def _validate_handshakes_n(me: int, n_ranks: int, expected_cfg: tuple, peer_ranks: list, raw_by_peer: list,
+                           loop: bool = False, inproj: int = 0) -> list:
+    """Validate all P = n_ranks - 1 LSK4 handshakes: exact config match, pairwise rank-expectation agreement, and
+    full rank permutation {their_me} == set(range(n_ranks)) - {me}. Returns peer loading modes."""
+    if len(peer_ranks) != n_ranks - 1 or len(raw_by_peer) != n_ranks - 1:
+        raise RuntimeError(f"K31_LS: expected {n_ranks - 1} handshakes, got {len(raw_by_peer)}")
+    loadings = []
+    seen_me = []
+    for p, (exp_peer, raw) in enumerate(zip(peer_ranks, raw_by_peer)):
+        if len(raw) != struct.calcsize(_HS_N_FMT):
+            raise RuntimeError(f"K31_LS: peer {_owner.rank_name(exp_peer)} sent {len(raw)} handshake bytes "
+                               f"(expected {struct.calcsize(_HS_N_FMT)})")
+        th = struct.unpack(_HS_N_FMT, raw)
+        th_magic, th_n, th_nch, th_wire, th_slot, th_calls, th_me, th_nr, th_exp, th_load, th_cks, th_flags, \
+            th_inproj = th
+        got_cfg = (th_magic, th_n, th_nch, th_wire, th_slot, th_calls, th_nr, th_cks, th_flags)
+        if got_cfg != expected_cfg:
+            raise RuntimeError(f"K31_LS: peer {_owner.rank_name(exp_peer)} configuration {got_cfg} != ours "
+                               f"{expected_cfg} (magic, layers, chunks, wire, slot, calls, n_ranks, owner_cks, flags)")
+        if th_inproj != int(inproj):
+            raise RuntimeError(f"K31_LS: peer {_owner.rank_name(exp_peer)} loaded another KDA input projection than "
+                               f"this station (K31_INPROJ_DIR, its manifest {th_inproj:016x}, this station's "
+                               f"{int(inproj):016x}; 0 = none, the plain cast): every station must load the same "
+                               f"folder, or none")
+        if not loop:
+            if th_me != exp_peer:
+                raise RuntimeError(f"K31_LS: rank mismatch on peer slot {p}: expected peer rank "
+                                   f"{_owner.rank_name(exp_peer)} ({exp_peer}), peer identified as rank {th_me}")
+            if th_exp != me:
+                raise RuntimeError(f"K31_LS: peer {_owner.rank_name(exp_peer)} expected rank {th_exp}, "
+                                   f"but this station is rank {_owner.rank_name(me)} ({me})")
+        seen_me.append(th_me)
+        loadings.append(th_load)
+    if not loop:
+        want_set = set(range(n_ranks)) - {me}
+        if len(set(seen_me)) != len(seen_me) or set(seen_me) != want_set:
+            raise RuntimeError(f"K31_LS: invalid peer rank permutation {seen_me} for rank {me} (expected {sorted(want_set)})")
+    return loadings
+
+
+def _split_desc(split, n_ranks: int) -> str:
+    if n_ranks == 2:
+        return f"{float(split):g}"
+    if split is None:
+        return f"uniform/{n_ranks}"
+    return ",".join(f"{float(x):g}" for x in split)
 
 
 def _bound() -> int:
@@ -163,7 +413,13 @@ def _loading() -> int:
 
 
 def on() -> bool:
-    return ROLE in ("A", "B")
+    if not ROLE:
+        return False
+    try:
+        parse_rank(ROLE, RANKS)
+        return True
+    except ValueError:
+        return False
 
 
 def _keep_off(core: int) -> int:
@@ -213,33 +469,76 @@ class _LsSend(ctypes.Structure):
 assert ctypes.sizeof(_LsSend) == 96, "rtxband_fused.cu LsSend is 96 bytes"
 
 
+class _UpArgsN(ctypes.Structure):
+    """duo/upst.cu UpArgsN (272 bytes): multi-peer staged up-projection arguments."""
+    _fields_ = [("w", ctypes.c_void_p), ("scale", ctypes.c_void_p), ("c_own", ctypes.c_void_p),
+                ("c_peers", ctypes.c_void_p * MAX_PEERS), ("s_own", ctypes.c_void_p),
+                ("s_peers", ctypes.c_void_p * MAX_PEERS),
+                ("g", ctypes.c_void_p), ("y", ctypes.c_void_p), ("stamps", ctypes.c_void_p),
+                ("status", ctypes.c_void_p), ("seq_ctr", ctypes.c_void_p), ("my_cks", ctypes.c_void_p),
+                ("owner_p", ctypes.c_void_p), ("own_done", ctypes.c_void_p), ("s_own_done", ctypes.c_void_p),
+                ("seq", ctypes.c_uint64), ("my_owner", ctypes.c_ulonglong), ("timeout_ns", ctypes.c_longlong),
+                ("eps", ctypes.c_float), ("T", ctypes.c_int), ("N", ctypes.c_int), ("K", ctypes.c_int),
+                ("stamp_mask", ctypes.c_uint32), ("seq_col", ctypes.c_int),
+                ("n_ranks", ctypes.c_int), ("me", ctypes.c_int)]
+
+
+assert ctypes.sizeof(_UpArgsN) == 272, "upst.cu UpArgsN is 272 bytes"
+
+
 class LockStep:
     """The exchange of the MoE layers `layers` (sorted indices) on device `dev`."""
 
-    def __init__(self, layers, dev, role=None, peer=None, split=None, wire=None, nch=None, core=None):
-        role, peer = role or ROLE, peer or PEER                  # (overrides: tests run both stations in one process)
-        self.split = SPLIT if split is None else split
+    def __init__(self, layers, dev, role=None, peer=None, split=None, wire=None, nch=None, core=None,
+                 peers=None, n_ranks=None):
+        self.n_ranks = RANKS if n_ranks is None else int(n_ranks)
+        if not 2 <= self.n_ranks <= MAX_RANKS:
+            raise RuntimeError(f"K31_LS_RANKS={self.n_ranks}: expected 2..{MAX_RANKS}")
+        self.n_peers = self.n_ranks - 1
+        role_in = ROLE if role is None else role
+        try:
+            self.me = parse_rank(role_in, self.n_ranks)
+        except ValueError as ex:
+            raise RuntimeError(str(ex)) from ex
+        self.role = _owner.rank_name(self.me)
+        self.split = (SPLIT if self.n_ranks == RANKS else parse_split(None, self.n_ranks)) if split is None \
+            else parse_split(split, self.n_ranks)
         self.wire = WIRE if wire is None else wire
         self.nch = NCH if nch is None else nch
         core = CORE if core is None else core
-        if role not in ("A", "B"):
-            raise RuntimeError("K31_LS: A or B")
         if LEAN and not UPST:
             raise RuntimeError("K31_LS_LEAN=1 needs K31_LS_UPST=1 (the staged up-projection is the lean path's receiver)")
         if SHARED_HALF and not LEAN:
             raise RuntimeError("K31_LS_SHARED_HALF=1 needs K31_LS_LEAN=1 (the halves meet in the lean path's receiver)")
-        if not peer:
-            raise RuntimeError("K31_LS needs K31_LS_PEER=host:port")
-        self.role, self.peer = role, peer
+        check_nway_guards(self.n_ranks)
+        from . import lsadmit as _lsadmit
+        if _lsadmit.ON and _lsadmit.STATE is not None and _lsadmit.STATE.adm.n_ranks != self.n_ranks:
+            raise RuntimeError(f"K31_LS: K31_LS_ADMIT has n_ranks={_lsadmit.STATE.adm.n_ranks}, "
+                               f"but LockStep has n_ranks={self.n_ranks}")
+        peers_spec = PEERS if (peers is None and peer is None) else (peers or "")
+        legacy_peer = PEER if (peers is None and peer is None) else (peer or "")
+        try:
+            self.loop, self.peer_specs = parse_peers(peers_spec, self.me, self.n_ranks, legacy_peer=legacy_peer,
+                                                     default_dev=DEV, default_gid=GID)
+        except ValueError as ex:
+            raise RuntimeError(str(ex)) from ex
+        self.peer_ranks = [sp["rank"] for sp in self.peer_specs]
+        self.peer = "loop" if self.loop else (
+            f"{self.peer_specs[0]['host']}:{self.peer_specs[0]['port']}" if self.n_ranks == 2
+            else ",".join(f"{_owner.rank_name(sp['rank'])}={sp['host']}:{sp['port']}" for sp in self.peer_specs)
+        )
         sys.path.insert(0, "/duo-src")
         import duolink
         self.duolink = duolink
         self.lnk = lnk = duolink.Link("/duo")
         self.dk = lnk.dk
-        self.me = 0 if role == "A" else 1
+        if self.n_ranks > 2 and not hasattr(self.dk, "duok_x_recv_n"):
+            raise RuntimeError("libduok.so lacks duok_x_recv_n: rebuild duo/build.sh for N > 2")
+        if self.n_ranks > 2 and KDA_HEADS and not hasattr(self.dk, "duok_x_gather_n"):
+            raise RuntimeError("libduok.so lacks duok_x_gather_n: rebuild duo/build.sh for N > 2")
         self.layers = sorted(int(L) for L in layers)
         self.j = {L: i for i, L in enumerate(self.layers)}
-        self.own = _owner.Owners(self.layers, self.split)
+        self.own = build_owners(self.layers, split=self.split, n_ranks=self.n_ranks)
         self.owner_cks = self.own.checksum()
         tab = torch.from_numpy(self.own.table).to(dev)
         self.mine = (tab == self.me).to(torch.int8).contiguous()          # [layers, 896]: 1 where this station owns
@@ -247,134 +546,289 @@ class LockStep:
         self.slot = int(self.dk.duok_x_slot(T_MAX, H, self.nch, self.wire))
         self.per_layer = self.nch * self.slot                              # one call's slots (all its chunks)
         self.region = (n * CALLS * self.per_layer + (1 << 16) - 1) >> 16 << 16
-        self.arena = lnk.device_alloc(2 * self.region)                     # [send | landing]
         self.bell_stride = duolink.BELL_BYTES + duolink.DESC_BYTES * RING_K + duolink.FLAG_BYTES
         self.bells_h, self.bells_d = lnk.host_alloc((self.nch + 3 + KDA_MSGS) * self.bell_stride)   # (+ the lean bell,
         #                                                                              the Xs bell, the seven KDA bells)
-        self.devname, self.gid = duolink.port_for("" if peer == "loop" else peer.rsplit(":", 1)[0], DEV, GID)
-        self.d1 = lnk.dev(self.devname, self.gid)
-        self.mr = lnk.reg_gpu(self.d1, self.arena, 2 * self.region)
-        self.loop = peer == "loop"                                  # (tests: the queue pair connected to itself)
-        host, port = ("", "0") if self.loop else peer.rsplit(":", 1)
-        t0 = time.time()
-        if self.loop:
-            self.sock = None
-        elif self.me == 0:
-            self.sock = lnk.check(lnk.lk.duo_tcp_connect(host.encode(), int(port), 1800), f"connect to B at {peer}")
-        else:
-            self.sock = lnk.check(lnk.lk.duo_tcp_accept(None, int(port), 1800), f"accept A on port {port}")
+        self.big_slot = int(self.dk.duok_x_slot(TBIG, H, self.nch, self.wire)) * self.nch
+        self.big_region = (2 * self.big_slot + (1 << 16) - 1) >> 16 << 16
         self.loading = _loading()
         from . import prows as _prows                   # K31_PROMPT_ROWS_SPLIT: its kinds of layers, alike on both
         self.flags = (1 if LEAN else 0) | (2 if UPST else 0) | (4 if SHARED_HALF else 0) | (8 if KDA_HEADS else 0) | \
             (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0) | \
             (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0)
-        from . import inprojfile as _ipf                # K31_INPROJ_DIR: the same folder on both, or none on both
+        from . import inprojfile as _ipf                # K31_INPROJ_DIR: the same folder on every station, or none on all
         self.inproj = _ipf.digest()
-        mine = struct.pack(HELLO, MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me, self.loading,
-                           self.owner_cks, self.flags, self.inproj)
-        th = struct.unpack(HELLO, self._swap(mine))
-        self.peer_loading = th[7]
-        th = th[:7] + th[8:]
-        want = (MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me if self.loop else 1 - self.me, self.owner_cks,
-                self.flags, self.inproj)
-        hello_check(th, want)
-        if self.loop:
-            self.q, self.rem = lnk.qp_loopback(self.d1), duolink.Remote()
-            self.rem.addr, self.rem.rkey = self.mr.addr, self.mr.rkey
-        else:
-            self.q, self.rem = lnk.qp(self.d1, self.sock, self.mr)
-        P = duolink.ctypes.pointer(self.mr)
-        land = self.rem.addr + self.region                                 # the peer's landing region
-        chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_K)
-                 for c in range(self.nch)]
-        if LEAN:                                                           # the lean bell: one message per call
-            chans.append(duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + self.nch * self.bell_stride,
-                                      RING_K, H if FIN_PARTS else 0))
-        # prompt chunks (T > T_MAX): two alternating send / landing slots of TBIG rows (a layer's slot is free again two
-        # layers later: the peer sent layer L + 1 only after our L had landed, and RC writes land in order)
-        self.big_slot = int(self.dk.duok_x_slot(TBIG, H, self.nch, self.wire)) * self.nch
-        self.big_region = (2 * self.big_slot + (1 << 16) - 1) >> 16 << 16
-        self.big = lnk.device_alloc(2 * self.big_region)                  # [send x 2 | landing x 2]
-        self.big_mr = lnk.reg_gpu(self.d1, self.big, 2 * self.big_region)
-        self.big_rem = self.duolink.Remote()
-        theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.big, self.big_mr.rkey)))
-        self.big_rem.addr, self.big_rem.rkey = theirs
-        PB = duolink.ctypes.pointer(self.big_mr)
-        self.bells_big_h, self.bells_big_d = lnk.host_alloc(self.nch * self.bell_stride)
-        big = [(self.q, PB, self.big_rem)] * self.nch
-        if DEV2 and not self.loop:                 # K31_LS_DEV2: the second half of the pieces over the second cable
-            self.d2 = lnk.dev(DEV2, GID2)
-            self.big_mr2 = lnk.reg_gpu(self.d2, self.big, 2 * self.big_region)
-            self.q2, rem2 = lnk.qp(self.d2, self.sock, self.big_mr2)
-            big[(self.nch + 1) // 2:] = [(self.q2, duolink.ctypes.pointer(self.big_mr2), rem2)] * (self.nch // 2)
-            _LOG(f"K31_LS_DEV2: the second half of a prompt chunk's {self.nch} pieces over {DEV2}")
-        chans += [duolink.Chan(q, pb, rem.addr + self.big_region, rem.rkey, self.bells_big_h + c * self.bell_stride, RING_K)
-                  for c, (q, pb, rem) in enumerate(big)]
-        if SHARED_HALF:                        # the shared halves' rows: a slot per (layer, call), [send | landing]
-            self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
-            # K31_LS_MANY_HALF: two alternating slots more, for decode batches (as the big slots below)
-            from . import i8tc
-            self.xs_many = n * CALLS * self.xs_slot
-            self.xs_many_slot = int(self.dk.duok_x_slot(i8tc.HI, HS, 1, 0)) if i8tc.HALF else 0
-            self.xs_region = (self.xs_many + 2 * self.xs_many_slot + (1 << 16) - 1) >> 16 << 16
-            self.xs = lnk.device_alloc(2 * self.xs_region)
-            self.xs_mr = lnk.reg_gpu(self.d1, self.xs, 2 * self.xs_region)
-            self.xs_rem = self.duolink.Remote()
-            theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.xs, self.xs_mr.rkey)))
-            self.xs_rem.addr, self.xs_rem.rkey = theirs
-            PX = duolink.ctypes.pointer(self.xs_mr)
-            chans.append(duolink.Chan(self.q, PX, self.xs_rem.addr + self.xs_region, self.xs_rem.rkey,
-                                      self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
-            self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
-            self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
-        if KDA_HEADS:                          # the KDA rows: KDA_SLOTS slots, then two big ones; [send | landing]
-            self.kda_slot = (KDA_MSGS * (KDA_ROWS * KDA_COLS * 2 + 64) + 255) // 256 * 256
-            self.kda_big = KDA_SLOTS * self.kda_slot                        # the big slots' offset
-            self.kda_big_slot = int(self.dk.duok_x_slot(KDA_BIG, KH, 1, 0))
-            self.kda_region = (self.kda_big + 2 * self.kda_big_slot + (1 << 16) - 1) >> 16 << 16
-            self.kda = lnk.device_alloc(2 * self.kda_region)
-            self.kda_mr = lnk.reg_gpu(self.d1, self.kda, 2 * self.kda_region)
-            self.kda_rem = self.duolink.Remote()
-            theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.kda, self.kda_mr.rkey)))
-            self.kda_rem.addr, self.kda_rem.rkey = theirs
-            PK = duolink.ctypes.pointer(self.kda_mr)
-            chans += [duolink.Chan(self.q, PK, self.kda_rem.addr + self.kda_region, self.kda_rem.rkey,
-                                   self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
-                      for k in range(KDA_MSGS + 1)]
-            self.ringst_kda = torch.zeros((KDA_MSGS + 1, 2), dtype=torch.int64, device=dev)   # the six bells', the big one's
-            self.cnt_kda = torch.zeros(KDA_MSGS + 2, dtype=torch.int32, device=dev)
-            self.kda_sent = self.kda_bigs = 0
-            # K31_LS_STAMPS=1: per layer, on the latched forwards: o_proj's start, own half done, the peer's first message
-            # seen (block 0), own half done and end (the last block), the sequence, the core's last ring, the peer's last
-            # message seen (block 0) (duo/lskda.py reads them)
-            self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
-        # K31_PROMPT_ROWS_SPLIT (prows.py, rowsx.py): a prompt piece's attention by rows: its region (Y x 2, the KDA
-        # messages, the flag records) on both cables, one ring channel per cable; not in loop tests (no peer)
+        t0 = time.time()
         self.rows = None
-        if _prows.KINDS and not self.loop:
-            from . import rowsx
-            kda = "kda" in _prows.KINDS
-            self.rows = rowsx.Rows(self, TBIG, _prows.KDA_STATE_BYTES if kda else 0, _prows.KDA_CONV_BYTES if kda else 0,
-                                   dev)
-            chans += self.rows.chans()
+        from . import kdaheads as _kdaheads
+        self.kda_ranges = [_kdaheads.head_range(r, self.n_ranks) for r in range(self.n_ranks)]
+        self.kda_h0, self.kda_nh = self.kda_ranges[self.me]
+        self.kda_kh = self.kda_nh * 128
+        self.kda_msgs = self.kda_nh // 8
+        self.kda_max_msgs = max(nh // 8 for _, nh in self.kda_ranges)
+        self.kda_max_kh = self.kda_max_msgs * KDA_COLS
+        if self.n_ranks == 2:
+            # N = 2: 1.7's LSK4 handshake (the inproj folder in it), the 2-region arena and duo_proxy_start, as 1.7 sets them up
+            sp0 = self.peer_specs[0]
+            self.arena = lnk.device_alloc(2 * self.region)                 # [send | landing]
+            self.devname, self.gid = duolink.port_for("" if self.loop else sp0["host"], sp0["dev"], sp0["gid"])
+            self.d1 = lnk.dev(self.devname, self.gid)
+            self.devs = {(self.devname, self.gid): self.d1}
+            self.mr = lnk.reg_gpu(self.d1, self.arena, 2 * self.region)
+            self.mrs = {(self.devname, self.gid): self.mr}
+            if self.loop:
+                self.sock = None
+            elif self.me == 0:
+                self.sock = lnk.check(lnk.lk.duo_tcp_connect(sp0["host"].encode(), int(sp0["port"]), 1800),
+                                      f"connect to B at {self.peer}")
+            else:
+                self.sock = lnk.check(lnk.lk.duo_tcp_accept(None, int(sp0["port"]), 1800),
+                                      f"accept A on port {sp0['port']}")
+            self.socks = [self.sock]
+            mine = struct.pack(HELLO, MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me, self.loading,
+                               self.owner_cks, self.flags, self.inproj)
+            th = struct.unpack(HELLO, self._swap(mine))
+            self.peer_loading = th[7]
+            self.peer_loadings = [self.peer_loading]
+            th = th[:7] + th[8:]
+            want = (MAGIC, n, self.nch, self.wire, self.slot, CALLS, self.me if self.loop else 1 - self.me,
+                    self.owner_cks, self.flags, self.inproj)
+            hello_check(th, want)
+            if self.loop:
+                self.q, self.rem = lnk.qp_loopback(self.d1), duolink.Remote()
+                self.rem.addr, self.rem.rkey = self.mr.addr, self.mr.rkey
+            else:
+                self.q, self.rem = lnk.qp(self.d1, self.sock, self.mr)
+            self.qs, self.rems = [self.q], [self.rem]
+            P = duolink.ctypes.pointer(self.mr)
+            land = self.rem.addr + self.region                             # the peer's landing region
+            chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_K)
+                     for c in range(self.nch)]
+            if LEAN:                                                       # the lean bell: one message per call
+                chans.append(duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + self.nch * self.bell_stride,
+                                          RING_K, H if FIN_PARTS else 0))
+            self.big = lnk.device_alloc(2 * self.big_region)              # [send x 2 | landing x 2]
+            self.big_mr = lnk.reg_gpu(self.d1, self.big, 2 * self.big_region)
+            self.big_mrs = {(self.devname, self.gid): self.big_mr}
+            self.big_rem = self.duolink.Remote()
+            theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.big, self.big_mr.rkey)))
+            self.big_rem.addr, self.big_rem.rkey = theirs
+            self.big_rems = [self.big_rem]
+            PB = duolink.ctypes.pointer(self.big_mr)
+            self.bells_big_h, self.bells_big_d = lnk.host_alloc(self.nch * self.bell_stride)
+            big = [(self.q, PB, self.big_rem)] * self.nch
+            if DEV2 and not self.loop:                 # K31_LS_DEV2: the second half of the pieces over the second cable
+                self.d2 = lnk.dev(DEV2, GID2)
+                self.big_mr2 = lnk.reg_gpu(self.d2, self.big, 2 * self.big_region)
+                self.q2, rem2 = lnk.qp(self.d2, self.sock, self.big_mr2)
+                big[(self.nch + 1) // 2:] = [(self.q2, duolink.ctypes.pointer(self.big_mr2), rem2)] * (self.nch // 2)
+                _LOG(f"K31_LS_DEV2: the second half of a prompt chunk's {self.nch} pieces over {DEV2}")
+            chans += [duolink.Chan(q, pb, rem.addr + self.big_region, rem.rkey,
+                                   self.bells_big_h + c * self.bell_stride, RING_K)
+                      for c, (q, pb, rem) in enumerate(big)]
+            if SHARED_HALF:                        # the shared halves' rows: a slot per (layer, call), [send | landing]
+                self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
+                from . import i8tc
+                self.xs_many = n * CALLS * self.xs_slot
+                self.xs_many_slot = int(self.dk.duok_x_slot(i8tc.HI, HS, 1, 0)) if i8tc.HALF else 0
+                self.xs_region = (self.xs_many + 2 * self.xs_many_slot + (1 << 16) - 1) >> 16 << 16
+                self.xs = lnk.device_alloc(2 * self.xs_region)
+                self.xs_mr = lnk.reg_gpu(self.d1, self.xs, 2 * self.xs_region)
+                self.xs_rem = self.duolink.Remote()
+                theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.xs, self.xs_mr.rkey)))
+                self.xs_rem.addr, self.xs_rem.rkey = theirs
+                PX = duolink.ctypes.pointer(self.xs_mr)
+                chans.append(duolink.Chan(self.q, PX, self.xs_rem.addr + self.xs_region, self.xs_rem.rkey,
+                                          self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
+                self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
+                self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
+            if KDA_HEADS:                          # the KDA rows: KDA_SLOTS slots, then two big ones; [send | landing]
+                self.kda_slot = (KDA_MSGS * (KDA_ROWS * KDA_COLS * 2 + 64) + 255) // 256 * 256
+                self.kda_big = KDA_SLOTS * self.kda_slot
+                self.kda_big_slot = int(self.dk.duok_x_slot(KDA_BIG, KH, 1, 0))
+                self.kda_region = (self.kda_big + 2 * self.kda_big_slot + (1 << 16) - 1) >> 16 << 16
+                self.kda = lnk.device_alloc(2 * self.kda_region)
+                self.kda_mr = lnk.reg_gpu(self.d1, self.kda, 2 * self.kda_region)
+                self.kda_rem = self.duolink.Remote()
+                theirs = struct.unpack("<QI", self._swap(struct.pack("<QI", self.kda, self.kda_mr.rkey)))
+                self.kda_rem.addr, self.kda_rem.rkey = theirs
+                PK = duolink.ctypes.pointer(self.kda_mr)
+                chans += [duolink.Chan(self.q, PK, self.kda_rem.addr + self.kda_region, self.kda_rem.rkey,
+                                       self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
+                          for k in range(KDA_MSGS + 1)]
+                self.ringst_kda = torch.zeros((KDA_MSGS + 1, 2), dtype=torch.int64, device=dev)
+                self.cnt_kda = torch.zeros(KDA_MSGS + 2, dtype=torch.int32, device=dev)
+                self.kda_sent = self.kda_bigs = 0
+                self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
+            if _prows.KINDS and not self.loop:
+                from . import rowsx
+                kda = "kda" in _prows.KINDS
+                self.rows = rowsx.Rows(self, TBIG, _prows.KDA_STATE_BYTES if kda else 0,
+                                       _prows.KDA_CONV_BYTES if kda else 0, dev)
+                chans += self.rows.chans()
+            self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
+            self.proxy = lnk.proxy(chans, core)
+            if struct.unpack("<i", self._swap(struct.pack("<i", 1)))[0] != 1:
+                raise RuntimeError(f"K31_LS: the peer at {self.peer} is not ready")
+        else:
+            # N > 2: LSK4 rank-permutation handshake, multi-NIC dedup, (1 + P) * region buffers, 1 -> P fan-out proxy
+            self.peer_dev_keys = [duolink.port_for("" if self.loop else sp["host"], sp["dev"], sp["gid"])
+                                  for sp in self.peer_specs]
+            self.devs = {}
+            for key in self.peer_dev_keys:
+                if key not in self.devs:
+                    self.devs[key] = lnk.dev(key[0], key[1])
+            self.devname, self.gid = self.peer_dev_keys[0]
+            self.d1 = self.devs[self.peer_dev_keys[0]]
+            self.arena = lnk.device_alloc((1 + self.n_peers) * self.region)    # [send | land_0 | ... | land_{P-1}]
+            self.mrs = {key: lnk.reg_gpu(d, self.arena, (1 + self.n_peers) * self.region)
+                        for key, d in self.devs.items()}
+            self.mr = self.mrs[self.peer_dev_keys[0]]
+            self.socks = [None] * self.n_peers
+            if not self.loop:
+                self._connect_peers()
+            self.sock = self.socks[0]
+            mines = [_pack_handshake_n(n, self.nch, self.wire, self.slot, CALLS, self.me, self.n_ranks,
+                                       self.peer_ranks[p], self.loading, self.owner_cks, self.flags, self.inproj)
+                     for p in range(self.n_peers)]
+            raws = self._swap_all(mines)
+            expected_cfg = (MAGIC_N, n, self.nch, self.wire, self.slot, CALLS, self.n_ranks, self.owner_cks, self.flags)
+            self.peer_loadings = _validate_handshakes_n(self.me, self.n_ranks, expected_cfg, self.peer_ranks, raws,
+                                                        loop=self.loop, inproj=self.inproj)
+            self.peer_loading = self.peer_loadings[0]
+            self.qs, self.rems = [], []
+            if self.loop:
+                for p, key in enumerate(self.peer_dev_keys):
+                    mr_p = self.mrs[key]
+                    q_p = lnk.qp_loopback(self.devs[key])
+                    rem_p = duolink.Remote()
+                    rem_p.addr = self.arena + (1 + p) * self.region
+                    rem_p.len = self.region
+                    rem_p.rkey = mr_p.rkey
+                    self.qs.append(q_p)
+                    self.rems.append(rem_p)
+            else:
+                for key in self.peer_dev_keys:
+                    self.qs.append(lnk.check(lnk.lk.duo_qp_create(self.devs[key], 256), "create queue pair"))
+                self.rems = [duolink.Remote() for _ in range(self.n_peers)]
+                land_views = []
+                for p, key in enumerate(self.peer_dev_keys):
+                    mr_p = self.mrs[key]
+                    land_views.append(duolink.MR(addr=self.arena + (1 + p) * self.region, len=self.region,
+                                                 lkey=mr_p.lkey, rkey=mr_p.rkey, ibv_mr=mr_p.ibv_mr))
+                self._run_peers(lambda p: lnk.check(
+                    lnk.lk.duo_qp_connect(self.qs[p], self.socks[p], ctypes.byref(land_views[p]),
+                                          ctypes.byref(self.rems[p])),
+                    f"connect queue pair to peer {_owner.rank_name(self.peer_ranks[p])}"))
+            self.q, self.rem = self.qs[0], self.rems[0]
+            mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.mrs.items()}
+            self._mr_ptrs = mr_ptrs
+            dests_small = [duolink.Dest(self.qs[p], mr_ptrs[self.peer_dev_keys[p]], self.rems[p].addr, self.rems[p].rkey)
+                           for p in range(self.n_peers)]
+            chans2 = [duolink.make_chan2(dests_small, self.bells_h + c * self.bell_stride, RING_K)
+                      for c in range(self.nch)]
+            if LEAN:
+                chans2.append(duolink.make_chan2(dests_small, self.bells_h + self.nch * self.bell_stride, RING_K,
+                                                 H if FIN_PARTS else 0))
+            self.big = lnk.device_alloc((1 + self.n_peers) * self.big_region)
+            self.big_mrs = {key: lnk.reg_gpu(d, self.big, (1 + self.n_peers) * self.big_region)
+                            for key, d in self.devs.items()}
+            self.big_mr = self.big_mrs[self.peer_dev_keys[0]]
+            big_mines = [struct.pack("<QI", self.big + (1 + p) * self.big_region, self.big_mrs[self.peer_dev_keys[p]].rkey)
+                         for p in range(self.n_peers)]
+            big_theirs = self._swap_all(big_mines)
+            self.big_rems = []
+            for raw in big_theirs:
+                rem_b = duolink.Remote()
+                rem_b.addr, rem_b.rkey = struct.unpack("<QI", raw)
+                self.big_rems.append(rem_b)
+            self.big_rem = self.big_rems[0]
+            self.bells_big_h, self.bells_big_d = lnk.host_alloc(self.nch * self.bell_stride)
+            big_mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.big_mrs.items()}
+            self._big_mr_ptrs = big_mr_ptrs
+            dests_big = [duolink.Dest(self.qs[p], big_mr_ptrs[self.peer_dev_keys[p]], self.big_rems[p].addr,
+                                      self.big_rems[p].rkey) for p in range(self.n_peers)]
+            chans2 += [duolink.make_chan2(dests_big, self.bells_big_h + c * self.bell_stride, RING_K)
+                       for c in range(self.nch)]
+            if SHARED_HALF:
+                self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
+                from . import i8tc
+                self.xs_many = n * CALLS * self.xs_slot
+                self.xs_many_slot = int(self.dk.duok_x_slot(i8tc.HI, HS, 1, 0)) if i8tc.HALF else 0
+                self.xs_region = (self.xs_many + 2 * self.xs_many_slot + (1 << 16) - 1) >> 16 << 16
+                self.xs = lnk.device_alloc((1 + self.n_peers) * self.xs_region)
+                self.xs_mrs = {key: lnk.reg_gpu(d, self.xs, (1 + self.n_peers) * self.xs_region)
+                               for key, d in self.devs.items()}
+                self.xs_mr = self.xs_mrs[self.peer_dev_keys[0]]
+                xs_mines = [struct.pack("<QI", self.xs + (1 + p) * self.xs_region,
+                                        self.xs_mrs[self.peer_dev_keys[p]].rkey) for p in range(self.n_peers)]
+                xs_theirs = self._swap_all(xs_mines)
+                self.xs_rems = []
+                for raw in xs_theirs:
+                    rem_x = duolink.Remote()
+                    rem_x.addr, rem_x.rkey = struct.unpack("<QI", raw)
+                    self.xs_rems.append(rem_x)
+                self.xs_rem = self.xs_rems[0]
+                xs_mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.xs_mrs.items()}
+                self._xs_mr_ptrs = xs_mr_ptrs
+                dests_xs = [duolink.Dest(self.qs[p], xs_mr_ptrs[self.peer_dev_keys[p]], self.xs_rems[p].addr,
+                                         self.xs_rems[p].rkey) for p in range(self.n_peers)]
+                chans2.append(duolink.make_chan2(dests_xs, self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
+                self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
+                self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
+            if KDA_HEADS:
+                self.kda_slot = (self.kda_max_msgs * (KDA_ROWS * KDA_COLS * 2 + 64) + 255) // 256 * 256
+                self.kda_big = KDA_SLOTS * self.kda_slot
+                self.kda_big_slot = int(self.dk.duok_x_slot(KDA_BIG, self.kda_max_kh, 1, 0))
+                self.kda_region = (self.kda_big + 2 * self.kda_big_slot + (1 << 16) - 1) >> 16 << 16
+                self.kda = lnk.device_alloc((1 + self.n_peers) * self.kda_region)
+                self.kda_mrs = {key: lnk.reg_gpu(d, self.kda, (1 + self.n_peers) * self.kda_region)
+                                for key, d in self.devs.items()}
+                self.kda_mr = self.kda_mrs[self.peer_dev_keys[0]]
+                kda_mines = [struct.pack("<QI", self.kda + (1 + p) * self.kda_region,
+                                         self.kda_mrs[self.peer_dev_keys[p]].rkey) for p in range(self.n_peers)]
+                kda_theirs = self._swap_all(kda_mines)
+                self.kda_rems = []
+                for raw in kda_theirs:
+                    rem_k = duolink.Remote()
+                    rem_k.addr, rem_k.rkey = struct.unpack("<QI", raw)
+                    self.kda_rems.append(rem_k)
+                self.kda_rem = self.kda_rems[0]
+                kda_mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.kda_mrs.items()}
+                self._kda_mr_ptrs = kda_mr_ptrs
+                dests_kda = [duolink.Dest(self.qs[p], kda_mr_ptrs[self.peer_dev_keys[p]], self.kda_rems[p].addr,
+                                          self.kda_rems[p].rkey) for p in range(self.n_peers)]
+                chans2 += [duolink.make_chan2(dests_kda, self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
+                           for k in range(self.kda_max_msgs + 1)]
+                self.ringst_kda = torch.zeros((self.kda_max_msgs + 1, 2), dtype=torch.int64, device=dev)
+                self.cnt_kda = torch.zeros(self.kda_max_msgs + 2, dtype=torch.int32, device=dev)
+                self.kda_sent = self.kda_bigs = 0
+                self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
+            if "dsa" in _prows.KINDS and not self.loop:
+                from . import rowsx
+                self.rows = rowsx.Rows(self, TBIG, 0, 0, dev)
+                chans2 += self.rows.chans2()
+            self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
+            self.proxy = lnk.proxy_fanout(chans2, core)
+            ready = [struct.unpack("<i", raw)[0] for raw in self._swap_all([struct.pack("<i", 1)] * self.n_peers)]
+            if any(r != 1 for r in ready):
+                raise RuntimeError(f"K31_LS: not all peers ready ({ready})")
         # each bell's rings so far and the proxy's ack as last read (device memory: the send kernel's own state)
         self.ringst = torch.zeros(2 * self.nch, dtype=torch.int64, device=dev)
         self.ringst_big = torch.zeros(2 * self.nch, dtype=torch.int64, device=dev)
         self.ringst_lean = torch.zeros(2, dtype=torch.int64, device=dev)   # K31_LS_LEAN's bell (the finish rings it)
-        self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
-        self.proxy = lnk.proxy(chans, core)
-        if struct.unpack("<i", self._swap(struct.pack("<i", 1)))[0] != 1:
-            raise RuntimeError(f"K31_LS: the peer at {peer} is not ready")
-        self.seq = torch.zeros(1, dtype=torch.int64, device=dev)            # forwards so far (both stations alike)
+        self.seq = torch.zeros(1, dtype=torch.int64, device=dev)            # forwards so far (all stations alike)
         self.cks = torch.zeros((n, 2), dtype=torch.int64, device=dev)
         # [0] receive timeouts, [1] input / [2] owner-table checksum mismatches, [3] sends that gave up waiting for the
         # proxy to read the previous ring on their doorbell (a lost message), [4] sends that waited for it at all
         # [5] / [6]: the last receive that gave up: the sequence it expected / found (low 32 bits: step x 256 + tag)
         # [9] the last void forward (a receive gave up in it: the message counter's low 31 bits; duomode.py), [10] a
-        # grace for the receive bound (ms), [12]-[15] the peer's control byte of the last 4 forwards (peer_byte):
-        # (forward's low 24 bits) << 8 | the byte (docs/release-routed-specs.md S1)
-        self.status_h, self.status_d = lnk.host_alloc(64)                   # mapped host memory (zeroed)
-        self.status = torch.frombuffer((ctypes.c_int32 * 16).from_address(self.status_h), dtype=torch.int32)
+        # grace for the receive bound (ms), [12 + 4 * p .. 15 + 4 * p] peer p's control byte of the last 4 forwards
+        # (peer_bytes / peer_byte): (forward's low 24 bits) << 8 | the byte (docs/release-routed-specs.md S1)
+        self.status_words = 12 + 4 * self.n_peers
+        self.status_h, self.status_d = lnk.host_alloc(self.status_words * 4)  # mapped host memory (zeroed)
+        self.status = torch.frombuffer((ctypes.c_int32 * self.status_words).from_address(self.status_h),
+                                       dtype=torch.int32)
         self.steps = 0                                                      # non-empty engine steps (for the log)
         # the step's real row count, written before its forward: the h checksum covers only real rows (a CUDA graph
         # runs a padded batch; its padding rows hold whatever the buffers held, which differs between the stations)
@@ -444,19 +898,107 @@ class LockStep:
                     up.duo_up_trig(int(os.environ.get("K31_LS_UP_TRIG", "0")))
                 up.duo_up_staged4.argtypes = [V, V, V, V, V, V, V, V, ctypes.c_float, I32, I32, I32, U64, V, V,
                                               ctypes.c_longlong, V, V, V, V, ctypes.c_uint32, I32, V, V]
+            if hasattr(up, "duo_up_args_n_size"):
+                up.duo_up_args_n_size.restype = I32
+                up.duo_up_args_n_size.argtypes = []
+                if up.duo_up_args_n_size() != ctypes.sizeof(_UpArgsN):
+                    raise RuntimeError(f"/duo/libupst.so: UpArgsN takes {up.duo_up_args_n_size()} bytes there, "
+                                       f"{ctypes.sizeof(_UpArgsN)} here: rebuild duo/build.sh")
+                up.duo_up_staged3_n.restype = I32
+                up.duo_up_staged3_n.argtypes = [V, ctypes.POINTER(_UpArgsN), I32]
+                up.duo_up_staged4_n.restype = I32
+                up.duo_up_staged4_n.argtypes = [V, ctypes.POINTER(_UpArgsN)]
+            elif self.n_ranks > 2:
+                raise RuntimeError("/duo/libupst.so lacks duo_up_staged3_n / duo_up_staged4_n: rebuild duo/build.sh")
             self.up = up
-        _LOG(f"K31_LS={role}: the sharded lockstep's MoE exchange with {peer} ({n} layers, {self.nch} chunk(s) of "
-             f"{'int8' if self.wire else 'BF16'} partials, slots of {self.slot} B); this station owns "
-             f"{int(self.mine.sum())} of {self.mine.numel()} experts (split {self.split:g}, table "
-             f"{self.owner_cks:016x}); connected in {time.time() - t0:.1f} s; proxy on core {core}"
+        peer_ld = ", ".join(f"{_owner.rank_name(r)} {LOADING.get(m, 'unknown')}"
+                            for r, m in zip(self.peer_ranks, self.peer_loadings))
+        _LOG(f"K31_LS={self.role}: the sharded lockstep's MoE exchange ({self.n_ranks} ranks) with {self.peer} "
+             f"({n} layers, {self.nch} chunk(s) of {'int8' if self.wire else 'BF16'} partials, slots of {self.slot} B); "
+             f"this station owns {int(self.mine.sum())} of {self.mine.numel()} experts (split "
+             f"{_split_desc(self.split, self.n_ranks)}, table {self.owner_cks:016x}); connected in "
+             f"{time.time() - t0:.1f} s; proxy on core {core}"
              + (f" ({self.moved} other threads moved off it)" if CORE_ONLY else "")
-             + f"; kernels load {LOADING.get(self.loading, 'unknown')} here, "
-               f"{LOADING.get(self.peer_loading, 'unknown')} on the peer")
-        _LOG(f"K31_LS={role}: RDMA device {self.devname}, RoCE v2 GID index {self.gid}; {lnk.dd(self.d1)}")   # (K31_LS_DD:
-        #                                                                              Data Direct or plain dma-buf)
+             + f"; kernels load {LOADING.get(self.loading, 'unknown')} here, {peer_ld}")
+        for (dn, gi), dd in self.devs.items():
+            _LOG(f"K31_LS={self.role}: RDMA device {dn}, RoCE v2 GID index {gi}; {lnk.dd(dd)}")   # (K31_LS_DD)
+
+    def _run_peers(self, fn) -> list:
+        """Run fn(p) concurrently across all peers p in 0..n_peers-1; propagate the first error."""
+        res = [None] * self.n_peers
+        errs = []
+
+        def worker(p):
+            try:
+                res[p] = fn(p)
+            except Exception as ex:  # noqa: BLE001
+                errs.append(ex)
+
+        ths = [threading.Thread(target=worker, args=(p,)) for p in range(self.n_peers)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        if errs:
+            raise errs[0]
+        return res
+
+    def _connect_peers(self) -> None:
+        """Deadlock-free full-mesh TCP rendezvous: for each peer r, me < r dials and me > r accepts concurrently."""
+        def conn(p):
+            sp = self.peer_specs[p]
+            r = sp["rank"]
+            rname = _owner.rank_name(r)
+            if self.me < r:
+                return self.lnk.check(self.lnk.lk.duo_tcp_connect(sp["host"].encode(), int(sp["port"]), 1800),
+                                      f"connect to {rname} at {sp['host']}:{sp['port']}")
+            return self.lnk.check(self.lnk.lk.duo_tcp_accept(None, int(sp["port"]), 1800),
+                                  f"accept {rname} on port {sp['port']}")
+        try:
+            self.socks = self._run_peers(conn)
+        except Exception:
+            for s in self.socks:
+                if s is not None and s >= 0:
+                    try:
+                        os.close(s)
+                    except OSError:
+                        pass
+            raise
 
     def _swap(self, mine: bytes) -> bytes:
         return bytes(mine) if self.loop else self.lnk.swap(self.sock, mine)
+
+    def _swap_all(self, mines: list) -> list:
+        if self.loop:
+            return [bytes(m) for m in mines]
+        return self._run_peers(lambda p: self.lnk.swap(self.socks[p], mines[p]))
+
+    def _recv_n(self, st, peer_bases: list, T: int, H_: int, nch: int, wire: int, c: torch.Tensor, tag: int,
+                cks, out: torch.Tensor, sr, hh: torch.Tensor, row0: int, stamp_mask: int, seq_col: int) -> int:
+        hptr, hcols, ntok_p, r0, dump_p, dump_rows = self._dump_args(hh, row0) if hh is not None else (
+            None, 0, None, 0, None, 0)
+        ps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in peer_bases])
+        args = self.duolink.XRecvNArgs(
+            peers=ps, own=c.data_ptr(), my_cks=cks.data_ptr() if cks is not None else None,
+            owner_p=self.plan_word.data_ptr(), out=out.data_ptr(), stamps=sr, status=self.status_d,
+            seq_ctr=self.seq.data_ptr(), hsrc=hptr, nrows=ntok_p, dump=dump_p, seq=tag, my_owner=0,
+            timeout_ns=_bound(), row0=r0, T=T, H=H_, nch=nch, wire=wire, hcols=hcols, dump_rows=dump_rows,
+            stamp_mask=stamp_mask, seq_col=seq_col, n_ranks=self.n_ranks, me=self.me)
+        return int(self.dk.duok_x_recv_n(st, ctypes.byref(args)))
+
+    def _up_args_n(self, iw, c_own_ptr: int, peer_bases: list, shared: torch.Tensor, norm_w: torch.Tensor,
+                   eps: float, T: int, tag: int, y: torch.Tensor, stamps_ptr, cks, stamp_mask: int = 0,
+                   seq_col: int = -1, own_done=None, s_done=None, s_peers=None) -> _UpArgsN:
+        ps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in peer_bases])
+        sps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in s_peers]) if s_peers is not None else (
+            ctypes.c_void_p * MAX_PEERS)()
+        return _UpArgsN(
+            w=iw.q.data_ptr(), scale=iw.s.data_ptr(), c_own=c_own_ptr, c_peers=ps, s_own=shared.data_ptr(),
+            s_peers=sps, g=norm_w.data_ptr(), y=y.data_ptr(), stamps=stamps_ptr, status=self.status_d,
+            seq_ctr=self.seq.data_ptr(), my_cks=cks.data_ptr() if cks is not None else None,
+            owner_p=self.plan_word.data_ptr(), own_done=own_done, s_own_done=s_done, seq=tag, my_owner=0,
+            timeout_ns=_bound(), eps=float(eps), T=T, N=shared.shape[1], K=H, stamp_mask=stamp_mask,
+            seq_col=seq_col, n_ranks=self.n_ranks, me=self.me)
 
     def _cksum_mode(self) -> None:
         """K31_LS_CKSUM_V (a runtime flag; on by default): calls of more than 65,536 words (more than 9 rows: prompt
@@ -532,8 +1074,24 @@ class LockStep:
     def _plan_value(self) -> int:
         return _signed64(((self.owner_cks ^ self.plan_hash) & 0x00FFFFFFFFFFFFFF) | (self.ctl << 56))
 
+    def peer_bytes(self, f: int):
+        """All P peers' control bytes in forward f's messages (tuple of length P, each int or None); None if none arrived."""
+        ff = int(f)
+        want = ff & 0xFFFFFF
+        slot = ff & 3
+        out = []
+        any_ok = False
+        for p in range(self.n_peers):
+            e = int(self.status[12 + 4 * p + slot]) & 0xFFFFFFFF
+            if (e >> 8) == want:
+                out.append(e & 0xFF)
+                any_ok = True
+            else:
+                out.append(None)
+        return tuple(out) if any_ok else None
+
     def peer_byte(self, f: int):
-        """The peer's control byte in forward f's messages, once that forward has finished; None if not recorded."""
+        """Peer 0's control byte in forward f's messages, once that forward has finished; None if not recorded."""
         e = int(self.status[12 + (int(f) & 3)]) & 0xFFFFFFFF
         return e & 0xFF if (e >> 8) == (int(f) & 0xFFFFFF) else None
 
@@ -584,7 +1142,7 @@ class LockStep:
             cnt = getattr(self, "counts", None)                 # round 9 stage 0's per-call counts (hook.py), if on
             cn = cnt.cpu().numpy() if cnt is not None else None
             ccols = int(cn.shape[1]) if cn is not None and cn.shape[0] == sa.shape[0] else 0
-            role = "A" if self.me == 0 else "B"
+            role = _owner.rank_name(self.me)
             path = os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp", f"ls-stamps3-{role}.bin")
             with open(path, "ab") as f:            # (v3: the header adds nch and the counts' columns; counts last)
                 f.write(struct.pack("<dqqqqqq", time.time(), self.steps, self.calls, sa.shape[0], sa.shape[1],
@@ -608,7 +1166,7 @@ class LockStep:
         if self.first_mm is None:
             self.first_mm = int(seq)
         n = 128 + rows * hcols * 2
-        role = "A" if self.me == 0 else "B"
+        role = _owner.rank_name(self.me)
         path = os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp",
                             f"ls-dump-{role}-s{seq >> 8}-t{seq & 255}.bin")
         try:
@@ -681,15 +1239,24 @@ class LockStep:
                                        cks.data_ptr(), self.plan_word.data_ptr(), ss,
                                        self.seq.data_ptr(), off, self.cnt.data_ptr(), _bound(), self.status_d,
                                        *self.stamp_args)
-            rc |= self.dk.duok_x_recv3(st, self.arena + self.region + off, T, H, self.nch, self.wire, c.data_ptr(),
-                                       j + 1, cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(), sr,
-                                       _bound(), self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0),
-                                       *self.stamp_args)
+            if self.n_ranks == 2:
+                rc |= self.dk.duok_x_recv3(st, self.arena + self.region + off, T, H, self.nch, self.wire, c.data_ptr(),
+                                           j + 1, cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(), sr,
+                                           _bound(), self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0),
+                                           *self.stamp_args)
+            else:
+                pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+                rc |= self._recv_n(st, pb, T, H, self.nch, self.wire, c, j + 1, cks, out, sr, hh, row0,
+                                   *self.stamp_args)
         elif sent:                                                         # one message, in the same slot: receive it
             off = (j % 2) * self.big_slot
-            rc |= self.dk.duok_x_recv3(st, self.big + self.big_region + off, T, H, 1, 0, c.data_ptr(), 128 + j + 1,
-                                       cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(), None, _bound(),
-                                       self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0), 0, -1)
+            if self.n_ranks == 2:
+                rc |= self.dk.duok_x_recv3(st, self.big + self.big_region + off, T, H, 1, 0, c.data_ptr(), 128 + j + 1,
+                                           cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(), None, _bound(),
+                                           self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0), 0, -1)
+            else:
+                pb = [self.big + (1 + p) * self.big_region + off for p in range(self.n_peers)]
+                rc |= self._recv_n(st, pb, T, H, 1, 0, c, 128 + j + 1, cks, out, None, hh, row0, 0, -1)
         else:                                                              # a prompt chunk: slot j % 2 of the big ones
             off = (j % 2) * self.big_slot
             if j == 0 and hasattr(self.dk, "duok_x_blocks"):               # (K31_LS_X_BLOCKS, a runtime flag)
@@ -701,11 +1268,15 @@ class LockStep:
                                        128 + j + 1, cks.data_ptr(), self.plan_word.data_ptr(), None,
                                        self.seq.data_ptr(), off, self.cnt[self.nch:].data_ptr(), _bound(),
                                        self.status_d, 0, -1)
+
             def receive():
-                return self.dk.duok_x_recv3(st, self.big + self.big_region + off, T, H, self.nch, wire, c.data_ptr(),
-                                            128 + j + 1, cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(),
-                                            None, _bound(), self.status_d, self.seq.data_ptr(),
-                                            *self._dump_args(hh, row0), 0, -1)
+                if self.n_ranks == 2:
+                    return self.dk.duok_x_recv3(st, self.big + self.big_region + off, T, H, self.nch, wire, c.data_ptr(),
+                                                128 + j + 1, cks.data_ptr(), self.plan_word.data_ptr(), out.data_ptr(),
+                                                None, _bound(), self.status_d, self.seq.data_ptr(),
+                                                *self._dump_args(hh, row0), 0, -1)
+                pb = [self.big + (1 + p) * self.big_region + off for p in range(self.n_peers)]
+                return self._recv_n(st, pb, T, H, self.nch, wire, c, 128 + j + 1, cks, out, None, hh, row0, 0, -1)
             if split:
                 if rc:
                     raise RuntimeError(f"K31_LS: exchange launch failed ({rc})")
@@ -735,9 +1306,16 @@ class LockStep:
         if rc:
             raise RuntimeError(f"K31_LS_MANY_UP: the checksum's launch failed ({rc})")
         off = (j % 2) * self.big_slot
-        xs = self.xs + self.xs_region + self.xs_many + (j % 2) * self.xs_many_slot if half else None   # (its landing slot)
-        upmany.run(c_own, self.big + self.big_region + off, norm_w, sh, iw, eps, self.cks[j], self.plan_word, self.seq,
-                   128 + j + 1, self.status_d, _bound(), s_peer=xs)
+        if self.n_ranks == 2:
+            xs = self.xs + self.xs_region + self.xs_many + (j % 2) * self.xs_many_slot if half else None   # (its landing slot)
+            upmany.run(c_own, self.big + self.big_region + off, norm_w, sh, iw, eps, self.cks[j], self.plan_word,
+                       self.seq, 128 + j + 1, self.status_d, _bound(), s_peer=xs)
+        else:
+            pb = [self.big + (1 + p) * self.big_region + off for p in range(self.n_peers)]
+            xsl = [self.xs + (1 + p) * self.xs_region + self.xs_many + (j % 2) * self.xs_many_slot
+                   for p in range(self.n_peers)] if half else None
+            upmany.run_n(c_own, pb, norm_w, sh, iw, eps, self.cks[j], self.plan_word, self.seq, 128 + j + 1,
+                         self.status_d, _bound(), self.n_ranks, self.me, s_peers=xsl)
         self.calls += 1
         return sh
 
@@ -765,11 +1343,16 @@ class LockStep:
                                    self.cnt.data_ptr(), _bound(), self.status_d, 0, -1)
         y = torch.empty_like(shared)
         sh = shared.contiguous()
-        rc |= self.up.duo_up_staged2(st, iw.q.data_ptr(), iw.s.data_ptr(), c.data_ptr(),
-                                     self.arena + self.region + off, sh.data_ptr(), None, norm_w.data_ptr(), float(eps),
-                                     T, sh.shape[1], H, j + 1, y.data_ptr(), None, None, None, _bound(),
-                                     self.status_d, 0, None, self.seq.data_ptr(), cks.data_ptr(),
-                                     self.plan_word.data_ptr())
+        if self.n_ranks == 2:
+            rc |= self.up.duo_up_staged2(st, iw.q.data_ptr(), iw.s.data_ptr(), c.data_ptr(),
+                                         self.arena + self.region + off, sh.data_ptr(), None, norm_w.data_ptr(),
+                                         float(eps), T, sh.shape[1], H, j + 1, y.data_ptr(), None, None, None, _bound(),
+                                         self.status_d, 0, None, self.seq.data_ptr(), cks.data_ptr(),
+                                         self.plan_word.data_ptr())
+        else:
+            pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+            ua = self._up_args_n(iw, c.data_ptr(), pb, sh, norm_w, eps, T, j + 1, y, None, cks)
+            rc |= self.up.duo_up_staged3_n(st, ctypes.byref(ua), 0)
         if rc:
             raise RuntimeError(f"K31_LS_UPST: launch failed ({rc})")
         self.ups += 1
@@ -855,7 +1438,7 @@ class LockStep:
         from . import shhalf
         hf = self.halves.get(id(mlp))
         if hf is None:
-            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me)
+            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me, self.n_ranks)
         self.half = hf
         j = self.j[idx]
         off = (j * CALLS + call) * self.xs_slot
@@ -891,7 +1474,7 @@ class LockStep:
         from . import shhalf
         hf = self.halves.get(("many", id(mlp)))
         if hf is None:
-            hf = self.halves[("many", id(mlp))] = shhalf.HalfMany(mlp, self.me)
+            hf = self.halves[("many", id(mlp))] = shhalf.HalfMany(mlp, self.me, self.n_ranks)
         j = self.j[idx]
         off = self.xs_many + (j % 2) * self.xs_many_slot
         if shhalf.RING:                                    # K31_SHARED_I8_RING: the down's last block sends the rows
@@ -908,13 +1491,18 @@ class LockStep:
         return s
 
     def recv_shared_many(self, idx: int, s_own: torch.Tensor) -> torch.Tensor:
-        """K31_LS_MANY_HALF where the receive in one kernel does not take the batch: bf16(S_own + S_peer)."""
+        """K31_LS_MANY_HALF where the receive in one kernel does not take the batch: canonical bf16(sum_r S_r)."""
         j = self.j[idx]
         off = self.xs_many + (j % 2) * self.xs_many_slot
         so, out = s_own.contiguous(), torch.empty_like(s_own)
-        rc = self.dk.duok_x_recv3(torch.cuda.current_stream().cuda_stream, self.xs + self.xs_region + off, so.shape[0], HS,
-                                  1, 0, so.data_ptr(), 128 + j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
-                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        st = torch.cuda.current_stream().cuda_stream
+        if self.n_ranks == 2:
+            rc = self.dk.duok_x_recv3(st, self.xs + self.xs_region + off, so.shape[0], HS, 1, 0, so.data_ptr(),
+                                      128 + j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                      _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        else:
+            pb = [self.xs + (1 + p) * self.xs_region + off for p in range(self.n_peers)]
+            rc = self._recv_n(st, pb, so.shape[0], HS, 1, 0, so, 128 + j + 1, None, out, None, None, 0, 0, -1)
         if rc:
             raise RuntimeError(f"K31_LS_MANY_HALF: the shared rows' receive failed ({rc})")
         return out
@@ -929,12 +1517,15 @@ class LockStep:
 
     # ------------------------------------------------------------------------------------------- K31_HQ
     def hq_half(self, mlp):
-        """The layer's shared half if its down sends for itself (int8 rows, K31_SHARED_I8_RING), else None."""
-        from . import shhalf
+        """The layer's shared half if its down sends for itself (int8 rows, K31_SHARED_I8_RING) and K31_HQ supports its
+        unit count (3072 for N=2, 2048 for N=3), else None."""
+        from . import hq, shhalf
         hf = self.halves.get(id(mlp))
         if hf is None:
-            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me)
-        return hf if getattr(hf, "sends", False) else None
+            hf = self.halves[id(mlp)] = shhalf.make(mlp, self.me, self.n_ranks)
+        if not getattr(hf, "sends", False) or getattr(hf, "U", shhalf.U) not in hq.SUPPORTED_NU:
+            return None
+        return hf
 
     def hq_args(self, idx: int) -> dict:
         """What the merged kernel of layer idx's first call does for the lockstep: h's checksum (cksum_early's), the stamp of
@@ -969,16 +1560,21 @@ class LockStep:
         return hq.down(hf, act, send=self._xs_send(j, j * CALLS * self.xs_slot), done=done, early=late), done
 
     def recv_shared(self, idx: int, call: int, s_own: torch.Tensor) -> torch.Tensor:
-        """K31_LS_SHARED_HALF where the staged up-projection does not receive the call: bf16(S_own + S_peer) [T, 7168]
-        from the peer's rows in this call's Xs slot (a one-chunk receive; the sum's one float add as k_up_rows')."""
+        """K31_LS_SHARED_HALF where the staged up-projection does not receive the call: canonical bf16(sum_r S_r)
+        [T, 7168] from the peers' rows in this call's Xs slot."""
         j = self.j[idx]
         T = s_own.shape[0]
         off = (j * CALLS + call) * self.xs_slot
         out = torch.empty_like(s_own)
         so = s_own.contiguous()
-        rc = self.dk.duok_x_recv3(torch.cuda.current_stream().cuda_stream, self.xs + self.xs_region + off, T, HS, 1, 0,
-                                  so.data_ptr(), j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
-                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        st = torch.cuda.current_stream().cuda_stream
+        if self.n_ranks == 2:
+            rc = self.dk.duok_x_recv3(st, self.xs + self.xs_region + off, T, HS, 1, 0,
+                                      so.data_ptr(), j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                      _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        else:
+            pb = [self.xs + (1 + p) * self.xs_region + off for p in range(self.n_peers)]
+            rc = self._recv_n(st, pb, T, HS, 1, 0, so, j + 1, None, out, None, None, 0, 0, -1)
         if rc:
             raise RuntimeError(f"K31_LS_SHARED_HALF: the shared rows' receive failed ({rc})")
         return out
@@ -997,7 +1593,8 @@ class LockStep:
         f = dict(
             bell=self.bells_d + (self.nch + 2) * self.bell_stride, ringst=self.ringst_kda.data_ptr(),
             cnt=self.cnt_kda.data_ptr(), plan=self.plan_word.data_ptr(), seq_ctr=self.seq.data_ptr(), tag=idx + 1,
-            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_K, payload=T * KH * 2,
+            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_K,
+            payload=T * self.kda_kh * 2,
             stamp_mask=STAMP_MASK, rstamp=self.stamps_k[idx, 6:].data_ptr() if self.stamps_k is not None else None)
         if not whole:
             f.update(payload=T * KDA_COLS * 2, bell_stride=self.bell_stride, out_g=T * KDA_COLS + 32, f16=1)
@@ -1017,25 +1614,71 @@ class LockStep:
                           tag=idx + 1, timeout_ns=_bound(), status=self.status_d, stamp_mask=STAMP_MASK,
                           stamps=self.stamps_k[idx].data_ptr() if self.stamps_k is not None else None)
 
+    def kda_recv_n(self, idx: int, T: int, whole: bool = False):
+        """Multi-peer KDA/DSA o_proj inputs in canonical global rank order 0..n_ranks-1:
+        (xs, trailers, rb0, nrb, ldx, meta) for i8rows.linear_n."""
+        off = (idx % KDA_SLOTS) * self.kda_slot
+        xs, trailers, rb0, nrb, ldx = [], [], [], [], []
+        for r, (h0, nh) in enumerate(self.kda_ranges):
+            kh = nh * 128
+            rb0.append(h0 // 8)
+            nrb.append(nh // 8)
+            ldx.append(kh if whole else KDA_COLS)
+            if r == self.me:
+                xs.append(self.kda + off)
+                trailers.append(0)
+            else:
+                p = r if r < self.me else r - 1
+                land = self.kda + (1 + p) * self.kda_region + off
+                xs.append(land)
+                trailers.append(land + T * (kh if whole else KDA_COLS) * 2)
+        if whole:
+            rows = dict(xg=KDA_COLS, tg=0, f16=0)
+        else:
+            g = T * KDA_COLS + 32
+            rows = dict(xg=g, tg=2 * g, f16=1)
+        meta = dict(rows, seq_ctr=self.seq.data_ptr(), plan=self.plan_word.data_ptr(),
+                    tag=idx + 1, timeout_ns=_bound(), status=self.status_d, stamp_mask=STAMP_MASK,
+                    stamps=self.stamps_k[idx].data_ptr() if self.stamps_k is not None else None)
+        return xs, trailers, rb0, nrb, ldx, meta
+
     def kda_exchange(self, idx: int, own: torch.Tensor) -> torch.Tensor:
-        """The peer's rows [T, KH] for this station's rows `own` [T, KH] BF16 of the KDA layer idx (calls the messages
-        do not take: more rows than KDA_ROWS, steps that mix prompt rows in), through two alternating slots."""
+        """For N = 2: the peer's rows [T, KH] for this station's rows `own` [T, KH] BF16.
+        For N > 2: the gathered full rows [T, 96 * 128] BF16 across all ranks for this station's `own` [T, kda_kh]."""
         T = own.shape[0]
         if T > KDA_BIG:
             raise RuntimeError(f"K31_LS_KDA_HEADS: {T} decode rows in one forward (K31_LS_KDA_BIG={KDA_BIG})")
         off = self.kda_big + (idx % 2) * self.kda_big_slot
         st = torch.cuda.current_stream().cuda_stream
         c = own.contiguous()
-        out = torch.empty_like(c)
-        zero = torch.zeros_like(c)
-        rc = self.dk.duok_x_send3(st, c.data_ptr(), T, KH, 1, 0, self.kda + off, off,
-                                  self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_K,
-                                  self.ringst_kda[KDA_MSGS].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
-                                  None, self.seq.data_ptr(), off, self.cnt_kda[KDA_MSGS:].data_ptr(), _bound(),
-                                  self.status_d, 0, -1)
-        rc |= self.dk.duok_x_recv3(st, self.kda + self.kda_region + off, T, KH, 1, 0, zero.data_ptr(), 128 + idx + 1,
-                                   None, self.plan_word.data_ptr(), out.data_ptr(), None, _bound(), self.status_d,
-                                   self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        if self.n_ranks == 2:
+            out = torch.empty_like(c)
+            zero = torch.zeros_like(c)
+            rc = self.dk.duok_x_send3(st, c.data_ptr(), T, KH, 1, 0, self.kda + off, off,
+                                      self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_K,
+                                      self.ringst_kda[KDA_MSGS].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
+                                      None, self.seq.data_ptr(), off, self.cnt_kda[KDA_MSGS:].data_ptr(), _bound(),
+                                      self.status_d, 0, -1)
+            rc |= self.dk.duok_x_recv3(st, self.kda + self.kda_region + off, T, KH, 1, 0, zero.data_ptr(), 128 + idx + 1,
+                                       None, self.plan_word.data_ptr(), out.data_ptr(), None, _bound(), self.status_d,
+                                       self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        else:
+            big_k = self.kda_max_msgs
+            rc = self.dk.duok_x_send3(st, c.data_ptr(), T, self.kda_kh, 1, 0, self.kda + off, off,
+                                      self.bells_d + (self.nch + 2 + big_k) * self.bell_stride, self.bell_stride, RING_K,
+                                      self.ringst_kda[big_k].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
+                                      None, self.seq.data_ptr(), off, self.cnt_kda[big_k:].data_ptr(), _bound(),
+                                      self.status_d, 0, -1)
+            out = torch.empty((T, 96 * 128), dtype=torch.bfloat16, device=c.device)
+            pb = [self.kda + (1 + p) * self.kda_region + off for p in range(self.n_peers)]
+            ps = (ctypes.c_void_p * MAX_PEERS)(*[int(x) for x in pb])
+            col0 = (ctypes.c_int * MAX_RANKS)(*[h0 * 128 for h0, _ in self.kda_ranges])
+            cols = (ctypes.c_int * MAX_RANKS)(*[nh * 128 for _, nh in self.kda_ranges])
+            ga = self.duolink.GatherArgsN(
+                peers=ps, own=c.data_ptr(), owner_p=self.plan_word.data_ptr(), out=out.data_ptr(),
+                status=self.status_d, seq_ctr=self.seq.data_ptr(), seq=128 + idx + 1, my_owner=0,
+                timeout_ns=_bound(), col0=col0, cols=cols, T=T, H_total=96 * 128, n_ranks=self.n_ranks, me=self.me)
+            rc |= int(self.dk.duok_x_gather_n(st, ctypes.byref(ga)))
         if rc:
             raise RuntimeError(f"K31_LS_KDA_HEADS: the rows' exchange failed to launch ({rc})")
         self.kda_bigs += 1
@@ -1079,32 +1722,53 @@ class LockStep:
         if own_done:
             y = torch.empty_like(shared)
             ps = self.stamps_p[k].data_ptr() + 4 * 8 if self.stamps_p is not None else None
-            xsl = self.xs + self.xs_region + (j * CALLS + call) * self.xs_slot if xs else None   # the peer's half
-            rc = self.up.duo_up_staged4(st, iw.q.data_ptr(), iw.s.data_ptr(),
-                                        self.arena + off if self.up_flow else c.data_ptr(),   # (its own slot, as sent)
-                                        self.arena + self.region + off, shared.data_ptr(), xsl, norm_w.data_ptr(),
-                                        float(eps), T, shared.shape[1], H, j + 1, y.data_ptr(), ps, _bound(),
-                                        self.status_d, self.seq.data_ptr(), cks.data_ptr(), self.plan_word.data_ptr(),
-                                        STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1, own_done,
-                                        s_done or None)
+            c_own_ptr = self.arena + off if self.up_flow else c.data_ptr()
+            if self.n_ranks == 2:
+                xsl = self.xs + self.xs_region + (j * CALLS + call) * self.xs_slot if xs else None   # the peer's half
+                rc = self.up.duo_up_staged4(st, iw.q.data_ptr(), iw.s.data_ptr(), c_own_ptr,
+                                            self.arena + self.region + off, shared.data_ptr(), xsl, norm_w.data_ptr(),
+                                            float(eps), T, shared.shape[1], H, j + 1, y.data_ptr(), ps, _bound(),
+                                            self.status_d, self.seq.data_ptr(), cks.data_ptr(),
+                                            self.plan_word.data_ptr(), STAMP_MASK if ps is not None else 0,
+                                            11 if ps is not None else -1, own_done, s_done or None)
+            else:
+                pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+                xsl = [self.xs + (1 + p) * self.xs_region + (j * CALLS + call) * self.xs_slot
+                       for p in range(self.n_peers)] if xs else None
+                ua = self._up_args_n(iw, c_own_ptr, pb, shared, norm_w, eps, T, j + 1, y, ps, cks,
+                                     STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1,
+                                     own_done=own_done, s_done=s_done or None, s_peers=xsl)
+                rc = self.up.duo_up_staged4_n(st, ctypes.byref(ua))
             self.ups += 1
         elif shared is not None and iw is not None and norm_w is not None:
             y = torch.empty_like(shared)
             sh = shared.contiguous()
             ps = self.stamps_p[k].data_ptr() + 4 * 8 if self.stamps_p is not None else None
-            xsl = self.xs + self.xs_region + (j * CALLS + call) * self.xs_slot if xs else None   # the peer's half
-            rc |= self.up.duo_up_staged3(st, iw.q.data_ptr(), iw.s.data_ptr(), c.data_ptr(),
-                                         self.arena + self.region + off, sh.data_ptr(), xsl, norm_w.data_ptr(),
-                                         float(eps), T, sh.shape[1], H, j + 1, y.data_ptr(), None, None, ps,
-                                         _bound(), self.status_d, 0, None, self.seq.data_ptr(), cks.data_ptr(),
-                                         self.plan_word.data_ptr(), STAMP_MASK if ps is not None else 0,
-                                         11 if ps is not None else -1)
+            if self.n_ranks == 2:
+                xsl = self.xs + self.xs_region + (j * CALLS + call) * self.xs_slot if xs else None   # the peer's half
+                rc |= self.up.duo_up_staged3(st, iw.q.data_ptr(), iw.s.data_ptr(), c.data_ptr(),
+                                             self.arena + self.region + off, sh.data_ptr(), xsl, norm_w.data_ptr(),
+                                             float(eps), T, sh.shape[1], H, j + 1, y.data_ptr(), None, None, ps,
+                                             _bound(), self.status_d, 0, None, self.seq.data_ptr(), cks.data_ptr(),
+                                             self.plan_word.data_ptr(), STAMP_MASK if ps is not None else 0,
+                                             11 if ps is not None else -1)
+            else:
+                pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+                xsl = [self.xs + (1 + p) * self.xs_region + (j * CALLS + call) * self.xs_slot
+                       for p in range(self.n_peers)] if xs else None
+                ua = self._up_args_n(iw, c.data_ptr(), pb, sh, norm_w, eps, T, j + 1, y, ps, cks,
+                                     STAMP_MASK if ps is not None else 0, 11 if ps is not None else -1, s_peers=xsl)
+                rc |= self.up.duo_up_staged3_n(st, ctypes.byref(ua), 0)
             self.ups += 1
         else:
             y = torch.empty_like(c)
-            rc |= self.dk.duok_x_recv3(st, self.arena + self.region + off, T, H, 1, 0, c.data_ptr(), j + 1,
-                                       cks.data_ptr(), self.plan_word.data_ptr(), y.data_ptr(), None, _bound(),
-                                       self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0), 0, -1)
+            if self.n_ranks == 2:
+                rc |= self.dk.duok_x_recv3(st, self.arena + self.region + off, T, H, 1, 0, c.data_ptr(), j + 1,
+                                           cks.data_ptr(), self.plan_word.data_ptr(), y.data_ptr(), None, _bound(),
+                                           self.status_d, self.seq.data_ptr(), *self._dump_args(hh, row0), 0, -1)
+            else:
+                pb = [self.arena + (1 + p) * self.region + off for p in range(self.n_peers)]
+                rc |= self._recv_n(st, pb, T, H, 1, 0, c, j + 1, cks, y, None, hh, row0, 0, -1)
         if rc:
             raise RuntimeError(f"K31_LS_LEAN: receive launch failed ({rc})")
         self.calls += 1
@@ -1118,7 +1782,7 @@ class LockStep:
     def _dump_rows(self, stamps: torch.Tensor, name: str) -> None:
         """One snapshot of an int64 array appended to DUMP_DIR/NAME-ROLE.bin (header <dqq: time, rows, columns)."""
         sp = stamps.cpu().numpy()
-        role = "A" if self.me == 0 else "B"
+        role = _owner.rank_name(self.me)
         path = os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp", f"{name}-{role}.bin")
         with open(path, "ab") as f:
             f.write(struct.pack("<dqq", time.time(), sp.shape[0], sp.shape[1]))
