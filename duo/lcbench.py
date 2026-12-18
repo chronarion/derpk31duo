@@ -208,7 +208,7 @@ def cell(args, n: int, rounds: int, res: list) -> None:
             pos.append((m1[f"pos{len(pos)}"] - m0.get(f"pos{len(pos)}", 0.0)) / drafts)
         wall = max(s.t_end for s in ss) - min(s.t0 for s in ss)
         x = {"kind": "decode", "n": n, "round": r, "tok_s": tps, "acceptance": acc, "steps_s": tps / acc if acc else 0,
-             "window_s": b - a, "tokens": sum(s.total for s in ss), "wall_s": wall,
+             "window_s": b - a, "t_a": a, "t_b": b, "tokens": sum(s.total for s in ss), "wall_s": wall,
              "ttft_max_s": max(s.first - s.t0 for s in ss), "prompt_tokens": [s.prompt_tokens for s in ss],
              "drafts": drafts, "by_draft": pos}
         res.append(x)

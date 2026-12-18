@@ -8,7 +8,7 @@
 #                   libkdacore.so (the KDA layers' decode core, K31_KDA_CORE), libi8rows.so (the wide int8 GEMV, K31_I8_WIDE),
 #                   libdecmoe.so (the routed experts of a decode call, K31_DECMOE),
 #                   libmxproj.so (the KDA input projection by heads, K31_MXPROJ),
-#                   libi8many.so (the int8 GEMV of 9 - 24 rows, K31_I8_MANY),
+#                   libi8many.so (the int8 GEMV of 9 - 24 rows, K31_I8_MANY), libxwait.so (K31_COMMIT_SPLIT's wait),
 #                   libkdacommit.so (their state commit, K31_COMMIT_CUDA),
 #                   libdraftcand.so (the drafter's last stage, K31_DRAFT_CAND),
 #                   libverify1.so (a verify step's sampling, K31_VERIFY1),
@@ -61,6 +61,8 @@ nvcc -O3 -std=c++17 $GB -I /usr/local/lib/python3.12/dist-packages/vllm/third_pa
 echo "the KDA input projection by heads (K31_MXPROJ)"
 nvcc -O3 -std=c++17 $GB -I /usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -shared -Xcompiler -fPIC \
   -o engine/band/libmxproj.so engine/k31_engine/csrc/mxproj.cu
+echo "a captured wait for an event recorded outside the graph (K31_COMMIT_SPLIT)"
+nvcc -O3 -std=c++17 $GB -shared -Xcompiler -fPIC -o engine/band/libxwait.so engine/k31_engine/csrc/xwait.cu
 echo "int8 GEMV of 9 - 24 rows (K31_I8_MANY)"
 nvcc -O3 -std=c++17 $GB -shared -Xcompiler -fPIC -o engine/band/libi8many.so engine/k31_engine/csrc/i8many.cu -ldl
 echo "KDA state commit (K31_COMMIT_CUDA)"

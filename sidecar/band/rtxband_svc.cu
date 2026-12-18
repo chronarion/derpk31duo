@@ -30,6 +30,13 @@
 // before. Only an L2 prefetch, as a hint is: it cannot change a result, and a call or a hint of the sender's ends it.
 // A hint comes as a list and its tag (DOOR_HINT), or whole in the doorbell line (DOOR_HINT2), which the poller reads anyway.
 // The state words count the experts of the calls that had such a list, and how many of them were on it.
+// K31_BAND_AHEAD_MODE (SvcParams.ahead_mode, with K31_BAND_AHEAD > 0; round 24 item 4(a)): 0 is the list above. 1 scores
+// the slots of the layer's last ahead_depth calls (at most 8) by recency, 1024 x g^k for the call k steps back (g =
+// ahead_decay / 1024), and takes the best; 2 adds the followers of the last call's slots (the layer before), a table the
+// poller learns from its own calls (band_ahead.h: per slot 8 words of next-layer slot and count, updated beside a call
+// that follows a call of the layer before; a slot's words are dropped when it gets a new record). band_ahead.h holds
+// the reference of both lists; the poller computes them with all its threads, and keeps the last 64 lists in the
+// control block for the GPU test. Still only an L2 prefetch.
 // Every wait is bounded; a wait that gives up sets the error word in the mailbox and the kernel leaves.
 // The launcher keeps the kernel on its own non-blocking stream; after an idle limit the kernel leaves by itself and
 // the host relaunches it when a call is pending (an idle RTX should not spin).
@@ -37,8 +44,10 @@
 // away then) or when no call has ended for a while; a call that is pending always goes first.
 #include "band_core.cuh"
 #include "band_mailbox.h"
+#include "band_ahead.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -94,9 +103,16 @@ struct Ctl {                           // device memory, zero at every launch
   BandCall calls[RING];                // the work list of item g (a call) at g % RING
   int pad7[8];
   int last[128][4][MAXE];              // per layer: the store slots of its last four calls, at (calls seen) % 4
+  // K31_BAND_AHEAD_MODE >= 1: per layer the slots of its last AH_DEPTH calls, at (calls seen) % AH_DEPTH; the last 64
+  // lists made (layer, count, slots), at ahlog_n % 64
+  int hist[128][bandah::AH_DEPTH][MAXE];
+  int ahlog_n;
+  int pad9[3];
+  int ahlog[64][2 + HINT_MAX];
 };
 static_assert(SYNC_WORDS <= 64, "counters");
 static_assert(sizeof(Ctl) % 16 == 0, "ctl size");
+static_assert(bandah::AH_MAXE == MAXE && bandah::AH_DEPTH == 8, "band_ahead.h's sizes");
 
 struct SvcParams {
   uint8_t* seg;                        // the mailbox as this device sees it
@@ -115,6 +131,11 @@ struct SvcParams {
   unsigned long long pipe;             // calls overlap (K31_BAND_PIPE)
   unsigned long long ahead;            // records read ahead for the next layer (K31_BAND_AHEAD; 0: none)
   unsigned long long hint_issuers, hint_burst;           // 0: HINT_ISSUERS, HINT_BURST
+  unsigned long long ahead_mode;       // K31_BAND_AHEAD_MODE: 0 today's list, 1 by score, 2 + the learned followers
+  unsigned long long ahead_depth;      // calls of history a layer for modes 1 and 2 (1 .. 8; 0: 8)
+  unsigned long long ahead_decay;      // g x 1024 (0: 614, g = 0.6)
+  uint32_t* fol;                       // mode 2: [n_slots][AH_FOL] follower words, and
+  uint32_t* foln;                      //   [n_slots] the times each slot was learned from
 };
 
 // A worker's shared memory beyond the linears' work area: its copy of the work list, the item, the hint's slot
@@ -163,8 +184,132 @@ struct PState {
   unsigned char la_seen[128], la_run[128], la_cnt[128][4];   // per layer: calls seen (mod 256, 0 = none yet: then 4),
   __align__(16) int la_buf[4 * MAXE];                        // calls in its last run, experts of its last four calls
   int slot[3 * HINT2_WORDS];           // a hint of the doorbell line: its slots (-1: none)
+  // K31_BAND_AHEAD_MODE >= 1 (band_ahead.h): per layer the calls seen (mod 256, 248 after 255; 0 = none yet) and the
+  // experts of its last AH_DEPTH calls; the last call's slots (fl_*: the keys of mode 2's followers and the previous
+  // call of its learning); the candidates of a list, their weights and keys; the recency weights
+  unsigned char h_seen[128], h_cnt[128][bandah::AH_DEPTH];
+  __align__(16) int fl_slots[MAXE];
+  int fl_n, fl_layer, fl_do, ah_m;
+  int ah_w[bandah::AH_DEPTH];
+  unsigned long long ah_hmax, ah_fmax;
+  __align__(16) int c_slot[bandah::AH_CAND];
+  int c_wt[bandah::AH_CAND], c_hs[bandah::AH_CAND], c_fs[bandah::AH_CAND];
+  long long c_key[bandah::AH_CAND];
 };
 static_assert(sizeof(PState) <= SVC_SMEM, "the poller's shared memory");
+
+// K31_BAND_AHEAD_MODE 1 and 2: layer L's list by score, with every thread of the poller (band_ahead.h's ah_list, the
+// same lists): candidate i (i < AH_DEPTH x MAXE: the call k = i / MAXE steps back, rank i % MAXE; then mode 2's
+// followers of the last call's slots, AH_FOL each) -> whether it is its slot's first place, its history and follower
+// sums -> its key -> its rank among the keys; the `most` best go into ps->la_list, best first, ps->ah_m = how many keys.
+__device__ __forceinline__ void ahead_scored(const SvcParams& p, Ctl* C, PState* ps, int L, int most) {
+  using namespace bandah;
+  const int tid = threadIdx.x;
+  const int mode = (int)p.ahead_mode;
+  const int seen = ps->h_seen[L];
+  const int have = seen < AH_DEPTH ? seen : AH_DEPTH;
+  const int depth = p.ahead_depth >= 1 && p.ahead_depth <= (unsigned long long)AH_DEPTH ? (int)p.ahead_depth : AH_DEPTH;
+  const int kmax = have < depth ? have : depth;
+  if (tid == 0) { ps->ah_hmax = 0ull; ps->ah_fmax = 0ull; ps->ah_m = 0; }
+  for (int i = tid; i < AH_CAND; i += THREADS) {
+    int s = -1, w = 0;
+    if (i < AH_DEPTH * MAXE) {
+      const int k = i / MAXE, r = i % MAXE;
+      if (k < kmax) {
+        const int at = (seen - 1 - k) & (AH_DEPTH - 1);
+        if (r < ps->h_cnt[L][at]) {
+          s = (int)ld_u32<true>(reinterpret_cast<const uint8_t*>(&C->hist[L][at][r]));
+          w = ps->ah_w[k];
+        }
+      }
+    } else if (mode == 2 && p.fol != nullptr) {
+      const int a = (i - AH_DEPTH * MAXE) / AH_FOL, j = (i - AH_DEPTH * MAXE) % AH_FOL;
+      if (a < ps->fl_n) {
+        const int f = ps->fl_slots[a];
+        const uint32_t v = ld_u32<true>(reinterpret_cast<const uint8_t*>(p.fol + (long long)f * AH_FOL + j));
+        const uint32_t n = ld_u32<true>(reinterpret_cast<const uint8_t*>(p.foln + f));
+        if (v != 0u && n != 0u) { s = (int)(v & 0xFFFFu) - 1; w = (int)(((v >> 16) * 1024u) / n); }
+      }
+    }
+    ps->c_slot[i] = s;
+    ps->c_wt[i] = w;
+  }
+  __syncthreads();
+  for (int i = tid; i < AH_CAND; i += THREADS) {     // first place and sums: every candidate against all (broadcast)
+    const int s = ps->c_slot[i];
+    int hs = 0, fs = 0;
+    bool first = s >= 0;
+    if (s >= 0) {
+      for (int j = 0; j < AH_CAND; j++) {
+        if (ps->c_slot[j] != s) continue;
+        if (j < i) first = false;
+        if (j < AH_DEPTH * MAXE) hs += ps->c_wt[j]; else fs += ps->c_wt[j];
+      }
+    }
+    ps->c_hs[i] = first ? hs : -1;
+    ps->c_fs[i] = fs;
+    if (first) {
+      atomicMax(&ps->ah_hmax, (unsigned long long)hs);
+      atomicMax(&ps->ah_fmax, (unsigned long long)fs);
+    }
+  }
+  __syncthreads();
+  for (int i = tid; i < AH_CAND; i += THREADS) {
+    long long key = -1;
+    const long long hs = ps->c_hs[i], fs = ps->c_fs[i];
+    if (hs >= 0) {
+      const long long hm = (long long)ps->ah_hmax, fm = (long long)ps->ah_fmax;
+      const long long s = mode == 2 && fm > 0 ? (hm > 0 ? hs * 1024 / hm : 0) + fs * 1024 / fm : hs;
+      if (s > 0) key = (s << 9) | (long long)(511 - i);
+    }
+    ps->c_key[i] = key;
+    if (key >= 0) atomicAdd(&ps->ah_m, 1);
+  }
+  __syncthreads();
+  for (int i = tid; i < AH_CAND; i += THREADS) {     // a key's rank: how many keys are larger (keys are distinct)
+    const long long key = ps->c_key[i];
+    if (key < 0) continue;
+    int rank = 0;
+    for (int j = 0; j < AH_CAND; j++) rank += ps->c_key[j] > key;
+    if (rank < most) ps->la_list[rank] = ps->c_slot[i];
+  }
+  __syncthreads();
+}
+
+// K31_BAND_AHEAD_MODE 2: learning beside a call of layer L whose call before was of layer L - 1 (band_ahead.h's
+// ah_learn, the same words): a source slot of the call before per warp, its AH_FOL words in lanes 0 .. AH_FOL - 1, this
+// call's slots in order.
+__device__ __forceinline__ void ahead_learn(const SvcParams& p, PState* ps, const int* cur, int n_cur) {
+  using namespace bandah;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  for (int a = warp; a < ps->fl_n; a += W) {
+    const int f = ps->fl_slots[a];
+    uint32_t* wv = p.fol + (long long)f * AH_FOL;
+    uint32_t v = lane < AH_FOL ? ld_u32<true>(reinterpret_cast<const uint8_t*>(wv + lane)) : 0u;
+    for (int b = 0; b < n_cur; b++) {
+      const uint32_t tag = (uint32_t)(cur[b] + 1) & 0xFFFFu;
+      const unsigned hit = __ballot_sync(0xffffffffu, lane < AH_FOL && v != 0u && (v & 0xFFFFu) == tag);
+      if (hit != 0u) {
+        if (lane == __ffs(hit) - 1 && (v >> 16) < 0xFFFFu) v += 1u << 16;
+      } else {                                   // the first word with the smallest count takes the slot
+        uint32_t k = lane < AH_FOL ? ((v >> 16) << 8) | (uint32_t)lane : 0xFFFFFFFFu;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) k = min(k, __shfl_xor_sync(0xffffffffu, k, o));
+        if (lane == (int)(k & 0xFFu)) v = (((v >> 16) + 1u) << 16) | tag;
+      }
+    }
+    uint32_t n = 0u;
+    if (lane == 0) n = ld_u32<true>(reinterpret_cast<const uint8_t*>(p.foln + f)) + 1u;
+    n = __shfl_sync(0xffffffffu, n, 0);
+    if (n >= AH_AGE) {
+      const uint32_t c = (v >> 16) >> 1;
+      v = c == 0u ? 0u : (c << 16) | (v & 0xFFFFu);
+      n >>= 1;
+    }
+    if (lane < AH_FOL) wv[lane] = v;
+    if (lane == 0) p.foln[f] = n;
+  }
+}
 
 __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
   Ctl* C = p.ctl;
@@ -190,6 +335,14 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
     }
 #pragma unroll
     for (int s = 0; s < NSLOT; s++) ps->pub[s] = 0;
+    if (p.ahead_mode != 0) {           // (K31_BAND_AHEAD_MODE: the follower table outlives a launch; nothing else does)
+      for (int i = 0; i < 128; i++) {
+        ps->h_seen[i] = 0;
+        for (int k = 0; k < bandah::AH_DEPTH; k++) ps->h_cnt[i][k] = 0;
+      }
+      ps->fl_n = 0; ps->fl_layer = -1; ps->fl_do = 0; ps->ah_m = 0;
+      bandah::ah_weights(p.ahead_decay ? (int)p.ahead_decay : 614, ps->ah_w);
+    }
   }
   __syncthreads();
   if (tid < 32) {                      // where the previous launch stopped; requests older than this launch's start
@@ -290,6 +443,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
       BandCall* list = &C->calls[(ps->gen + 1) % RING];                            // (the item this call will be)
       const int layer = (int)tag_layer(word) & 127;
       int* keep = p.ahead ? C->last[layer][ps->la_seen[layer] & 3] : nullptr;      // (ahead: the layer's calls)
+      int* keep8 = p.ahead && p.ahead_mode ? C->hist[layer][ps->h_seen[layer] & (bandah::AH_DEPTH - 1)] : nullptr;
       uint8_t* xf = p.xf + (unsigned long long)ms * XF_BYTES;
       {                                // the request in one PCIe round trip: every load is issued before any is used
         constexpr int PER = MAXT * KQ1 * 8 / THREADS;
@@ -316,6 +470,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
               reinterpret_cast<uint4*>(keep)[tid - 2] = w;
               reinterpret_cast<uint4*>(ps->la_now)[tid - 2] = w;
             }
+            if (keep8 != nullptr) reinterpret_cast<uint4*>(keep8)[tid - 2] = w;
           }
         }
 #pragma unroll
@@ -332,6 +487,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
         turns += ps->turns; idle_ns += ps->idle_ns;
         st_relaxed_sys_u64(state + STATE_POLL_TURNS, turns);
         st_relaxed_sys_u64(state + STATE_POLL_NS, idle_ns);
+        ps->fl_do = 0;
         const bool refused = ps->n_exp > MAXE || ps->bad != 0 || T < 1 || T > MAXT;
         if (ps->n_exp <= 0 || refused) {                 // nothing to compute, or not a work list: acknowledge alone
           st_relaxed_sys_u64(res + RES_STATUS, refused ? (RES_EMPTY | RES_ERROR) : RES_EMPTY);
@@ -356,6 +512,13 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
             ps->la_run[layer] = (unsigned char)(layer == ps->la_prev ? min(ps->la_run[layer] + 1, 4) : 1);
             ps->la_prev = layer;
             ps->la_first = min(ps->la_first, layer);
+            if (p.ahead_mode != 0) {                     // (K31_BAND_AHEAD_MODE: eight calls of history a layer)
+              ps->h_cnt[layer][ps->h_seen[layer] & (bandah::AH_DEPTH - 1)] = (unsigned char)ps->n_exp;
+              ps->h_seen[layer] = (unsigned char)(ps->h_seen[layer] == 255 ? 248 : ps->h_seen[layer] + 1);
+              if (p.ahead_mode == 2 && p.fol != nullptr)  // bit 1: a key for the next call; bit 0: learn from the last
+                ps->fl_do = 2 | (ps->fl_n > 0 && (layer == ps->fl_layer + 1 ||
+                                                  (layer == ps->la_first && ps->fl_layer > layer)) ? 1 : 0);
+            }
           }
           if (!p.pipe && !poller_wait(&C->s_done[ms], (int)gen, p.wait_limit_ns))
             st_release_sys_u64(state + STATE_ERROR, (1ull << 32) | gen);
@@ -364,6 +527,20 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
         if (!p.pipe) {                                   // (pipe: once no call is running)
           st_relaxed_sys_u64(state + STATE_SERVED, tag_seq(word));
           st_relaxed_sys_u64(state + STATE_CALLS, calls);
+        }
+      }
+      if (p.ahead_mode == 2) {         // learning beside the call; then this call's slots are the keys of the next
+        __syncthreads();
+        if (ps->fl_do & 1) ahead_learn(p, ps, ps->la_now, ps->n_exp);
+        __syncthreads();
+        if (tid == 0) {
+          if (ps->fl_do & 2) {
+            for (int i = 0; i < MAXE; i++) ps->fl_slots[i] = ps->la_now[i];
+            ps->fl_n = ps->n_exp;
+            ps->fl_layer = layer;
+          } else {
+            ps->fl_n = 0;
+          }
         }
       }
       if (tid < 32) {
@@ -384,6 +561,27 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
       if (tid == 0) {
         put_item(C, ++gen, ITEM_HINT, 0, word, word == 0 ? HINT_MAX : (int)(word & 0xFF), 0, 0, ps->t_seen);
         st_relaxed_sys_u64(state + STATE_HINTS, ++hints);
+      }
+    } else if (act == ACT_AHEAD && p.ahead_mode != 0) {   // K31_BAND_AHEAD_MODE 1 / 2: the next layer's list by score
+      const int prev = ps->la_prev, up = prev + 1;
+      const int L = up < 128 && ps->h_seen[up & 127] != 0 ? up : ps->la_first;
+      const int most = min((int)p.ahead, HINT_MAX);
+      if (prev >= 0 && L < 128) {
+        ahead_scored(p, C, ps, L, most);                 // (every thread: its barriers are uniform here)
+        if (tid == 0) {
+          const int m = min(ps->ah_m, most);
+          ps->la_n = m;
+          ps->la_layer = L;
+          const int g = C->ahlog_n & 63;                 // (the last 64 lists, for the GPU test)
+          C->ahlog[g][0] = L;
+          C->ahlog[g][1] = m;
+          for (int j = 0; j < HINT_MAX; j++) C->ahlog[g][2 + j] = j < m ? ps->la_list[j] : -1;
+          C->ahlog_n = C->ahlog_n + 1;
+          if (m > 0) {
+            for (int j = 0; j < m; j++) C->hint[1 + j] = ps->la_list[j];
+            put_item(C, ++gen, ITEM_HINT, 0, 0, m, 0, 0, ps->t_seen);      // (its release fences the list)
+          }
+        }
       }
     } else if (act == ACT_AHEAD) {     // the next layer's last calls: a hint of the records they used
       const int prev = ps->la_prev, up = prev + 1;
@@ -433,6 +631,10 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
         fine &= poller_wait(&C->phase, Wk, p.wait_limit_ns);
         atomicExch(&C->phase, 0);
         if (fits) { p.sbase[dst] = (uint8_t)lo; __threadfence(); }
+        if (p.ahead_mode == 2 && p.fol != nullptr && dst < p.n_slots) {   // a new record: its learned followers go
+          for (int j = 0; j < bandah::AH_FOL; j++) p.fol[(long long)dst * bandah::AH_FOL + j] = 0u;
+          p.foln[dst] = 0u;
+        }
         if (!fine) st_release_sys_u64(state + STATE_ERROR, (2ull << 32) | gen);
         st_release_sys_u64(state + STATE_REPACK_ACK, ((word >> 40) << 40) | ((unsigned long long)fits << 8) | (unsigned)lo);
       }
@@ -697,7 +899,15 @@ struct RtxSvc {
   unsigned long long idle_limit_ns, wait_limit_ns;
   long long n_slots;
   unsigned long long repack_after_ns, repack_idle_ns, pipe, ahead, hint_issuers, hint_burst;
+  unsigned long long ahead_mode, ahead_depth, ahead_decay;   // K31_BAND_AHEAD_MODE (0: today's list), its depth and g
+  void* fol; void* foln;               // mode 2: the follower table (uint32 [n_slots][8], [n_slots]; zero at first)
 };
+
+// K31_BAND_AHEAD_MODE's log of lists in the control block: [byte offset of the count word, of the lists, lists kept,
+// words a list] (the lists: int32 [64][2 + 16]: layer, count, slots; the count word: lists made since the launch)
+void rtxband_svc_ahead_log(long long* out) {
+  out[0] = (long long)offsetof(Ctl, ahlog_n); out[1] = (long long)offsetof(Ctl, ahlog); out[2] = 64; out[3] = 2 + HINT_MAX;
+}
 
 // [ctl bytes, shared memory per CTA, mailbox bytes, hi2 record bytes, band record bytes, xf bytes, aq bytes,
 //  ypart bytes, threads per CTA]
@@ -732,7 +942,11 @@ int rtxband_svc_preload(int* out) {
 int rtxband_svc_launch(const RtxSvc* h, int grid) {
   SvcParams p{(uint8_t*)h->seg, (uint8_t*)h->store, (uint8_t*)h->sbase, (uint8_t*)h->xf, (uint8_t*)h->aq,
               (float*)h->ypart, (Ctl*)h->ctl, (const uint8_t*)h->landing, h->idle_limit_ns, h->wait_limit_ns,
-              h->n_slots, h->repack_after_ns, h->repack_idle_ns, h->pipe, h->ahead, h->hint_issuers, h->hint_burst};
+              h->n_slots, h->repack_after_ns, h->repack_idle_ns, h->pipe, h->ahead, h->hint_issuers, h->hint_burst,
+              h->ahead_mode, h->ahead_depth, h->ahead_decay, (uint32_t*)h->fol, (uint32_t*)h->foln};
+  if (h->ahead_mode > 2 || (h->ahead_mode != 0 && h->ahead == 0) || (h->ahead_mode == 2 && (h->fol == nullptr ||
+      h->foln == nullptr || h->n_slots >= 65535)))
+    return (int)cudaErrorInvalidValue;           // (mode 1 / 2 need a list size; mode 2 its table and 16-bit slots)
   void* args[] = {&p};
   return (int)cudaLaunchCooperativeKernel((void*)band_service, dim3(grid), dim3(THREADS), args, SVC_SMEM, g_stream);
 }

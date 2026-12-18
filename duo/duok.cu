@@ -44,6 +44,19 @@ DEV uint64_t ld_acq(const volatile void *p) {
 }
 DEV void st_rlx64(volatile void *p, uint64_t v) { asm volatile("st.relaxed.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory"); }
 DEV void st_rlx32(volatile void *p, uint32_t v) { asm volatile("st.relaxed.sys.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory"); }
+// Word mode's ring (duolink.h DUO_RING_WORD; round 12). The message lies in device memory and the NIC reads it through
+// the GPU's own bus interface, so the release before the ring is at device scope (MEMBAR.ALL.GPU: no round trip to the
+// host, which a system fence makes over C2C and which queues behind copies there); the ring itself is the one store
+// that goes to the host. as: the word by an asynchronous release store at system scope instead (sm_100+: the thread
+// runs on, the hardware orders the store behind what this thread, and the block before its barrier, stored).
+DEV void ring_word(volatile void *slot, uint64_t w, bool as) {
+  if (as) {
+    asm volatile("st.async.release.sys.global.u64 [%0], %1;" ::"l"(slot), "l"(w) : "memory");
+  } else {
+    asm volatile("fence.release.gpu;" ::: "memory");
+    st_rlx64(slot, w);
+  }
+}
 
 struct ReqHdr {
   uint32_t magic, layer, T, mode;
@@ -849,10 +862,15 @@ __global__ void k_x_send_ring(const uint16_t *src, int T, int H, int nch, int wi
                               unsigned *status, unsigned stamp_mask, int seq_col, int bpc) {
   if (seq_ctr != nullptr) seq += *(const volatile uint64_t *)seq_ctr * 256ull;
   if (stamps != nullptr && stamp_mask != 0u && ((seq >> 8) & stamp_mask) != 0ull) stamps = nullptr;
+  const bool word = (ring_k & DUO_RING_WORD) != 0u, word_async = (ring_k & DUO_RING_ASYNC) != 0u;
+  ring_k = DUO_RING_K(ring_k);
   const int c = blockIdx.x / bpc, part = blockIdx.x % bpc, ck = H / nch;
   const size_t slot = x_slot(T, ck, wire);
   uint8_t *dst = send + c * slot;
-  if (!wire) {
+  if (src == nullptr) {
+    // (no source: the payload is in the slot already, written by the kernel before this one on the stream, e.g. the
+    // late tier's take with K31_LATE_SENDFUSE; a kernel boundary orders it before the fence and the ring below)
+  } else if (!wire) {
     const int n8 = T * ck / 8;
     for (int i = part * blockDim.x + threadIdx.x; i < n8; i += bpc * blockDim.x) {
       const int t = i / (ck / 8), k8 = i - t * (ck / 8);
@@ -903,10 +921,14 @@ __global__ void k_x_send_ring(const uint16_t *src, int T, int H, int nch, int wi
     rs[1] = a;
   }
   uint8_t *dd = (uint8_t *)(b + 1) + (size_t)(prev % ring_k) * 16;
-  st_rlx64(dd, (uint64_t)(uint32_t)(x_payload(T, ck, wire) + 32) | ((uint64_t)(uint32_t)(send_off + c * slot) << 32));
-  st_rlx64(dd + 8, dst_base + (uint64_t)(c * slot));
-  __threadfence_system();                                          // the message and the descriptor before the ring
-  st_rlx64(&b->seq, prev + 1);
+  if (word) {                                                      // one store rings (dst_base + c * slot = the source's)
+    ring_word(dd, DUO_RING_WORDV(prev + 1, x_payload(T, ck, wire) + 32, send_off + c * slot), word_async);
+  } else {
+    st_rlx64(dd, (uint64_t)(uint32_t)(x_payload(T, ck, wire) + 32) | ((uint64_t)(uint32_t)(send_off + c * slot) << 32));
+    st_rlx64(dd + 8, dst_base + (uint64_t)(c * slot));
+    __threadfence_system();                                        // the message and the descriptor before the ring
+    st_rlx64(&b->seq, prev + 1);
+  }
   rs[0] = prev + 1;
   if (stamps != nullptr) {
     stamps[c] = gtime();
@@ -925,7 +947,8 @@ __global__ void k_x_recv(const uint8_t *land, int T, int H, int nch, int wire, c
                          const unsigned long long *my_cks, unsigned long long my_owner, uint16_t *out,
                          uint64_t *stamps, uint64_t timeout_ns, unsigned *status, const uint64_t *seq_ctr,
                          const uint16_t *hsrc, int hcols, const long long *nrows, long long row0, uint8_t *dump,
-                         int dump_rows, const unsigned long long *owner_p, unsigned stamp_mask, int seq_col, int bpc) {
+                         int dump_rows, const unsigned long long *owner_p, unsigned stamp_mask, int seq_col, int bpc,
+                         int nofence) {
   if (seq_ctr != nullptr) seq += *(const volatile uint64_t *)seq_ctr * 256ull;
   if (stamps != nullptr && stamp_mask != 0u && ((seq >> 8) & stamp_mask) != 0ull) stamps = nullptr;
   if (owner_p != nullptr) my_owner = *(const volatile unsigned long long *)owner_p;   // the station's plan word now
@@ -955,7 +978,10 @@ __global__ void k_x_recv(const uint8_t *land, int T, int H, int nch, int wire, c
       ok = 0;
       break;
     }
-    __threadfence_system();                     // the payload's reads after the trailer's, at system scope
+    // the payload's reads after the trailer's, at system scope. (round 12, K31_LS_RECV_NOFENCE=1: no fence; ld.acquire.sys
+    // is the whole acquire: a strong load and the SM's L1 lines dropped; the payload is read past L1 (__ldcg). A system
+    // fence only adds a store-side wait over C2C: 0.5 us quiet, more beside copies.)
+    if (!nofence) __threadfence_system();
     if (ok && part == 0) {
       const volatile uint64_t *pt = (const volatile uint64_t *)tr;
       if (my_cks != nullptr && (pt[0] != my_cks[0] || pt[1] != my_cks[1])) {
@@ -1329,12 +1355,33 @@ __global__ void k_x_gather_n(GatherArgsN a, int bpc) {
 // per 32 KiB of the chunk's payload, X_BPC .. n. A block's loop waits for memory once a value group, so eight of them took
 // 2.9 ms each way for a prompt chunk of 8,192 rows
 static int g_x_blocks = X_BPC;
+static int g_x_recv_bpc = 0;                    // duok_x_recv_bpc: 0 = x_bpc's rule
 static int x_bpc(int T, int ck, int wire) {
   const size_t want = (size_t)T * ck * (wire ? 1 : 2) / 32768;
   return want <= (size_t)X_BPC ? X_BPC : want >= (size_t)g_x_blocks ? g_x_blocks : (int)want;
 }
 
+#include <stdlib.h>
+// K31_LS_RECV_NOFENCE=1 (off by default; round 12): no system fence behind a receiver's ld.acquire.sys of the peer's
+// marker. The acquire load alone orders the reads after it; the fence only adds a store-side wait over C2C.
+static int recv_nofence() {
+  static const int v = [] {
+    const char *e = getenv("K31_LS_RECV_NOFENCE");
+    return e != nullptr && e[0] == '1' && e[1] == 0 ? 1 : 0;
+  }();
+  return v;
+}
+
 extern "C" {
+
+// duok_x_recv3's blocks per chunk for the receives launched (or captured) while it is set: n in 1 .. X_BPC, 0 = x_bpc's
+// rule (the default). Every block of a chunk polls the chunk's trailer and holds its SM until it lands or times out: the
+// late tier's message needs fewer than eight (window LCU, engine/tests/bench_late_chain.py). Set around one's own
+// launches only and back to 0 after (the kernel's loops take any count). Returns the value now in force.
+int duok_x_recv_bpc(int n) {
+  g_x_recv_bpc = n < 0 ? 0 : n > X_BPC ? X_BPC : n;
+  return g_x_recv_bpc;
+}
 
 int duok_x_blocks(int n) {
   g_x_blocks = n < X_BPC ? X_BPC : n > 304 ? 304 : n;
@@ -1644,7 +1691,7 @@ int duok_x_recv(void *stream, const void *land, int T, int H, int nch, int wire,
                                                   (const unsigned long long *)my_cks, my_owner, (uint16_t *)out,
                                                   (uint64_t *)stamps, timeout_ns, (unsigned *)status,
                                                   (const uint64_t *)seq_ctr, nullptr, 0, nullptr, 0, nullptr, 0, nullptr,
-                                                  0u, -1, X_BPC);
+                                                  0u, -1, X_BPC, recv_nofence());
   return (int)cudaGetLastError();
 }
 
@@ -1662,7 +1709,7 @@ int duok_x_recv2(void *stream, const void *land, int T, int H, int nch, int wire
                                                   (uint64_t *)stamps, timeout_ns, (unsigned *)status,
                                                   (const uint64_t *)seq_ctr, (const uint16_t *)hsrc, hcols,
                                                   (const long long *)nrows, row0, (uint8_t *)dump, dump_rows, nullptr,
-                                                  0u, -1, X_BPC);
+                                                  0u, -1, X_BPC, recv_nofence());
   return (int)cudaGetLastError();
 }
 
@@ -1676,11 +1723,12 @@ int duok_x_send3(void *stream, const void *src, int T, int H, int nch, int wire,
                  void *bells_dev, uint32_t bell_stride, uint32_t ring_k, void *ringst, unsigned long long seq,
                  const void *cks, const void *owner_p, void *stamps, const void *seq_ctr, unsigned long long dst_base,
                  void *cnt, unsigned long long timeout_ns, void *status, unsigned stamp_mask, int seq_col) {
-  if (T < 1 || T > X_MAXT || H % nch || (H / nch) % (wire ? X_QG : 8) || cnt == nullptr || ring_k < 1 ||
-      ringst == nullptr || owner_p == nullptr || bell_stride < 64 + 16 * ring_k)
+  if (T < 1 || T > X_MAXT || H % nch || (H / nch) % (wire ? X_QG : 8) || cnt == nullptr || DUO_RING_K(ring_k) < 1 ||
+      ringst == nullptr || owner_p == nullptr || bell_stride < 64 + 16 * DUO_RING_K(ring_k))
     return (int)cudaErrorInvalidValue;
-  // one block per chunk while a chunk's partial is small (decode sizes: no counter between blocks), X_BPC beyond
-  const int bpc = (size_t)T * (H / nch) * (wire ? 1 : 2) <= 16384 ? 1 : x_bpc(T, H / nch, wire);
+  // one block per chunk while a chunk's partial is small (decode sizes: no counter between blocks), X_BPC beyond; with
+  // no source (src null: the payload already in the slot) one block per chunk, the trailer and the ring only
+  const int bpc = src == nullptr || (size_t)T * (H / nch) * (wire ? 1 : 2) <= 16384 ? 1 : x_bpc(T, H / nch, wire);
   k_x_send_ring<<<nch * bpc, 256, 0, (cudaStream_t)stream>>>((const uint16_t *)src, T, H, nch, wire, (uint8_t *)send,
                                                        send_off, (uint8_t *)bells_dev, bell_stride, ring_k,
                                                        (uint64_t *)ringst, seq, (const unsigned long long *)cks,
@@ -1696,13 +1744,14 @@ int duok_x_recv3(void *stream, const void *land, int T, int H, int nch, int wire
                  unsigned long long timeout_ns, void *status, const void *seq_ctr, const void *hsrc, int hcols,
                  const void *nrows, long long row0, void *dump, int dump_rows, unsigned stamp_mask, int seq_col) {
   if (T < 1 || T > X_MAXT || H % nch || (H / nch) % (wire ? X_QG : 8)) return (int)cudaErrorInvalidValue;
-  const int bpc = x_bpc(T, H / nch, wire);
+  const int bpc = g_x_recv_bpc > 0 ? g_x_recv_bpc : x_bpc(T, H / nch, wire);
   k_x_recv<<<nch * bpc, 256, 0, (cudaStream_t)stream>>>((const uint8_t *)land, T, H, nch, wire, (const uint16_t *)own, seq,
                                                   (const unsigned long long *)my_cks, 0ull, (uint16_t *)out,
                                                   (uint64_t *)stamps, timeout_ns, (unsigned *)status,
                                                   (const uint64_t *)seq_ctr, (const uint16_t *)hsrc, hcols,
                                                   (const long long *)nrows, row0, (uint8_t *)dump, dump_rows,
-                                                  (const unsigned long long *)owner_p, stamp_mask, seq_col, bpc);
+                                                  (const unsigned long long *)owner_p, stamp_mask, seq_col, bpc,
+                                                  recv_nofence());
   return (int)cudaGetLastError();
 }
 

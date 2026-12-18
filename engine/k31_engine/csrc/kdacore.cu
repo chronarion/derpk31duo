@@ -203,6 +203,19 @@ DEV unsigned long long ld_sys(const void *p) {
 DEV void st_sys(void *p, unsigned long long v) {
   asm volatile("st.relaxed.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
+// Word mode's ring (duolink.h: bit 31 of ring_k = DUO_RING_WORD, bit 30 = DUO_RING_ASYNC; duok.cu ring_word): one
+// 64-bit store rings, {ring number mod 256, bytes / 16, the message's offset in both regions}. Before it the message is
+// released at device scope (the NIC reads it through the GPU's bus interface, not from the host), or the word itself
+// is an asynchronous release store at system scope.
+DEV void ring_word(void *slot, unsigned long long r, unsigned long long len, unsigned long long off, bool as) {
+  const unsigned long long w = ((r & 0xffull) << 56) | (((len >> 4) & 0xffffffull) << 32) | (off & 0xffffffffull);
+  if (as) {
+    asm volatile("st.async.release.sys.global.u64 [%0], %1;" ::"l"(slot), "l"(w) : "memory");
+  } else {
+    asm volatile("fence.release.gpu;" ::: "memory");
+    st_sys(slot, w);
+  }
+}
 DEV void sync_hi() { asm volatile("bar.sync 1, 128;" ::: "memory"); }   // warps 4-7 among themselves
 DEV void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 DEV void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
@@ -222,7 +235,7 @@ DEV void ring_bell(const KdaArgs &a, int g, unsigned long long plan, unsigned lo
   st_sys(tr + 8, 0ull);
   st_sys(tr + 16, plan);
   st_sys(tr + 24, (unsigned long long)a.tag + step * 256ull);
-  const unsigned long long k = a.ring_k;
+  const unsigned long long k = a.ring_k & 0xffffu;   // (bits 31, 30: word mode)
   if (prev + 1 - acked > k) {                // descriptor prev % ring_k may be unread: the proxy's ack (one host read
     unsigned long long ack = ld_sys(bell + 24);                        // per ring_k rings while it keeps up)
     if (prev + 1 - ack > k) {
@@ -239,10 +252,14 @@ DEV void ring_bell(const KdaArgs &a, int g, unsigned long long plan, unsigned lo
     a.ringst[2 * g + 1] = ack;
   }
   uint8_t *dd = bell + 64 + (size_t)(prev % k) * 16;
-  st_sys(dd, (unsigned long long)(a.payload + 32u) | ((unsigned long long)(a.src_off + goff) << 32));
-  st_sys(dd + 8, a.dst_base + goff);
-  __threadfence_system();                    // the message and the descriptor before the ring
-  st_sys(bell, prev + 1);
+  if (a.ring_k & 0x80000000u) {                // word mode: one store rings (a.dst_base = a.src_off)
+    ring_word(dd, prev + 1, a.payload + 32u, a.src_off + goff, (a.ring_k & 0x40000000u) != 0u);
+  } else {
+    st_sys(dd, (unsigned long long)(a.payload + 32u) | ((unsigned long long)(a.src_off + goff) << 32));
+    st_sys(dd + 8, a.dst_base + goff);
+    __threadfence_system();                    // the message and the descriptor before the ring
+    st_sys(bell, prev + 1);
+  }
   a.ringst[2 * g] = prev + 1;
   if (a.rstamp != nullptr && (step & a.stamp_mask) == 0ull) *a.rstamp = gtime();
 }

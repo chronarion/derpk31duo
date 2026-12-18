@@ -17,6 +17,7 @@ PDL = os.environ.get("K31_I8_PDL", "0") == "1"
 MAXT = 24
 MAX_RANKS = 8
 LAG = int(os.environ.get("K31_I8_LAG", "1"))       # i8rows.cu Args.lag
+NOFENCE = 1 if os.environ.get("K31_LS_RECV_NOFENCE", "0") == "1" else 0   # Args.nofence (round 12; off)
 _S: dict = {"lib": None, "part": {}}
 
 
@@ -27,7 +28,7 @@ class _Args(ctypes.Structure):
                 ("stamps", ctypes.c_void_p)] + \
                [("rstamp", ctypes.c_void_p)] + [(n, ctypes.c_int) for n in ("ldx0", "ldx1", "xg", "T", "N", "K", "first",
                                            "f16", "tg")] + \
-               [("stamp_mask", ctypes.c_uint), ("lag", ctypes.c_int)]
+               [("stamp_mask", ctypes.c_uint), ("lag", ctypes.c_int), ("nofence", ctypes.c_int)]
 
 
 class _ArgsN(ctypes.Structure):
@@ -114,7 +115,7 @@ class Wide:
         a = _Args()
         a.scale, a.x0, a.x1, a.y = self.s.data_ptr(), x0, x1, y
         a.ldx0, a.ldx1 = ld if isinstance(ld, (list, tuple)) else (ld, ld)
-        a.T, a.N, a.K, a.first, a.lag, a.xg = T, self.N, self.K, first, LAG, 1024
+        a.T, a.N, a.K, a.first, a.lag, a.xg, a.nofence = T, self.N, self.K, first, LAG, 1024, NOFENCE
         for k, v in (peer or {}).items():
             setattr(a, k, v)
         return lib().i8rows_launch(stream, ctypes.byref(a), self._tm, int(PDL if pdl is None else pdl))

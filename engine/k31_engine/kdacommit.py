@@ -122,10 +122,22 @@ def _static(ctx):
     return a
 
 
-def launch(a, slots: torch.Tensor, reqs: int, h0: int, nh: int, rows: int = None) -> None:
-    """rows: the most rows a request had in the committing step (kdarows), which picks the variant; None: the room a.q."""
+PER_LAYER = ("state", "state_slot", "corr", "corr_row", "kg", "kg_row", "conv", "conv_slot", "conv_ch", "conv_tok")
+
+
+def launch(a, slots: torch.Tensor, reqs: int, h0: int, nh: int, rows: int = None, l0: int = 0, l1: int = None) -> None:
+    """rows: the most rows a request had in the committing step (kdarows), which picks the variant; None: the room a.q.
+    l0, l1 (K31_COMMIT_SPLIT): the commit of layers [l0, l1) (all: None), the same kernel on the arguments' per-layer
+    arrays from layer l0 on."""
     a.slots, a.slot_stride, a.reqs, a.h0, a.nh = slots.data_ptr(), max(1, slots.stride(0)), reqs, h0, nh
-    rc = lib().kdacommit_launch(torch.cuda.current_stream().cuda_stream, ctypes.byref(a), a.blocks,
+    b = a
+    if l0 or (l1 is not None and l1 != a.layers):
+        b = _Args.from_buffer_copy(a)
+        for f in PER_LAYER:                               # (int64 per layer)
+            setattr(b, f, getattr(a, f) + 8 * l0)
+        b.a_log, b.dt_bias = a.a_log + 4 * l0 * a.heads, a.dt_bias + 4 * l0 * a.heads * K
+        b.layers = (a.layers if l1 is None else l1) - l0
+    rc = lib().kdacommit_launch(torch.cuda.current_stream().cuda_stream, ctypes.byref(b), a.blocks,
                                 kdarows.q_for(a.q, rows))
     if rc:
         raise RuntimeError(f"K31_COMMIT_CUDA: launch failed ({rc})")
@@ -160,8 +172,17 @@ class _Fold:
             if a is None or not held:
                 return self.stock[grid](*args, **kw)
             from .commitcap import own_heads
+            from . import commitsplit as cs
             h0, nh = own_heads(a.heads)
-            launch(a, args[11], grid[1], h0, nh, kdarows.commit_rows())     # (args[11]: the requests' source slots)
+            r = kdarows.commit_rows()                     # (the committing step's rows: both parts take its variant)
+            at = cs.split_at(ctx) if cs.take() else None  # K31_COMMIT_SPLIT: this commit's layers from `at` on (the forward's
+            if at is not None:                            # KDA layer k and later) beside the next forward
+                if at:
+                    launch(a, args[11], grid[1], h0, nh, r, 0, at)
+                cs.second(lambda: launch(a, args[11], grid[1], h0, nh, r, at, a.layers))
+            else:
+                launch(a, args[11], grid[1], h0, nh, r)   # (args[11]: the requests' source slots)
+                cs.whole()
             _S["n"] += 1
             if _S["n"] in (1, 1000):
                 _LOG(f"K31_COMMIT_CUDA: {_S['n']} commits (heads {h0}-{h0 + nh - 1}, {grid[1]} requests)")

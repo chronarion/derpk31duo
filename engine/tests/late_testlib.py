@@ -1,5 +1,5 @@
 """Helpers of the late tier's tests: unitk's row ids as torch computes them (both of its modes), random layer maps,
-synthetic hi2-k1 records.
+synthetic records (hi2-k1, and the same experts in either record format).
 
 unitk_rows(ids, w, row_map, bank_map, strong, S, allrows, resmax) follows k31_engine/unitk.py: a pick's rank is its
 place by weight within its token (ties: lower position); a candidate is a pick with no resident row, a bank record
@@ -63,3 +63,35 @@ def synth_records(n: int, seed: int, rec_bytes: int = 9289728):
     o = 6144 * 896 + 3584 * 768
     r[:, o:] = torch.randint(117, 122, (n, rec_bytes - o), generator=gen, dtype=torch.uint8)
     return r
+
+
+def synth_records_both(n: int, seed: int):
+    """n synthetic experts as records of both formats: random codes; every scale row a level (117..119) and up to
+    three values from it, plus a few bytes outside their row's window (exception entries, at most four per 128-row
+    tile) in every second record. -> (hi2-k1 uint8 [n, 9,289,728], hi2-k2 uint8 [n, 8,527,872]) on the CPU."""
+    from k31_engine import late, recfmt
+    r = synth_records(n, seed)
+    gen = torch.Generator().manual_seed(seed + 7919)
+    o = 6144 * 896 + 3584 * 768
+    for rows_, kq in ((6144, 28), (3584, 24)):
+        lvl = torch.randint(117, 120, (n, 1, rows_, 1), generator=gen)
+        v = (lvl + torch.randint(0, 3, (n, kq, rows_, 4), generator=gen)).to(torch.uint8)
+        for e in range(1, n, 2):
+            for tile in torch.randperm(rows_ // 128, generator=gen)[:6].tolist():
+                for _ in range(int(torch.randint(1, 5, (1,), generator=gen))):
+                    row = 128 * tile + int(torch.randint(0, 128, (1,), generator=gen))
+                    v[e, int(torch.randint(0, kq, (1,), generator=gen)), row, int(torch.randint(0, 4, (1,), generator=gen))] = \
+                        (0, 100, 135)[int(torch.randint(0, 3, (1,), generator=gen))]
+        r[:, o:o + kq * rows_ * 4] = v.reshape(n, -1)
+        o += kq * rows_ * 4
+    k2, ok = recfmt.k1_to_k2(r, late._LAYOUT)
+    assert bool(ok.all()), "synthetic records hi2-k2 cannot hold"
+    return r, k2.contiguous()
+
+
+def file_fmt(path: str) -> str:
+    """The record format of a store file, from the layout.json beside it (hi2-k1 when there is none)."""
+    import json
+    import os
+    lay = os.path.join(os.path.dirname(path), "layout.json")
+    return json.load(open(lay)).get("format", "hi2-k1") if os.path.exists(lay) else "hi2-k1"

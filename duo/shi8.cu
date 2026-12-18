@@ -89,6 +89,19 @@ DEV unsigned long long ld_sys(const void *p) {
 DEV void st_sys(void *p, unsigned long long v) {
   asm volatile("st.relaxed.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
+// Word mode's ring (duolink.h: bit 31 of ring_k = DUO_RING_WORD, bit 30 = DUO_RING_ASYNC; duok.cu ring_word): one
+// 64-bit store rings, {ring number mod 256, bytes / 16, the message's offset in both regions}. Before it the message is
+// released at device scope (the NIC reads it through the GPU's bus interface, not from the host), or the word itself
+// is an asynchronous release store at system scope.
+DEV void ring_word(void *slot, unsigned long long r, unsigned long long len, unsigned long long off, bool as) {
+  const unsigned long long w = ((r & 0xffull) << 56) | (((len >> 4) & 0xffffffull) << 32) | (off & 0xffffffffull);
+  if (as) {
+    asm volatile("st.async.release.sys.global.u64 [%0], %1;" ::"l"(slot), "l"(w) : "memory");
+  } else {
+    asm volatile("fence.release.gpu;" ::: "memory");
+    st_sys(slot, w);
+  }
+}
 DEV unsigned long long gtime() {
   unsigned long long t;
   asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
@@ -102,7 +115,7 @@ DEV void ring_bell(const ShArgs::Send &m, unsigned long long payload) {
   st_sys(tr + 8, 0ull);
   st_sys(tr + 16, *(const volatile unsigned long long *)m.plan);
   st_sys(tr + 24, (unsigned long long)m.tag + *(const volatile unsigned long long *)m.seq_ctr * 256ull);
-  const unsigned long long prev = m.ringst[0], k = m.ring_k;
+  const unsigned long long prev = m.ringst[0], k = m.ring_k & 0xffffu;   // (bits 31, 30: word mode)
   if (prev + 1 - m.ringst[1] > k) {          // descriptor prev % ring_k may be unread: the proxy's ack (one host read
     unsigned long long ack = ld_sys(m.bell + 24);                      // per ring_k rings while it keeps up)
     if (prev + 1 - ack > k) {
@@ -119,10 +132,14 @@ DEV void ring_bell(const ShArgs::Send &m, unsigned long long payload) {
     m.ringst[1] = ack;
   }
   uint8_t *dd = m.bell + 64 + (size_t)(prev % k) * 16;
-  st_sys(dd, (payload + 32ull) | ((unsigned long long)m.src_off << 32));
-  st_sys(dd + 8, m.dst_base);
-  __threadfence_system();                    // the message and the descriptor before the ring
-  st_sys(m.bell, prev + 1);
+  if (m.ring_k & 0x80000000u) {              // word mode: one store rings (m.dst_base = m.src_off)
+    ring_word(dd, prev + 1, payload + 32ull, m.src_off, (m.ring_k & 0x40000000u) != 0u);
+  } else {
+    st_sys(dd, (payload + 32ull) | ((unsigned long long)m.src_off << 32));
+    st_sys(dd + 8, m.dst_base);
+    __threadfence_system();                  // the message and the descriptor before the ring
+    st_sys(m.bell, prev + 1);
+  }
   m.ringst[0] = prev + 1;
 }
 
@@ -393,7 +410,7 @@ int shi8_dn_send(cudaStream_t st, const void *w, const void *s, int kbs, const v
   ShArgs a{(const uint4 *)w, nullptr, (const float *)s, nullptr, kbs, (const uint16_t *)x, (uint16_t *)y, T, N, K, 0.f,
            0.f, *static_cast<const ShArgs::Send *>(send)};
   if (!a.send.slot || !a.send.bell || !a.send.ringst || !a.send.plan || !a.send.seq_ctr || !a.send.cnt ||
-      !a.send.status || a.send.ring_k < 1 || (!y && !a.send.f32))
+      !a.send.status || (a.send.ring_k & 0xffffu) < 1 || (!y && !a.send.f32))
     return -1;
   return pick<false>(st, a, nw, cs, pdl);
 }

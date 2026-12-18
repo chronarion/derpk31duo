@@ -11,7 +11,7 @@ engine uses and compared bit for bit with the plain call:
 Call time: CUDA-graph replays of back-to-back calls (k31_fork_common.timeit: 10 calls per replay while a replay stays
 under 1.5 ms, fewer above; min / median of 40), with and without vLLM's prepare kernel.
 
-env: MODE, ARM (name of the arm in dumps and lines; default MODE), E (rows, <= 512), TMAX (64), CASES
+env: MODE, ARM (name of the arm in dumps and lines; default MODE), REF (the arm compared with: stock), E (rows, <= 512), TMAX (64), CASES
 ("T:nd:valid[:rnd|cutrow],..."), DUMP (directory), LANE (4), PDL (0|1; unset: DeepGEMM's default), TIMING (1), and
 k31_fork_common.import_dg's FORK, FORK_VIA, DEFINES / STOCK_DEFINES, VARIANT
 usage: MODE=fork E=128 DUMP=/out/dump python3 mb_fork.py
@@ -32,6 +32,7 @@ E = int(os.environ.get("E", "128"))
 TMAX = int(os.environ.get("TMAX", "64"))
 LANE = int(os.environ.get("LANE", "4"))
 TIMING = os.environ.get("TIMING", "1") == "1"
+REF = os.environ.get("REF", "stock")     # the arm whose dumps a run compares with (item 6's unit: K2's as "k2")
 dev = c.dev
 g = torch.Generator(device=dev).manual_seed(0)
 
@@ -117,15 +118,15 @@ for T, nd, valid, kind in CASES:
         os.makedirs(DUMP, exist_ok=True)
         inputs = {"ids": ids.cpu(), "x": x.cpu().view(torch.int16).clone(), "w": w.cpu()}
         torch.save({"y": y.cpu(), "stats": stats.cpu(), **inputs}, os.path.join(DUMP, f"{ARM}-{tag}.pt"))
-        ref = os.path.join(DUMP, f"stock-{tag}.pt")
-        if ARM != "stock" and os.path.exists(ref):
+        ref = os.path.join(DUMP, f"{REF}-{tag}.pt")
+        if ARM != REF and os.path.exists(ref):
             r = torch.load(ref)
             if not all(torch.equal(r[k], v) for k, v in inputs.items()):
-                notes.append("the stock dump has other inputs (NOT COMPARED)")
+                notes.append(f"the {REF} dump has other inputs (NOT COMPARED)")
                 bad += 1
             else:
                 eq = bool(torch.equal(r["y"].view(torch.int16), y.cpu().view(torch.int16))) and bool(torch.equal(r["stats"], stats.cpu()))
-                notes.append(f"against the stock dump {'BIT-EQUAL' if eq else 'DIFFERS'}")
+                notes.append(f"against the {REF} dump {'BIT-EQUAL' if eq else 'DIFFERS'}")
                 bad += not eq
     ok = bool(torch.isfinite(y.float()).all())
     nz = float((y.float() != 0).float().mean())

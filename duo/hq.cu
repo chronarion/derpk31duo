@@ -17,6 +17,12 @@
 // an integer sum does not depend on the order (the same bits on both stations), and a sum is complete when its low bits
 // say 112. The reader polls that, and clears the sums for the next call.
 //
+// K31_HQ_PIECES=1 (k_hq<NU, true>; docs/hq.md, "h in pieces"): h comes into a block in two copies, first the 512 words of
+// a row that its first rounds read (the router's 1,024 inputs of its piece, or its rows' first two rounds'), then the rest,
+// waited for at the first round that reads it; x stays bf16 and each lane makes its own f16 pairs as it reads them (the
+// same bf2h2 as the pass, word for word), so there is no pass over h and no barrier after it. The same bits (unit HQSTEP's
+// variant 2, 12-17: equal at 1-8 rows; 0.8-1.4 us sooner to the end at 4-8 rows alone).
+//
 // k_hqd: the half's down, [T][7168] bf16 = act @ Wd^T (the station's 3,072 of 6,144 inputs, 22 MB; shi8.cu's k_sh<!GU>) in
 // the same form, one block per 64 rows; its last block says that the rows are there (a word) and sends them to the peer.
 #include <cuda.h>
@@ -173,6 +179,19 @@ DEV unsigned long long ld_sys(const void *p) {
 DEV void st_sys(void *p, unsigned long long v) {
   asm volatile("st.relaxed.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
+// Word mode's ring (duolink.h: bit 31 of ring_k = DUO_RING_WORD, bit 30 = DUO_RING_ASYNC; duok.cu ring_word): one
+// 64-bit store rings, {ring number mod 256, bytes / 16, the message's offset in both regions}. Before it the message is
+// released at device scope (the NIC reads it through the GPU's bus interface, not from the host), or the word itself
+// is an asynchronous release store at system scope.
+DEV void ring_word(void *slot, unsigned long long r, unsigned long long len, unsigned long long off, bool as) {
+  const unsigned long long w = ((r & 0xffull) << 56) | (((len >> 4) & 0xffffffull) << 32) | (off & 0xffffffffull);
+  if (as) {
+    asm volatile("st.async.release.sys.global.u64 [%0], %1;" ::"l"(slot), "l"(w) : "memory");
+  } else {
+    asm volatile("fence.release.gpu;" ::: "memory");
+    st_sys(slot, w);
+  }
+}
 // The message's end (one thread, every row stored): shi8.cu's
 DEV void ring_bell(const Send &m, unsigned long long payload) {
   uint8_t *tr = (uint8_t *)m.slot + payload;
@@ -180,7 +199,7 @@ DEV void ring_bell(const Send &m, unsigned long long payload) {
   st_sys(tr + 8, 0ull);
   st_sys(tr + 16, *(const volatile unsigned long long *)m.plan);
   st_sys(tr + 24, (unsigned long long)m.tag + *(const volatile unsigned long long *)m.seq_ctr * 256ull);
-  const unsigned long long prev = m.ringst[0], k = m.ring_k;
+  const unsigned long long prev = m.ringst[0], k = m.ring_k & 0xffffu;   // (bits 31, 30: word mode)
   if (prev + 1 - m.ringst[1] > k) {          // descriptor prev % ring_k may be unread: the proxy's ack (one host read
     unsigned long long ack = ld_sys(m.bell + 24);                      // per ring_k rings while it keeps up)
     if (prev + 1 - ack > k) {
@@ -197,10 +216,14 @@ DEV void ring_bell(const Send &m, unsigned long long payload) {
     m.ringst[1] = ack;
   }
   uint8_t *dd = m.bell + 64 + (size_t)(prev % k) * 16;
-  st_sys(dd, (payload + 32ull) | ((unsigned long long)m.src_off << 32));
-  st_sys(dd + 8, m.dst_base);
-  __threadfence_system();                    // the message and the descriptor before the ring
-  st_sys(m.bell, prev + 1);
+  if (m.ring_k & 0x80000000u) {              // word mode: one store rings (m.dst_base = m.src_off)
+    ring_word(dd, prev + 1, payload + 32ull, m.src_off, (m.ring_k & 0x40000000u) != 0u);
+  } else {
+    st_sys(dd, (payload + 32ull) | ((unsigned long long)m.src_off << 32));
+    st_sys(dd + 8, m.dst_base);
+    __threadfence_system();                  // the message and the descriptor before the ring
+    st_sys(m.bell, prev + 1);
+  }
   m.ringst[0] = prev + 1;
 }
 
@@ -235,7 +258,11 @@ DEV uint32_t mx_group(const uint16_t *g32, uint32_t *wd) {
 
 }  // namespace
 
-template <int NU>
+constexpr int PW = 512;                // K31_HQ_PIECES: words of h's first copy, a row (a block's first rounds' inputs)
+static_assert(PIECES * PW == H / 2 && NW * UPR * 8 == PW && 2 * NW * 16 == PW, "h's first copy: the router's piece, two rounds");
+
+// PC (K31_HQ_PIECES): h in two copies, kept as bf16, made f16 by each lane as it reads (see the top)
+template <int NU, bool PC>
 __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __grid_constant__ CUtensorMap tr,
                                      const __grid_constant__ CUtensorMap tl, const __grid_constant__ CUtensorMap tg,
                                      const __grid_constant__ CUtensorMap tu) {
@@ -244,7 +271,7 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
   static_assert(NU % 64 == 0 && G >= NB0, "k_hq NU must be multiple of 64 with enough blocks for router");
   // (64 registers x 512 threads: the routing front's block fits beside it)
   extern __shared__ __align__(128) uint8_t sm[];                     // the ring [R][2][TILE], then x [T][XS] words
-  __shared__ uint64_t mb[MAXR], mx;
+  __shared__ uint64_t mb[MAXR], mx;                                  // (PC: then the rest's barrier, 8 bytes)
   __shared__ int fin[MAXR];                                          // warps done with a slot's round
   __shared__ uint16_t ob[MAXT][64];
   __shared__ unsigned long long ck_s[NW][2];
@@ -252,6 +279,11 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
   const bool lat = b >= NBU;                                         // the latent down's rows, or the gate and the up's
   const int n0 = b < NB0 ? UPR : 0, nu = n0 + UPG;                   // the rounds: the router's, the block's rows'
   uint32_t *xs = (uint32_t *)(sm + (size_t)R * ROUND);
+  [[maybe_unused]] uint64_t *mx2 = (uint64_t *)(xs + T * XS);        // PC: the barrier of h's rest
+  auto cv = [](uint32_t w) -> uint32_t {                             // a word of x as the mma takes it
+    if constexpr (PC) return bf2h2(w);                               // (PC: x holds h's bf16 pairs)
+    else return w;                                                   // (x was made f16 pairs in place)
+  };
   const int q = lat ? b - NBU : b / 2, half = lat ? 0 : b & 1;       // the 64-row group; (gate, up: its half)
   auto issue = [&](int i, int slot) {                                // one thread: round i's copies into a ring slot
     uint8_t *d = sm + slot * ROUND;
@@ -278,6 +310,7 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
       fin[j] = 0;
     }
     mbar_init(&mx, 1);
+    if constexpr (PC) mbar_init(mx2, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #pragma unroll 1
     for (int j = 0; j < R; j++) issue(j, j);
@@ -295,29 +328,73 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
   if (stp && b == 0) a.stamps[0] = gtime();
   unsigned long long *tm = a.times != nullptr ? a.times + 4 * (*(const volatile unsigned long long *)a.seq_ctr % 4096ull) : nullptr;
   if (tm != nullptr && b == 0 && tid == 0) tm[0] = gtime();
-  if (tid == 0) {
-    mbar_expect_tx(&mx, (uint32_t)(T * H * 2));
-#pragma unroll 1
-    for (int t = 0; t < T; t++) bulk_g2s(xs + t * XS, a.x + (size_t)t * H, H * 2, &mx);
-  }
-  mbar_wait(&mx, 0);
   unsigned long long ck0 = 0, ck1 = 0;
-  {
-    constexpr int ROWV = H / 8;                                      // uint4 (8 bf16) per row
-    const int nv = T * ROWV;
-    long long nw = 0;                                                // the words the checksum covers
-    if (b == G - 1 && a.cks != nullptr) {
-      nw = (long long)T * H;
+  if constexpr (!PC) {
+    if (tid == 0) {
+      mbar_expect_tx(&mx, (uint32_t)(T * H * 2));
+#pragma unroll 1
+      for (int t = 0; t < T; t++) bulk_g2s(xs + t * XS, a.x + (size_t)t * H, H * 2, &mx);
+    }
+    mbar_wait(&mx, 0);
+    {
+      constexpr int ROWV = H / 8;                                    // uint4 (8 bf16) per row
+      const int nv = T * ROWV;
+      long long nw = 0;                                              // the words the checksum covers
+      if (b == G - 1 && a.cks != nullptr) {
+        nw = (long long)T * H;
+        if (a.nrows != nullptr) {
+          const long long mm = (*(const volatile long long *)a.nrows - a.row0) * (long long)H;
+          if (mm < nw) nw = mm > 0 ? mm : 0;
+        }
+      }
+#pragma unroll 1
+      for (int i = tid; i < nv; i += NT) {
+        uint4 *p = (uint4 *)(xs + (i / ROWV) * XS + (i % ROWV) * 4);
+        const uint4 v = *p;
+        if (nw > 0) {
+          const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll 1
+          for (int j = 0; j < 8; j++) {
+            const long long k = (long long)i * 8 + j;
+            const unsigned long long w = (w4[j / 2] >> (16 * (j & 1))) & 0xFFFFu;
+            if (k < nw) {
+              ck0 += w;
+              ck1 += (unsigned long long)(k + 1) * w;
+            }
+          }
+        }
+        *p = make_uint4(bf2h2(v.x), bf2h2(v.y), bf2h2(v.z), bf2h2(v.w));
+      }
+    }
+    __syncthreads();
+  } else {
+    // PC: first the PW words of each row that the block's first rounds read (the router's piece of the inputs, or its rows'
+    // first two rounds'), then the rest (one or two copies a row) on mx2; nothing converted here
+    const int w0 = n0 > 0 ? (b % PIECES) * PW : 0;
+    if (tid == 0) {
+      mbar_expect_tx(&mx, (uint32_t)(T * PW * 4));
+#pragma unroll 1
+      for (int t = 0; t < T; t++) bulk_g2s(xs + t * XS + w0, a.x + (size_t)t * H + 2 * w0, PW * 4, &mx);
+      mbar_expect_tx(mx2, (uint32_t)(T * (H / 2 - PW) * 4));
+#pragma unroll 1
+      for (int t = 0; t < T; t++) {
+        if (w0 > 0) bulk_g2s(xs + t * XS, a.x + (size_t)t * H, w0 * 4, mx2);
+        if (w0 + PW < H / 2) bulk_g2s(xs + t * XS + w0 + PW, a.x + (size_t)t * H + 2 * (w0 + PW), (H / 2 - w0 - PW) * 4, mx2);
+      }
+    }
+    mbar_wait(&mx, 0);
+    if (b == G - 1 && a.cks != nullptr) {                            // h's checksum, from the bf16 words (as above)
+      mbar_wait(mx2, 0);                                             // (the last block has no router share: all of h)
+      constexpr int ROWV = H / 8;
+      const int nv = T * ROWV;
+      long long nw = (long long)T * H;
       if (a.nrows != nullptr) {
         const long long mm = (*(const volatile long long *)a.nrows - a.row0) * (long long)H;
         if (mm < nw) nw = mm > 0 ? mm : 0;
       }
-    }
 #pragma unroll 1
-    for (int i = tid; i < nv; i += NT) {
-      uint4 *p = (uint4 *)(xs + (i / ROWV) * XS + (i % ROWV) * 4);
-      const uint4 v = *p;
-      if (nw > 0) {
+      for (int i = tid; i < nv && nw > 0; i += NT) {
+        const uint4 v = *(const uint4 *)(xs + (i / ROWV) * XS + (i % ROWV) * 4);
         const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll 1
         for (int j = 0; j < 8; j++) {
@@ -329,10 +406,8 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
           }
         }
       }
-      *p = make_uint4(bf2h2(v.x), bf2h2(v.y), bf2h2(v.z), bf2h2(v.w));
     }
   }
-  __syncthreads();
   if (a.early) asm volatile("griddepcontrol.launch_dependents;");
   // 2. the warp's units
   // (lanes of columns past T read row 0: their accumulators are never stored)
@@ -343,11 +418,14 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
   int slot = 0, par = 0;
 #pragma unroll 1
   for (int i = 0; i < nu; i++) {
+    if constexpr (PC) {                                              // h's rest, from the first round that reads it: the
+      if (i == (n0 > 0 ? n0 : 2)) mbar_wait(mx2, 0);                // rows' first round (router blocks), or their third
+    }
     mbar_wait(&mb[slot], (uint32_t)par);
     const uint4 *r = (const uint4 *)(sm + slot * ROUND + wid * (UNIT / 2)) + lane;   // strips 0, 1; 2, 3 are TILE behind
     if (i < n0) {                                                    // the router: 16 f16 inputs
       const uint32_t *xr = x0 + (b % PIECES * NW * UPR + i * NW + wid) * 8;
-      const uint32_t b0 = xr[0], b1 = xr[4];
+      const uint32_t b0 = cv(xr[0]), b1 = cv(xr[4]);
 #pragma unroll
       for (int s = 0; s < SPW; s++) {
         const uint4 v = r[(s & 1) * 32 + (s >> 1) * (TILE / 16)];
@@ -355,7 +433,7 @@ __global__ void __maxnreg__(64) k_hq(const __grid_constant__ HqArgs a, const __g
       }
     } else {                                                         // 32 int8 inputs
       const uint32_t *xr = x0 + ((i - n0) * NW + wid) * 16;
-      const uint32_t b0 = xr[0], b1 = xr[4], b2 = xr[8], b3 = xr[12];
+      const uint32_t b0 = cv(xr[0]), b1 = cv(xr[4]), b2 = cv(xr[8]), b3 = cv(xr[12]);
 #pragma unroll
       for (int s = 0; s < SPW; s++) {
         const uint4 v = r[(s & 1) * 32 + (s >> 1) * (TILE / 16)];
@@ -894,23 +972,25 @@ static const CUtensorMap *map_of(const void *w, long long units, int width = 256
 namespace {
 
 template <int NU>
-int hq_launch_impl(cudaStream_t st, const void *args, int pdl, int form) {
+int hq_launch_impl(cudaStream_t st, const void *args, int pdl, int form, bool pieces) {
   const HqArgs &a = *static_cast<const HqArgs *>(args);
   const bool f3 = form == 3;
   if (a.T < 1 || a.T > MAXT || a.R < 2 || a.R > (f3 ? MAXR3 : MAXR) || !a.x || !a.wr || !a.wl || !a.wg || !a.wu || !a.acc ||
-      !a.y || !a.xq || !a.xsf || !a.act || !a.cnt || ((a.word_l || a.stamps || a.times) && !a.seq_ctr))
+      !a.y || !a.xq || !a.xsf || !a.act || !a.cnt || ((a.word_l || a.stamps || a.times) && !a.seq_ctr) || (f3 && pieces))
     return -1;
   const int wd = f3 ? 128 : 256;
   const CUtensorMap *m[4] = {map_of(a.wr, NR / 64 * (H / 16)), map_of(a.wl, NL / 64 * (H / 32)),
                              map_of(a.wg, NU / 64 * (H / 32), wd), map_of(a.wu, NU / 64 * (H / 32), wd)};
   if (!m[0] || !m[1] || !m[2] || !m[3]) return -2;
-  auto kfn = f3 ? k_hq3<NU> : k_hq<NU>;
-  const size_t smem = f3 ? (size_t)a.R * TILE3 + (size_t)a.T * XS * 4 + NW * FR3 * 4 : (size_t)a.R * ROUND + (size_t)a.T * XS * 4;
-  static size_t set[2] = {0, 0};
-  if (smem > set[f3]) {
+  auto kfn = f3 ? k_hq3<NU> : pieces ? k_hq<NU, true> : k_hq<NU, false>;
+  const size_t smem = f3 ? (size_t)a.R * TILE3 + (size_t)a.T * XS * 4 + NW * FR3 * 4
+                         : (size_t)a.R * ROUND + (size_t)a.T * XS * 4 + (pieces ? 16 : 0);   // (pieces: h's rest's barrier)
+  static size_t set[3] = {0, 0, 0};                                  // (k_hq, k_hq pieces, k_hq3: the largest asked so far)
+  const int k = f3 ? 2 : pieces ? 1 : 0;
+  if (smem > set[k]) {
     const cudaError_t e = cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     if (e != cudaSuccess) return (int)e;
-    set[f3] = smem;
+    set[k] = smem;
   }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(HQ_G<NU>);
@@ -934,7 +1014,7 @@ int hq_down_impl(cudaStream_t st, const void *w, const void *s, int per, int u0,
   if (send) {
     a.send = *static_cast<const Send *>(send);
     if (!a.send.slot || !a.send.bell || !a.send.ringst || !a.send.plan || !a.send.seq_ctr || !a.send.cnt ||
-        !a.send.status || a.send.ring_k < 1)
+        !a.send.status || (a.send.ring_k & 0xffffu) < 1)
       return -1;
   }
   const CUtensorMap *m = map_of(w, (long long)DNG * per);
@@ -969,7 +1049,7 @@ int hq_supports_nu(int nu) { return (nu == 3072 || nu == 2048) ? 1 : 0; }
 // the share of an SM's memory (%) that the kernels ask to have as shared memory, the rest being L1: a block can join another
 // kernel's on an SM only within the split that one brought (-1: the driver's choice)
 int hq_carveout(int pct) {
-  for (auto kfn : {k_hq<3072>, k_hq3<3072>, k_hq<2048>, k_hq3<2048>}) {
+  for (auto kfn : {k_hq<3072, false>, k_hq<3072, true>, k_hq3<3072>, k_hq<2048, false>, k_hq<2048, true>, k_hq3<2048>}) {
     const cudaError_t e = cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
     if (e != cudaSuccess) return (int)e;
   }
@@ -985,6 +1065,12 @@ int hq_form(int form) {
   g_form = form;
   return 0;
 }
+static bool g_pieces = false;          // K31_HQ_PIECES: h in two copies (k_hq<NU, true>, form 2 only); the same bits
+int hq_pieces(int on) {
+  if ((on != 0 && on != 1) || (on && g_form == 3)) return -1;
+  g_pieces = on == 1;
+  return 0;
+}
 // the router's sums: int64s the caller allocates (zeroed), their fixed-point shift, count bits, and count when complete
 void hq_layout(int *out) {
   out[0] = MAXT * NR;
@@ -996,12 +1082,12 @@ void hq_layout(int *out) {
 // one launch on st; pdl: as a programmatic dependent of the kernel before it (the weights' first units are read before its
 // griddepcontrol.wait). 0, -1 (arguments), or a CUDA error
 int hq_launch(cudaStream_t st, const void *args, int pdl) {
-  return hq_launch_impl<NU_DEFAULT>(st, args, pdl, g_form);
+  return hq_launch_impl<NU_DEFAULT>(st, args, pdl, g_form, g_pieces);
 }
 
 int hq_launch_n(cudaStream_t st, const void *args, int nu, int pdl) {
-  if (nu == 3072) return hq_launch_impl<3072>(st, args, pdl, g_form);
-  if (nu == 2048) return hq_launch_impl<2048>(st, args, pdl, g_form);
+  if (nu == 3072) return hq_launch_impl<3072>(st, args, pdl, g_form, g_pieces);
+  if (nu == 2048) return hq_launch_impl<2048>(st, args, pdl, g_form, g_pieces);
   return -1;
 }
 

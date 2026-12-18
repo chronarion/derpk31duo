@@ -228,6 +228,12 @@ check("1.8's copy drafts (K31_COPY, K31_DRAFTS_PLAIN, K31_DRAFTS_SEG, a drafts t
       "N = 2 and when off",
       all(raises(RuntimeError, LS.check_nway_guards, 3, {**clean_env, k: v}) for k, v in copy_on.items())
       and raises(RuntimeError, LS.check_nway_guards, 4, {**clean_env, "K31_DRAFTS_BY": "5"}))
+# the rows by confidence's history rule (K31_DRAFTS_HIST): measured with two stations only; refused for N > 2 when on
+LS.check_nway_guards(2, env={**clean_env, **copy_on, "K31_DRAFTS_HIST": "1"})
+LS.check_nway_guards(3, env={**clean_env, "K31_DRAFTS_HIST": "0"})
+LS.check_nway_guards(3, env={**clean_env, "K31_DRAFTS_HIST": ""})
+check("K31_DRAFTS_HIST (8-row steps on confident stretches) refused for N > 2, allowed at N = 2 and when off",
+      raises(RuntimeError, LS.check_nway_guards, 3, {**clean_env, "K31_DRAFTS_HIST": "1"}))
 
 # 1.8's prompt landings beside the attention and their cap: measured with two stations; refused for N > 2, allowed at
 # N = 2 and when off (unset, empty or 0)
@@ -239,6 +245,14 @@ check("1.8's prompt landings beside the attention (K31_RES_PROMPT_BESIDE) and th
       "for N > 2, allowed at N = 2 and when off",
       all(raises(RuntimeError, LS.check_nway_guards, 3, {**clean_env, k: v}) for k, v in land_on.items())
       and raises(RuntimeError, LS.check_nway_guards, 4, {**clean_env, "K31_RES_PROMPT_BESIDE": "1"}))
+
+# 1.9's prompt fold: measured with two stations; refused for N > 2, allowed at N = 2 and when off (unset, empty or 0)
+LS.check_nway_guards(2, env={**clean_env, "K31_PROMPT_FOLD": "1"})
+LS.check_nway_guards(3, env={**clean_env, "K31_PROMPT_FOLD": "0"})
+LS.check_nway_guards(3, env={**clean_env, "K31_PROMPT_FOLD": ""})
+check("1.9's prompt fold (K31_PROMPT_FOLD) refused for N > 2, allowed at N = 2 and when off",
+      raises(RuntimeError, LS.check_nway_guards, 3, {**clean_env, "K31_PROMPT_FOLD": "1"})
+      and raises(RuntimeError, LS.check_nway_guards, 4, {**clean_env, "K31_PROMPT_FOLD": "1"}))
 
 # ------------------------------------------------------------------------------------ 5. peer_bytes(f) & lsadmit integration
 fake_ls = types.SimpleNamespace(n_peers=2, status=[0] * (12 + 4 * 2))

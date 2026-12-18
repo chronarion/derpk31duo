@@ -3,7 +3,8 @@
 #   engine/pool/selftest.sh CPUS [HI2_FILE]
 # CPUS: the container's CPU set (e.g. 67-69; pools of every size that fits it are tested, up to 48 threads).
 # HI2_FILE: a record file (e.g. /models/k31-hi2/L01.hi2) for the checks on three real records as well.
-# Exit code 0 = both builds PASS. Runs at nice 19; no GPU, no network.
+# Exit code 0 = both builds PASS. Runs at nice 19; no GPU, no network. (Off the Grace cores: `build.sh emu` builds the
+# same tests for an x86-64 host, `build.sh cross` for qemu-aarch64 -cpu max: see build.sh.)
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$D/../.." && pwd)

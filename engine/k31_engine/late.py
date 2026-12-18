@@ -24,7 +24,8 @@ add(dst, z, y, coef, out=None)
 
 References (torch, CPU or GPU; the tests and the bind's self-check): plan_reference, mean_reference,
 quant_rows_reference (the send's int8 rows), coef_reference / land_reference (the landing), delta_reference (the
-definition up(norm(u + v)) - up(norm(u))), decode_hi2 and pool_reference (the pool's arithmetic in float64).
+definition up(norm(u + v)) - up(norm(u))), decode_hi2 (either record format) and pool_reference (the pool's
+arithmetic in float64).
 """
 import os
 
@@ -39,9 +40,10 @@ PDL = os.environ.get("K31_PDL", "0") == "1"
 
 # ------------------------------------------------------------------------------------------------ plan
 @triton.jit
-def _lplan(ids_ptr, w_ptr, row_ptr, bank_ptr, band_ptr, rows_ptr, lslot_ptr, lw_ptr, lmask_ptr, cnt_ptr, T, lfrom,
-           lto, D, NE: tl.constexpr, TB: tl.constexpr, KC: tl.constexpr, PM: tl.constexpr, HAS_BAND: tl.constexpr,
-           USE_PDL: tl.constexpr):
+def _lplan(ids_ptr, w_ptr, row_ptr, bank_ptr, band_ptr, rows_ptr, lslot_ptr, lw_ptr, lmask_ptr, cnt_ptr, roww_ptr,
+           ids_out_ptr, w_out_ptr, T, lfrom, lto, D, NE: tl.constexpr, TB: tl.constexpr, KC: tl.constexpr,
+           PM: tl.constexpr, HAS_BAND: tl.constexpr, USE_PDL: tl.constexpr, HAS_ROWW: tl.constexpr,
+           HAS_OUT: tl.constexpr):
     if USE_PDL:                              # unitk's row ids and the router's picks are visible
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
@@ -51,6 +53,9 @@ def _lplan(ids_ptr, w_ptr, row_ptr, bank_ptr, band_ptr, rows_ptr, lslot_ptr, lw_
     off = t[:, None] * KC + k[None, :]
     ids = tl.load(ids_ptr + off, mask=m2, other=-1)
     w = tl.load(w_ptr + off, mask=m2, other=float("-inf")).to(tl.float32)
+    if HAS_OUT:                              # (K31_LATE_LAG=2: the call's picks and weights for the take's mean fix)
+        tl.store(ids_out_ptr + off, ids, mask=m2)
+        tl.store(w_out_ptr + off, w, mask=m2)
     valid = m2 & (ids >= 0) & (ids < NE)
     e = tl.where(valid, ids, 0)
     native = tl.load(row_ptr + e, mask=valid, other=-1)
@@ -74,7 +79,12 @@ def _lplan(ids_ptr, w_ptr, row_ptr, bank_ptr, band_ptr, rows_ptr, lslot_ptr, lw_
     n_ar = tl.arange(0, N)
     same = fc[:, None] & fc[None, :] & (fe[:, None] == fe[None, :])                  # [N, N]
     first = fc & (tl.sum((same & (n_ar[None, :] < n_ar[:, None])).to(tl.int32), axis=1) == 0)
-    energy = tl.sum(tl.where(same, (fw * fw)[None, :], 0.0), axis=1)                # the expert's summed weight^2
+    if HAS_ROWW:          # K31_LATE_ROWW: a row's weight^2 times the row's own weight (the chance the row is kept)
+        rw = tl.load(roww_ptr + t, mask=t < T, other=0.0)
+        fq = tl.reshape(tl.where(cand, w * w * rw[:, None], 0.0), (N,))
+    else:
+        fq = fw * fw
+    energy = tl.sum(tl.where(same, fq[None, :], 0.0), axis=1)                       # the expert's summed weight^2
     better = first[None, :] & ((energy[None, :] > energy[:, None]) |
                                ((energy[None, :] == energy[:, None]) & (fe[None, :] < fe[:, None])))
     slot = tl.sum(better.to(tl.int32), axis=1)                                       # place among distinct experts
@@ -93,22 +103,31 @@ def _lplan(ids_ptr, w_ptr, row_ptr, bank_ptr, band_ptr, rows_ptr, lslot_ptr, lw_
 
 
 def plan(ids, w, row_map, bank_map, rows, lfrom: int, lto: int, D: int, lslot, lw, lmask, count, band_map=None,
-         pdl: bool = None):
+         pdl: bool = None, roww=None, ids_out=None, w_out=None):
     """ids [T, 16] (int32 or int64), w [T, 16] (float32 or bf16), rows [T, 16] int32 (unitk's), row_map / bank_map /
     band_map int32 [896]; lslot int32 [8], lw float32 [8, 8], lmask int32 [>= T, 16], count int64 [1] (persistent
-    buffers: the send and the mean read them on the same stream)."""
+    buffers: the send and the mean read them on the same stream). roww (K31_LATE_ROWW; None: every row alike, today's
+    plan): float32 [8], each row's weight in the experts' energy (weight^2 x roww[t]): the chance a call's row is kept. ids_out int32 /
+    w_out float32 [>= T, 16] (both or neither): the call's picks and weights copied there too (K31_LATE_LAG=2: the
+    take's mean fix reads them)."""
     T, Kc = ids.shape
     assert Kc == K and 1 <= T <= MAXT and 0 <= D <= PMAX and lw.shape == (PMAX, MAXT) and lw.dtype == torch.float32
     assert lslot.dtype == torch.int32 and lmask.dtype == torch.int32 and rows.dtype == torch.int32
+    if roww is not None:
+        assert roww.dtype == torch.float32 and roww.numel() == MAXT
+    if ids_out is not None:
+        assert ids_out.dtype == torch.int32 and w_out.dtype == torch.float32 and ids_out.shape[-1] == K == w_out.shape[-1]
     _lplan[(1,)](ids if ids.dtype == torch.int32 else ids.int(), w.contiguous(), row_map, bank_map,
-                 band_map if band_map is not None else row_map, rows.contiguous(), lslot, lw, lmask, count, T,
-                 int(lfrom), int(lto), int(D), NE=E, TB=MAXT, KC=K, PM=PMAX, HAS_BAND=band_map is not None,
-                 USE_PDL=PDL if pdl is None else pdl, num_warps=8)
+                 band_map if band_map is not None else row_map, rows.contiguous(), lslot, lw, lmask, count,
+                 roww if roww is not None else lw, ids_out if ids_out is not None else lslot,
+                 w_out if w_out is not None else lw, T, int(lfrom), int(lto), int(D), NE=E, TB=MAXT, KC=K, PM=PMAX,
+                 HAS_BAND=band_map is not None, USE_PDL=PDL if pdl is None else pdl, HAS_ROWW=roww is not None,
+                 HAS_OUT=ids_out is not None, num_warps=8)
     return lslot, lw, lmask
 
 
-def plan_reference(ids, w, row_map, bank_map, rows, lfrom, lto, D, band_map=None):
-    """The plan with torch ops (tests): -> lslot [8], lw [8, 8], lmask [T, 16], number of late picks."""
+def plan_reference(ids, w, row_map, bank_map, rows, lfrom, lto, D, band_map=None, roww=None):
+    """The plan with torch ops (tests): -> lslot [8], lw [8, 8], lmask [T, 16], number of late picks. roww: as plan()'s."""
     T, Kc = ids.shape
     dev = ids.device
     valid = (ids >= 0) & (ids < E)
@@ -121,7 +140,8 @@ def plan_reference(ids, w, row_map, bank_map, rows, lfrom, lto, D, band_map=None
     if band_map is not None:
         cand &= band_map[e] < 0
     energy = torch.zeros(E, dtype=torch.float32, device=dev)
-    energy.index_add_(0, e.reshape(-1), torch.where(cand, wf * wf, torch.zeros_like(wf)).reshape(-1))
+    wq = wf * wf if roww is None else wf * wf * roww.float()[:T, None]
+    energy.index_add_(0, e.reshape(-1), torch.where(cand, wq, torch.zeros_like(wf)).reshape(-1))
     has = torch.zeros(E, dtype=torch.bool, device=dev)
     has[e[cand]] = True
     cid = has.nonzero().flatten().tolist()
@@ -268,9 +288,13 @@ def delta_reference(u, v, g, eps, weight):
 # 2^(scale byte - 127), the staged nibble (c << 2) | 3); rows in MegaMoE's kernel layout (w13 row 16 j + m = gate
 # neuron 8 j + m, row 16 j + 8 + m = up neuron 8 j + m; scale row of weight row r = 128 (r // 128) + 4 (r % 32) +
 # (r % 128) // 32). Same decode as the band's reference (sidecar/band/reference.py decode_hi2).
+# A hi2-k2 record (recfmt.py) has the same code bytes and its scales packed: decode_hi2 unpacks them with recfmt's
+# reference decoder first.
 REC_BYTES = 9289728
+REC_BYTES_K2 = 8527872
 _C13, _C2 = 6144 * 896, 3584 * 768
 _S13, _S2 = 28 * 6144 * 4, 24 * 3584 * 4
+_LAYOUT = {"native_bytes": {"w13": 2 * _C13, "w2": 2 * _C2, "w13s": _S13, "w2s": _S2}}
 _FP4 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
 
 
@@ -290,7 +314,13 @@ def _dequant(codes, sf, rows: int, kq: int):
 
 
 def decode_hi2(rec):
-    """One hi2 record uint8 [9,289,728] -> (w1 [3072, 3584], w3 [3072, 3584], w2 [3584, 3072]) float32."""
+    """One hi2 record, uint8 [9,289,728] (hi2-k1) or [8,527,872] (hi2-k2) -> (w1 [3072, 3584], w3 [3072, 3584],
+    w2 [3584, 3072]) float32."""
+    if rec.numel() == REC_BYTES_K2:
+        from . import recfmt
+        if int(recfmt.status(rec[None], _LAYOUT)[0]) != 0:
+            raise ValueError("a hi2-k2 record with a non-zero status word (scales that did not fit)")
+        rec = recfmt.k2_to_k1(rec[None], _LAYOUT)[0]
     c13 = rec[:_C13].view(6144, 896)
     c2 = rec[_C13:_C13 + _C2].view(3584, 768)
     o = _C13 + _C2

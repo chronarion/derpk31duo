@@ -206,10 +206,13 @@ def shape_settings(env=None) -> tuple:
     return env.get("K31_PROMPT_TAIL", "") == "split", int(env.get("K31_PROMPT_JOIN", "0") or 0), JOIN_BASE
 
 
-def shape_wrap(orig, tail: bool, join: int, base: int = JOIN_BASE):
+def shape_wrap(orig, tail: bool, join: int, base: int = JOIN_BASE, fold: bool = False):
     """The scheduler's split rule with the end of a prompt shaped (see above). vLLM's own rule still decides where a
     piece may end: this wrapper only offers it fewer rows (the tail's first half, a base piece) or takes what it gives
-    the whole budget (a joined piece ends at one of its stops: a block boundary, the prompt's last hash boundary)."""
+    the whole budget (a joined piece ends at one of its stops: a block boundary, the prompt's last hash boundary).
+    fold (K31_PROMPT_FOLD, fold.py: the rule reads a prompt's last piece on to its end): the prompt's end counts as a
+    stop too, so a joined last piece ends there; without it a piece that reaches the end is never longer than base
+    (the rule stops it at the last hash boundary first), and nothing changes."""
     def split(self, request, num_new_tokens, num_new_local_computed_tokens=0, num_external_computed_tokens=0):
         more = (num_new_local_computed_tokens, num_external_computed_tokens)
         start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
@@ -220,7 +223,7 @@ def shape_wrap(orig, tail: bool, join: int, base: int = JOIN_BASE):
                 return got
         if join > 0 and left > 0 and num_new_tokens > base:
             whole = orig(self, request, num_new_tokens, *more)
-            if whole <= base or (whole < num_new_tokens and whole <= base + join):
+            if whole <= base or (whole <= base + join and (whole < num_new_tokens or (fold and whole >= left))):
                 return whole                                         # a piece as it is, or joined up to a stop
             got = orig(self, request, base, *more)
             return got if got > 0 else whole
@@ -236,7 +239,8 @@ def patch(module) -> None:
         return
     tail, join, base = shape_settings()
     if (tail or join > 0) and not getattr(cls, "_k31_shape", False):
-        cls._mamba_block_aligned_split = shape_wrap(cls._mamba_block_aligned_split, tail, join, base)
+        cls._mamba_block_aligned_split = shape_wrap(cls._mamba_block_aligned_split, tail, join, base,
+                                                    fold=os.environ.get("K31_PROMPT_FOLD", "0") == "1")
         cls._k31_shape = True
         _LOG("the end of a prompt: " + "; ".join(
             ([f"a last forward of {TAIL_MIN}-{TAIL_MAX} rows as two steps of at most 32 (K31_PROMPT_TAIL=split)"]

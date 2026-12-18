@@ -85,6 +85,9 @@ def index(layer) -> int:
     return i
 
 
+LATE_HOOK = [None]      # latetier.LsTier.attn_hook when K31_LATE_LAND=attn (set at the late tier's bind)
+
+
 def send(ls, layer, x: torch.Tensor, m, core) -> None:
     """The station's heads of a decode call of up to KDA_ROWS rows: the input projection's rows, then the core, which
     leaves o_proj's rows in the layer's send slot and sends them.
@@ -102,6 +105,8 @@ def send(ls, layer, x: torch.Tensor, m, core) -> None:
         p = mxfp4dg.linear(x, q, sft, N)
     core.a.trig = 2                                          # (o_proj's blocks take the SMs in_proj leaves, at once)
     idx = index(layer)
+    if LATE_HOOK[0] is not None:                             # K31_LATE_LAND=attn: job idx - 2's landing behind in_proj
+        LATE_HOOK[0](idx, torch.cuda.current_stream())
     core.launch(p, m.spec_query_start_loc[: n + 1], m.spec_state_indices_tensor[:n, 0], ls.kda_rows(idx), h0, nh,
                 message=ls.kda_send(idx, T), rows=kdarows.rows_of(m))
 

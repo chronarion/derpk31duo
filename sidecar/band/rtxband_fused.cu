@@ -395,6 +395,33 @@ __device__ __forceinline__ unsigned long long ls_acq64(const void* p) {
 __device__ __forceinline__ void ls_st64(void* p, unsigned long long v) {
   asm volatile("st.relaxed.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
+// Word mode (K31_LS_WORD; duo/duolink.h DUO_RING_WORD = bit 31 of ring_k, DUO_RING_ASYNC = bit 30; round 12): a ring is
+// one 64-bit store, {ring number mod 256, bytes / 16, the slot's offset in both regions}, into the first word of
+// descriptor slot prev % K (or, by parts, into every part's flag). No descriptor, and no system fence: the message is
+// device memory that the NIC reads through the GPU's bus interface, so its release is at device scope (no round trip
+// over C2C, which a system fence makes and which queues behind the RTX's rows and every copy there).
+__device__ __forceinline__ bool ls_word(const LsSend& ls) { return (ls.ring_k & 0x80000000u) != 0u; }
+__device__ __forceinline__ unsigned long long ls_k(const LsSend& ls) { return ls.ring_k & 0xffffu; }
+__device__ __forceinline__ void fence_dev() { asm volatile("fence.release.gpu;" ::: "memory"); }
+__device__ __forceinline__ unsigned long long ls_word_of(const LsSend& ls, unsigned long long prev, size_t payload) {
+  return (((prev + 1) & 0xffull) << 56) | ((((unsigned long long)payload + 32ull) >> 4) << 32) |
+         (unsigned long long)ls.src_off;
+}
+// the ring (one thread, the message complete): word mode's store into slot prev % K, else the bell's count
+__device__ __forceinline__ void ls_bell(const LsSend& ls, unsigned long long prev, size_t payload) {
+  if (ls_word(ls)) {
+    void* slot = ls.bell + 64 + (size_t)(prev % ls_k(ls)) * 16;
+    const unsigned long long w = ls_word_of(ls, prev, payload);
+    if (ls.ring_k & 0x40000000u) {
+      asm volatile("st.async.release.sys.global.u64 [%0], %1;" ::"l"(slot), "l"(w) : "memory");
+    } else {
+      fence_dev();
+      ls_st64(slot, w);
+    }
+  } else {
+    ls_st64(ls.bell, prev + 1);                                  // duo_bell.seq
+  }
+}
 
 // K31_FIN_WORD (docs/tail.md): the send's completion as a word, the 16 bytes behind the state block (band.py allocates
 // them): {the call's tag, 0 where nothing was sent; the call's sequence, the layer's tag + 256 x the forward counter},
@@ -434,12 +461,12 @@ __device__ __forceinline__ void ls_message(const LsSend& ls, int T, unsigned lon
   ls_st64(tr + 16, *(const volatile unsigned long long*)ls.plan);
   ls_st64(tr + 24, seq);
   unsigned long long* rs = ls.ringst;
-  if (prev + 1 - rs[1] > (unsigned long long)ls.ring_k) {        // descriptor slot prev % K may be unread: the ack
+  if (prev + 1 - rs[1] > ls_k(ls)) {                             // descriptor slot prev % K may be unread: the ack
     unsigned long long a = ls_acq64(ls.bell + 24);               // (duo_bell.ack; one host read per K rings)
-    if (prev + 1 - a > (unsigned long long)ls.ring_k) {
+    if (prev + 1 - a > ls_k(ls)) {
       if (ls.status != nullptr) atomicAdd(ls.status + 4, 1u);   // [4] rings that waited for the proxy
       const unsigned long long t0 = globaltimer();
-      while (prev + 1 - a > (unsigned long long)ls.ring_k) {
+      while (prev + 1 - a > ls_k(ls)) {
         // (status [9] = this forward: a wait of it already gave up, one bound per forward; duok.cu x_give_up)
         const bool over = globaltimer() - t0 > ls.timeout_ns;
         const bool void_f = ls.status != nullptr &&
@@ -453,7 +480,8 @@ __device__ __forceinline__ void ls_message(const LsSend& ls, int T, unsigned lon
     }
     rs[1] = a;
   }
-  uint8_t* dd = ls.bell + 64 + (size_t)(prev % ls.ring_k) * 16;
+  if (ls_word(ls)) return;                                       // (word mode: the ring says it all)
+  uint8_t* dd = ls.bell + 64 + (size_t)(prev % ls_k(ls)) * 16;
   ls_st64(dd, (unsigned long long)(unsigned)(payload + 32) | ((unsigned long long)ls.src_off << 32));
   ls_st64(dd + 8, ls.dst_base);
 }
@@ -464,8 +492,8 @@ __device__ __forceinline__ void ls_ring(const LsSend& ls, int T, unsigned long l
   unsigned long long* rs = ls.ringst;
   const unsigned long long prev = rs[0];
   ls_message(ls, T, seq, prev);
-  __threadfence_system();                                        // the message and the descriptor before the ring
-  ls_st64(ls.bell, prev + 1);                                    // duo_bell.seq
+  if (!ls_word(ls)) __threadfence_system();                      // the message and the descriptor before the ring
+  ls_bell(ls, prev, (size_t)T * H * 2);
   rs[0] = prev + 1;
   if (stamp) {
     ls.stamps[3] = globaltimer();
@@ -815,7 +843,8 @@ __global__ void __launch_bounds__(RTHREADS, 3) band_finish_rows(const FusedArgs 
   }
   reinterpret_cast<uint4*>(a.out)[i] = o;
   if constexpr (LS) reinterpret_cast<uint4*>(ls.slot)[i] = o;
-  fence_sys();                                       // every thread: its values (CTA 0's closer: the message's rest too)
+  if (LS && ls_word(ls)) fence_dev();                // (word mode: device scope, for the NIC and the dependents alike)
+  else fence_sys();                                  // every thread: its values (CTA 0's closer: the message's rest too)
   if (trig > 1) finish_trigger();
   if (a.rstd != nullptr) {                           // the row's RMS statistic, band_finish_body's sums in its order
 #pragma unroll
@@ -838,11 +867,11 @@ __global__ void __launch_bounds__(RTHREADS, 3) band_finish_rows(const FusedArgs 
     const unsigned mine = 1u + (st_s == (int)ST_ADDED ? 0u : 0x100u);
     const unsigned now = atomicAdd(const_cast<unsigned*>(ticket), mine) + mine;
     if ((now & 0xFFu) == (unsigned)T) {              // the last row: the call is complete
-      fence_sys();                                   // the other CTAs' rows (fenced before their tickets) before the ring
+      if (!(LS && ls_word(ls))) fence_sys();         // the other CTAs' rows (fenced before their tickets) before the ring
       *ticket = 0u;
       if constexpr (LS) {
         if (lstamp) ls.stamps[12] = globaltimer();
-        ls_st64(ls.bell, prev + 1);                  // duo_bell.seq
+        ls_bell(ls, prev, (size_t)T * H * 2);
         ls.ringst[0] = prev + 1;
         st->pad[1] = lseq;
         if (lstamp) {
@@ -992,8 +1021,14 @@ __global__ void __launch_bounds__(FTHREADS, 4) band_finish_parts(const FusedArgs
   __syncthreads();
   if (trig > 1) finish_trigger();
   if (tid == CLOSER) {
-    fence_sys();                                     // this CTA's values (CTA 0's: the message's rest too), then its flag
-    ls_st64(ls.bell + 64 + (size_t)ls.ring_k * 16 + 8 * part, prev + 1);
+    if (ls_word(ls)) {                               // word mode: this CTA's values at device scope, then the ring's word
+      fence_dev();                                   // as its flag (the proxy posts when every part's holds it)
+      ls_st64(ls.bell + 64 + (size_t)ls_k(ls) * 16 + 8 * part,
+              ls_word_of(ls, prev, flow ? flow_at(FLOW_CH, parts / FPARTS) : (size_t)(parts / FPARTS) * H * 2));
+    } else {
+      fence_sys();                                   // this CTA's values (CTA 0's: the message's rest too), then its flag
+      ls_st64(ls.bell + 64 + (size_t)ls.ring_k * 16 + 8 * part, prev + 1);
+    }
     if (lstamp) {
       if (part == 0) ls.stamps[2] = known_s;
       atomicMax(&ls.stamps[3], globaltimer());       // ([3], [12]: the last part's flag)
@@ -1003,9 +1038,14 @@ __global__ void __launch_bounds__(FTHREADS, 4) band_finish_parts(const FusedArgs
     const unsigned mine = 1u + (st_s == (int)ST_ADDED ? 0u : 0x100u);
     const unsigned now = atomicAdd(const_cast<unsigned*>(ticket), mine) + mine;
     if ((now & 0xFFu) == (unsigned)parts) {          // the last one: the call is complete
-      fence_sys();
+      if (!ls_word(ls)) {
+        fence_sys();
+        ls_st64(ls.bell, prev + 1);                  // duo_bell.seq
+      } else {                                       // word mode: the flags were the ring; the slot's word for a proxy
+        ls_st64(ls.bell + 64 + (size_t)(prev % ls_k(ls)) * 16,                  // that fell behind (duolink.cc)
+                ls_word_of(ls, prev, flow ? flow_at(FLOW_CH, parts / FPARTS) : (size_t)(parts / FPARTS) * H * 2));
+      }
       *ticket = 0u;
-      ls_st64(ls.bell, prev + 1);                    // duo_bell.seq
       ls.ringst[0] = prev + 1;
       st->pad[1] = lseq;
       if (lstamp) ls.stamps[15] = lseq;
@@ -1178,7 +1218,7 @@ __global__ void __maxnreg__(48) band_finish_mean(const FusedArgs a, const LsSend
       fence_sys();                                   // ... and every CTA's, behind their tickets, before the ring
       *ticket = 0u;
       if (lstamp) ls.stamps[12] = globaltimer();
-      ls_st64(ls.bell, prev + 1);                    // duo_bell.seq
+      ls_bell(ls, prev, (size_t)T * H * 2);
       ls.ringst[0] = prev + 1;
       st->pad[1] = lseq;
       if (lstamp) {
@@ -1700,7 +1740,7 @@ __global__ void __launch_bounds__(RTHREADS, 3) band_finish_joint_rows(const Join
       fence_sys();                                   // the other CTAs' rows (fenced before their tickets) before the ring
       *ticket = 0u;
       if constexpr (LS) {
-        ls_st64(ls.bell, prev + 1);                  // duo_bell.seq
+        ls_bell(ls, prev, (size_t)T * H * 2);        // duo_bell.seq; word mode (K31_LS_WORD): the ring's word instead
         ls.ringst[0] = prev + 1;
       }
       for (int j = 0; j < ja.nb; j++) {              // the counters, as the batch's finishes one after another

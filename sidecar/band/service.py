@@ -61,6 +61,10 @@ class Mailbox:
         self.host.bandhost_repack.restype = ctypes.c_longlong
         self.host.bandhost_trace.argtypes = [V, V, V, V, ctypes.c_int, ctypes.c_int, U, ctypes.c_int, ctypes.c_longlong,
                                              ctypes.c_longlong, ctypes.c_longlong, V, V, U]
+        if hasattr(self.host, "bandhost_trace2"):                   # (round 19 item 1's unit: two hints a call)
+            L = ctypes.c_longlong
+            self.host.bandhost_trace2.argtypes = [V, V, V, V, V, ctypes.c_int, ctypes.c_int, U, ctypes.c_int, L, L, L, L,
+                                                  V, V, U]
 
     def get(self, off: int) -> int:
         return int(self.host.bandhost_get(self.addr, off))
@@ -105,13 +109,39 @@ class Mailbox:
                                         out.ctypes.data, res.ctypes.data if keep_rows else None, hint_seq0)
         return out, res, late
 
+    def trace2(self, calls: np.ndarray, rows: np.ndarray, early, hints, T: int, seq0: int, period_us: float,
+               early_lead_us: float, hint_lead_us: float, timeout_us: float = 5000.0, layers: int = 92,
+               hint_seq0: int = 1):
+        """trace() with two hints a call: early (int32 [n, 17] or None) early_lead_us before each call, then hints
+        ([n, 17] or None) hint_lead_us before it (hint sequences hint_seq0 + 2 i and + 2 i + 1). Returns (ns int64
+        [n, 11]: trace()'s nine words, then ns from the early hint and from the call's own hint to the send; number of
+        timeouts). Rows are not kept."""
+        n = calls.shape[0]
+        calls = np.ascontiguousarray(calls, dtype=np.uint8); rows = np.ascontiguousarray(rows, dtype=np.uint8)
+        out = np.zeros((n, 11), dtype=np.int64)
+        ptr = []
+        for h in (early, hints):
+            if h is None:
+                ptr.append((None, None))
+            else:
+                h = np.ascontiguousarray(h, dtype=np.int32)
+                assert h.shape == (n, 17)
+                ptr.append((h, h.ctypes.data))
+        late = self.host.bandhost_trace2(self.addr, calls.ctypes.data, rows.ctypes.data, ptr[0][1], ptr[1][1], n, T, seq0,
+                                         layers, int(period_us * 1000), int(early_lead_us * 1000),
+                                         int(hint_lead_us * 1000), int(timeout_us * 1000), out.ctypes.data, None,
+                                         hint_seq0)
+        return out, late
+
 
 class _RtxSvc(ctypes.Structure):
     _fields_ = [(n, ctypes.c_void_p) for n in ("seg", "store", "sbase", "xf", "aq", "ypart", "ctl", "landing")] + \
                [("idle_limit_ns", ctypes.c_ulonglong), ("wait_limit_ns", ctypes.c_ulonglong),
                 ("n_slots", ctypes.c_longlong), ("repack_after_ns", ctypes.c_ulonglong),
                 ("repack_idle_ns", ctypes.c_ulonglong), ("pipe", ctypes.c_ulonglong), ("ahead", ctypes.c_ulonglong),
-                ("hint_issuers", ctypes.c_ulonglong), ("hint_burst", ctypes.c_ulonglong)]
+                ("hint_issuers", ctypes.c_ulonglong), ("hint_burst", ctypes.c_ulonglong),
+                ("ahead_mode", ctypes.c_ulonglong), ("ahead_depth", ctypes.c_ulonglong), ("ahead_decay", ctypes.c_ulonglong),
+                ("fol", ctypes.c_void_p), ("foln", ctypes.c_void_p)]
 
 
 class Service:
@@ -135,6 +165,21 @@ class Service:
         # K31_BAND_AHEAD=N: between two layers' calls, up to N records that the next layer's last calls used are read into
         # the RTX's L2 (rtxband_svc.cu)
         self.ahead = int(os.environ.get("K31_BAND_AHEAD", "0") or 0)
+        # K31_BAND_AHEAD_MODE (round 24 item 4(a), rtxband_svc.cu / band_ahead.h): that list by score: 1 the layer's
+        # last K31_BAND_AHEAD_DEPTH (8) calls by recency (1024 x g^k, g = K31_BAND_AHEAD_DECAY / 1024, 614), 2 that and
+        # the followers of the last call's slots, learned by the RTX from its own calls; 0 (the default) today's list
+        self.ahead_mode = int(os.environ.get("K31_BAND_AHEAD_MODE", "0") or 0)
+        self.ahead_depth = int(os.environ.get("K31_BAND_AHEAD_DEPTH", "8") or 8)
+        self.ahead_decay = int(os.environ.get("K31_BAND_AHEAD_DECAY", "614") or 614)
+        n_slots = band.store.shape[0]
+        if self.ahead_mode not in (0, 1, 2) or (self.ahead_mode and self.ahead <= 0) or not 1 <= self.ahead_depth <= 8 \
+                or not 1 <= self.ahead_decay <= 1024 or (self.ahead_mode == 2 and n_slots >= 65535):
+            raise ValueError(f"K31_BAND_AHEAD_MODE={self.ahead_mode} (0, 1 or 2; 1 and 2 need K31_BAND_AHEAD > 0, now "
+                             f"{self.ahead}; mode 2 a store under 65,535 slots, now {n_slots}), K31_BAND_AHEAD_DEPTH="
+                             f"{self.ahead_depth} (1-8), K31_BAND_AHEAD_DECAY={self.ahead_decay} (1-1024)")
+        # mode 2's follower table: 8 words a store slot and a count, kept across launches (a repack clears its slot's)
+        self.fol = torch.zeros(n_slots * 8 if self.ahead_mode == 2 else 8, dtype=torch.int32, device=dev)
+        self.foln = torch.zeros(n_slots if self.ahead_mode == 2 else 1, dtype=torch.int32, device=dev)
         self.ctl = torch.zeros(self.sizes[0], dtype=torch.uint8, device=dev)
         self.landing = torch.zeros((landings, HI2_REC), dtype=torch.uint8, device=dev)
         dptr = ctypes.c_void_p()
@@ -145,7 +190,10 @@ class Service:
         self.params = _RtxSvc(self.seg_dev, band.store.data_ptr(), band.sbase.data_ptr(), self.xf.data_ptr(),
                               self.aq.data_ptr(), self.ypart.data_ptr(), self.ctl.data_ptr(),
                               self.landing.data_ptr(), 0, 0, band.store.shape[0], 15000, 1000000, int(self.pipe), self.ahead,
-                              0, 0)                      # (hint_issuers, hint_burst: the build's)
+                              0, 0,                      # (hint_issuers, hint_burst: the build's)
+                              self.ahead_mode, self.ahead_depth, self.ahead_decay,
+                              self.fol.data_ptr() if self.ahead_mode == 2 else None,
+                              self.foln.data_ptr() if self.ahead_mode == 2 else None)
         self.lib.rtxband_svc_launch.argtypes = [ctypes.POINTER(_RtxSvc), ctypes.c_int]
         self.lib.rtxband_svc_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_longlong]
         self.lib.rtxband_svc_pin.argtypes = [ctypes.c_void_p, ctypes.c_longlong]
@@ -182,6 +230,22 @@ class Service:
             self.mb.set(self.mb.OFF_STATE, 0)            # the GB300's finish must not wait for it
         assert r >= 0, f"the service kernel died: CUDA error {-r}"
         return bool(r)
+
+    def ahead_log(self):
+        """K31_BAND_AHEAD_MODE 1 / 2 (read with the kernel stopped): (lists made since the launch, the last 64 of them
+        oldest first as (layer, [slots])), from the control block."""
+        out = (ctypes.c_longlong * 4)()
+        self.lib.rtxband_svc_ahead_log(out)
+        o_n, o_l, keep, words = (int(v) for v in out)
+        raw = self.ctl.cpu().numpy()
+        n = int(raw[o_n:o_n + 4].view(np.int32)[0])
+        lst = raw[o_l:o_l + keep * words * 4].view(np.int32).reshape(keep, words)
+        return n, [(int(lst[i % keep][0]), [int(x) for x in lst[i % keep][2:2 + int(lst[i % keep][1])]])
+                   for i in range(max(0, n - keep), n)]
+
+    def ahead_table(self):
+        """K31_BAND_AHEAD_MODE 2's follower table (uint32 [n_slots][8] words, [n_slots] counts), copied to the host."""
+        return (self.fol.cpu().numpy().view(np.uint32).reshape(-1, 8).copy(), self.foln.cpu().numpy().view(np.uint32).copy())
 
     def stop(self, timeout_s: float = 5.0):
         """Ask the kernel to leave and wait for it."""

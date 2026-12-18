@@ -352,6 +352,14 @@ def _pprof():
     return pprof
 
 
+_LAND_LAPS = ("land/bank", "land/promo", "land/band", "land/wb")   # _tick_det's land lap by job kind (log line)
+# K31_RES_BAND_INDEX=1 (off by default: 1.9's search): K31_RES_DET's tick lands an acknowledged band entry through
+# band_key, with no search of the waiting and posted entries and no posting pass per entry (one pass after the tick's
+# landings), and the residency line splits its land lap by job kind. The same entries land at the same ticks; only the
+# host's work changes (round 19 item 9; docs/residency-plan.md; tests/test_tick_band_cpu.py)
+BAND_INDEX = os.environ.get("K31_RES_BAND_INDEX", "0") == "1"
+
+
 class Residency:
     def __init__(self, layers: dict, native_dir: str, promote: float, workers: int, dev, write_expert,
                  store: str = "", layout: dict = None, bank_promote: float = 0.0):
@@ -410,6 +418,7 @@ class Residency:
         self.band_slot = np.full((n, 896), -1, dtype=np.int64)
         self.band_map = self.band_cmd = None
         self.band_pending = {}                                              # seq -> (layer j, expert, slot)
+        self.band_key = {}           # (layer j, expert) -> the seq of its posted entry (K31_RES_BAND_INDEX's landings)
         self.band_wait = []          # [event, j, expert, slot]: posted once the GPU is past the tick that freed the slot
         self.n_bswap = self.n_bswap_ok = self.n_bswap_skip = 0
         self.band_coming = np.zeros((n, 896), dtype=bool)   # score-fed entries posted or waiting, not yet acked
@@ -839,6 +848,8 @@ class Residency:
             self._band_post_ready()
         if self.band_cmd is not None and self.band_pending:          # band entries the sidecar has acknowledged
             for seq, status in self.band_cmd.poll():
+                if BAND_INDEX:
+                    self._band_key_drop(seq)
                 self._band_ack(*self.band_pending.pop(seq), status, bupd, band_upd)
         wb_issue = []                                                # write-backs to start after bupd is applied
         for key in [k for k, (_, f) in self.bank_flight.items() if f.done()]:  # 0. landed bank refills
@@ -1429,7 +1440,7 @@ class Residency:
             self.land_ev.clear()                                     # all of their work, is joined by the next forward)
         self.ver = getattr(self, "ver", 0) + 1                       # (celane's order stash)
         if not hasattr(self, "sect"):
-            self.sect, self.sect_log = {}, {}
+            self.sect, self.sect_log = ({"land": 0.0} if BAND_INDEX else {}), {}   # (BAND_INDEX: "land" first, its sub-laps after)
         t = time.perf_counter()
         # K31_RES_PROMPT: this forward's prompt rows (counted alike on both stations); the decision at this tick reads the
         # previous forward's scores, so it is a prompt decision when that forward read a prompt chunk (K31_RES_PROMPT_NOW:
@@ -1487,6 +1498,7 @@ class Residency:
                 self.n_late[i] += 1
                 self.ticks_late[i] += S - self.plan_late.pop(k)
             landed[k[0]] += 1
+            tk = time.perf_counter() if BAND_INDEX else 0.0
             if k[0] == 0:
                 self._det_land_bank(k[1], k[2], bupd)
             elif k[0] == 1:
@@ -1495,6 +1507,11 @@ class Residency:
                 self._det_land_band(k[1], k[2], bupd, band_upd)
             else:
                 self._det_land_wb(k[1], k[2], bupd)
+            if BAND_INDEX:                                           # (the log line: the land lap by kind)
+                kn = _LAND_LAPS[k[0]]
+                self.sect[kn] = self.sect.get(kn, 0.0) + time.perf_counter() - tk
+        if BAND_INDEX and landed[2] and (self.band_wait or self.ring_copy):   # entries whose slots freed meanwhile:
+            self._band_post_ready()                                  # posted once here (a landing no longer posts them)
         if merged:
             ev = torch.cuda.Event()
             ev.record(gs)
@@ -1785,7 +1802,11 @@ class Residency:
 
     def _det_land_band(self, j: int, e: int, bupd: list, band_upd: list) -> None:
         """The band entry of expert e in layer j: posted (its unmap event waited for) and acknowledged (waited for),
-        then applied as _tick applies an acknowledgement."""
+        then applied as _tick applies an acknowledgement. (K31_RES_BAND_INDEX=1: _det_land_band_index; off, this is
+        1.9's own code, unchanged.)"""
+        if BAND_INDEX:
+            self._det_land_band_index(j, e, bupd, band_upd)
+            return
         t0 = time.time()
         seq = None
         while seq is None:
@@ -1817,6 +1838,61 @@ class Residency:
             time.sleep(20e-6)
         status = self.det_acks.pop(seq)
         self._band_ack(*self.band_pending.pop(seq), status, bupd, band_upd)
+
+    def _det_land_band_index(self, j: int, e: int, bupd: list, band_upd: list) -> None:
+        """K31_RES_BAND_INDEX=1: an entry K31_RES_DET_SOFT lands is posted and acknowledged already: its seq comes
+        from band_key, with no search of the waiting and posted entries and no posting pass (_tick_det posts once
+        after its landings); anything else takes _det_land_band's search and waits (_det_band_seq)."""
+        seq = self.__dict__.get("band_key", {}).get((int(j), int(e)))
+        v = self.band_pending.get(seq) if seq is not None else None
+        if v is None or int(v[0]) != int(j) or int(v[1]) != int(e) or seq not in self.det_acks:
+            seq = self._det_band_seq(j, e)
+            if seq is None:
+                return                                               # never posted (dropped), or given up on
+        status = self.det_acks.pop(seq)
+        self._band_key_drop(seq)
+        self._band_ack(*self.band_pending.pop(seq), status, bupd, band_upd)
+
+    def _band_key_drop(self, seq) -> None:
+        """K31_RES_BAND_INDEX: the entry seq leaves the index, if it is the one indexed for its expert."""
+        v = self.band_pending.get(seq)
+        bk = self.__dict__.get("band_key")
+        if v is not None and bk is not None and bk.get((int(v[0]), int(v[1]))) == seq:
+            del bk[(int(v[0]), int(v[1]))]
+
+    def _det_band_seq(self, j: int, e: int):
+        """_det_land_band's search: the entry's seq once it is posted (its unmap event waited for, the waiting entries
+        posted) and acknowledged (waited for); None when it was never posted (dropped) or not in 30 s."""
+        t0 = time.time()
+        seq = None
+        while seq is None:
+            for w in self.band_wait:
+                if int(w[1]) == j and int(w[2]) == e and w[0] is not None:
+                    w[0].synchronize()
+            if self.band_wait or self.ring_copy:
+                self._band_post_ready()
+            for sq, v in self.band_pending.items():
+                if v[0] == j and v[1] == e:
+                    seq = sq
+                    break
+            if seq is None:
+                if not any(int(w[1]) == j and int(w[2]) == e for w in self.band_wait) and \
+                        not any(int(c[1][1]) == j and int(c[1][2]) == e for c in self.ring_copy):
+                    return None                                      # never posted (dropped): nothing to apply
+                if time.time() - t0 > 30:
+                    _LOG(f"K31_RES_DET: band entry layer {self.st[j].idx} expert {e} not posted in 30 s: dropped")
+                    return None
+                time.sleep(20e-6)
+        while seq not in self.det_acks:
+            for sq, status in self.band_cmd.poll():
+                self.det_acks[sq] = status
+            if seq in self.det_acks:
+                break
+            if time.time() - t0 > 30:
+                _LOG(f"K31_RES_DET: band entry layer {self.st[j].idx} expert {e} not acknowledged in 30 s")
+                return None
+            time.sleep(20e-6)
+        return seq
 
     def _det_land_wb(self, j: int, slot: int, bupd: list) -> None:
         for i, (jj, v, sl, ev_w, wb) in enumerate(self.wb_flight):
@@ -2036,6 +2112,8 @@ class Residency:
     def _band_post(self, w, r: int) -> None:
         seq = self.band_cmd.post(self.st[w[1]].idx, w[2], w[3], rec=r + 1 if r >= 0 else 0)
         self.band_pending[seq] = (w[1], w[2], w[3], w[4] if len(w) > 4 else -1, r)
+        if BAND_INDEX:
+            self.__dict__.setdefault("band_key", {})[(int(w[1]), int(w[2]))] = seq   # (setdefault: objects tests build)
         if r >= 0:
             self.n_ring += 1
         elif self.rec_ring is not None:

@@ -285,3 +285,6 @@ template <typename T, typename U> inline T atomicMax(T *p, U v) { T o = *p; if (
 inline void __threadfence_system() {}
 inline void __threadfence() {}
 inline void st_sys(void *p, unsigned long long v) { *(unsigned long long *)p = v; }
+inline void ring_word(void *slot, unsigned long long r, unsigned long long len, unsigned long long off, bool) {
+  *(unsigned long long *)slot = ((r & 0xffull) << 56) | (((len >> 4) & 0xffffffull) << 32) | (off & 0xffffffffull);
+}

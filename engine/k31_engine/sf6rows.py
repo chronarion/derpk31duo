@@ -90,6 +90,32 @@ def attach(mod, coded13: torch.Tensor, coded2: torch.Tensor) -> None:
     mod._kernel_kwargs = dict(mod._kernel_kwargs, cumulative_local_expert_recv_stats=buf[:rows])
 
 
+GO_BIT = 16                     # control word 11: a call that waits for words (K31_MM_GO)
+
+
+def check_go(dg_root: str) -> None:
+    """The DeepGEMM header in use must be overlay/megamoe_k31_go's."""
+    path = os.path.join(dg_root, KERNEL_REL)
+    if "namespace k31go" not in open(path).read():
+        raise RuntimeError(f"K31_MM_GO=1 needs overlay/megamoe_k31_go's MegaMoE (k31.sh mounts it); {path} is another")
+
+
+def go_block(ctl: torch.Tensor, front: int, rows: int, staged: int, ctr: int, tag: int, shared: int, sms: int) -> torch.Tensor:
+    """A copy of a layer's control block for the calls whose MegaMoE waits for words instead of its predecessor's end (K31_MM_GO;
+    overlay/megamoe_k31_go, namespace k31go): the addresses of the routing front's word, the token rows', the stager's and the
+    forward counter in words 2-9; in word 11 GO_BIT, the words' tag (bits 8-15), the bank's first rows that hold staged experts
+    (16-23) and the stager's blocks (24-30). A word is a call's once it holds tag + 256 x the counter."""
+    if int(ctl[1]) or int(ctl[10]):
+        raise RuntimeError("K31_MM_GO: not with host rows")
+    if not (0 < tag < 256 and 0 <= shared < 256 and 0 <= sms < 128):
+        raise RuntimeError(f"K31_MM_GO: tag {tag}, {shared} staging rows, {sms} stager blocks")
+    out = ctl.clone()
+    out[:HDR].view(torch.int64)[1:5] = torch.tensor([front, rows, staged, ctr], dtype=torch.int64, device=ctl.device)
+    out[11] += GO_BIT | tag << 8 | shared << 16 | sms << 24
+    out[12:14] = 0
+    return out
+
+
 _TMP: dict = {}
 
 

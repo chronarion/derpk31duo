@@ -25,7 +25,14 @@ own beside the query's first norm and projection, joined before the first attent
 
 K31_DRAFT_CTX_EARLY=3: as 2, and the graph's replay does not wait for the projection: only that branch does, by a small kernel
 in the graph that spins on a flag the projection's end sets (csrc/ctxwait.cu). The query's path up to the first attention
-runs beside the projection's last third."""
+runs beside the projection's last third.
+
+K31_DRAFT_CTX_FORK=end (1.6, round 19 item 7, the deep dive's DD #3a; off: "head", as above): the projection forks at the
+target forward's end, when the step's sampling starts (sample_tokens), before the verify head is launched, instead of once
+the (half) head is launched. Its kernels then start beside the head's from the first, not behind them: at one conversation
+the drafter waited ~120 us after the sampler for the projection (the head 122 us and the sampler 40 on main; the projection
+79 + 32 us on the side stream, measured in LC3c). The same kernels on the same rows: the same bits. A runtime flag too
+(the flags' file: one engine measures both)."""
 import ctypes
 import os
 import sys
@@ -35,6 +42,7 @@ import torch.nn.functional as F
 
 MODE = int(os.environ.get("K31_DRAFT_CTX_EARLY", "0") or 0)
 ON = MODE > 0
+FORK = os.environ.get("K31_DRAFT_CTX_FORK", "head") or "head"      # "head" (as before) or "end" (at sample_tokens' start)
 KV8 = ON and os.environ.get("K31_DRAFT_KV8", "0") == "1"
 LIB = os.environ.get("K31_CTXWAIT_LIB", "/engine/band/libctxwait.so")
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
@@ -149,9 +157,17 @@ def fork(batch, aux) -> bool:
     _S["ev"], _S["rows"] = ev, rows
     _S["n"] += 1
     if _S["n"] in (1, 1000) or _S["n"] % 20000 == 0:
-        _LOG(f"K31_DRAFT_CTX_EARLY: the drafter's context projection beside the sampler ({_S['n']} steps, {rows} rows; "
+        _LOG(f"K31_DRAFT_CTX_EARLY: the drafter's context projection beside the "
+             f"{'head (K31_DRAFT_CTX_FORK=end)' if fork_at_end() else 'sampler'} ({_S['n']} steps, {rows} rows; "
              f"{_S['inline']} before the drafter's graph instead)")
     return True
+
+
+def fork_at_end() -> bool:
+    """K31_DRAFT_CTX_FORK: "end" forks the projection when the step's sampling starts, before the verify head (the runtime
+    flags' file may switch it in a running engine)."""
+    from . import flags
+    return flags.get("K31_DRAFT_CTX_FORK", FORK) == "end"
 
 
 def at_head() -> None:
@@ -261,6 +277,9 @@ def _install_runner(runner) -> None:
         _S["cur"] = None if st is None or not st.num_spec_tokens_to_schedule else \
             (st.input_batch, st.aux_hidden_states)
         _drop()                                     # (a step that drafted nothing left its fork)
+        if _S["cur"] is not None and fork_at_end():   # K31_DRAFT_CTX_FORK=end: before the verify head is launched
+            cur, _S["cur"] = _S["cur"], None
+            fork(*cur)
         try:
             return orig_tokens(self, *a, **kw)
         finally:

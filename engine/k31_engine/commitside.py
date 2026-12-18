@@ -59,6 +59,19 @@ def score(fn, *keep) -> None:
     _S["pre"] = (ev, keep)
 
 
+def _decode_graph(input_batch=None, cudagraph_mode=None, *a, **k) -> bool:
+    """prepare_attn's arguments: a decode step (every request at most the verify's rows) replayed from a full graph."""
+    mode = k.get("cudagraph_mode", cudagraph_mode)
+    ib = k.get("input_batch", input_batch)
+    if mode is None or ib is None or str(mode).rsplit(".", 1)[-1] != "FULL":
+        return False
+    q = getattr(ib, "max_query_len", None)
+    if q is None:
+        n = getattr(ib, "num_scheduled_tokens", None)
+        q = int(n.max()) if n is not None and len(n) else None
+    return q is not None and 0 < int(q) <= 8
+
+
 def patch(module) -> None:
     """module: vllm.v1.worker.gpu.model_states.mamba_hybrid."""
     cls = getattr(module, "MambaHybridModelState", None)
@@ -72,6 +85,8 @@ def patch(module) -> None:
         if isinstance(num_sampled, int) or getattr(self, "recoverssm", None) is None \
                 or torch.cuda.is_current_stream_capturing():
             join()
+            from . import commitsplit                    # (K31_COMMIT_SPLIT: and behind the last second part)
+            commitsplit.join2()
             return _orig(self, idx_mapping, num_sampled, num_computed_tokens)
         main = torch.cuda.current_stream()
         if _S["stream"] is None:
@@ -79,7 +94,12 @@ def patch(module) -> None:
         side = _S["stream"]
         side.wait_stream(main)
         with torch.cuda.stream(side):
-            out = _orig(self, idx_mapping, num_sampled, num_computed_tokens)
+            from . import commitsplit                    # (K31_COMMIT_SPLIT: behind the last second part; split or not)
+            commitsplit.decide(self)
+            try:
+                out = _orig(self, idx_mapping, num_sampled, num_computed_tokens)
+            finally:
+                commitsplit.done()                       # (the step's commits, every KDA group's, are done)
             ev = torch.cuda.Event()
             ev.record(side)
         _S["ev"] = ev
@@ -95,8 +115,11 @@ def patch(module) -> None:
         if f is None:
             continue
 
-        def joined(self, *a, _f=f, **k):
+        def joined(self, *a, _f=f, _n=name, **k):
             join()
+            from . import commitsplit                    # K31_COMMIT_SPLIT: a new request's state, a forward that is not a
+            if commitsplit.ON and (_n == "add_request" or (_n == "prepare_attn" and not _decode_graph(*a, **k))):
+                commitsplit.join2()                      # decode step's full graph: behind the second part too
             return _f(self, *a, **k)
         joined.__name__ = name
         setattr(cls, name, joined)

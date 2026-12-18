@@ -32,6 +32,10 @@ def _stop_all():
 HDR = struct.Struct("<QIIIIffiI8i64f")        # CpuJob2: tag, n_pick, n_rows, layer, flags, alpha, beta, e_min, pad,
 assert HDR.size == 328                          # slot[8], w[8][8]
 ERROR = 1
+ANYTIME = 128                                  # CPUJOB3_ANYTIME: the candidates in CAND[s], prefixes published
+CAND_HEAD = struct.Struct("<II8f6I")           # CpuCand3: n, cap, roww[8], pad[6]
+CAND_PICK = struct.Struct("<BBHif")            # CpuCandPick3: row, pad, expert, bank record, weight
+assert CAND_HEAD.size == 64 and CAND_PICK.size == 12
 
 
 def dequant_rows(xq: np.ndarray, xe: np.ndarray) -> torch.Tensor:
@@ -56,11 +60,17 @@ def pack_header(tag, n_pick, n_rows, layer, flags, alpha, beta, e_min, slots, w)
 
 
 class FakePool:
-    def __init__(self, seg, banks: dict, device="cpu", delay_s: float = 0.0):
-        """seg: latetier.Segment; banks: {layer: uint8 tensor [records, 9,289,728] (host)}."""
+    def __init__(self, seg, banks: dict, device="cpu", delay_s: float = 0.0, means: dict = None,
+                 rec_delay_s: float = 0.0):
+        """seg: latetier.Segment; banks: {layer: uint8 tensor [records, 9,289,728] (host)}; means (anytime jobs):
+        {layer: bf16 [experts, 3584]}, each prefix less its share of them; rec_delay_s: a pause before each prefix."""
         self.seg, self.lo, self.banks = seg, seg.lo, banks
         self.device = device
         self.delay_s = delay_s
+        self.means = means or {}
+        self.rec_delay_s = rec_delay_s
+        self.published = []                  # anytime jobs: (seq, k) of every prefix published, in order
+        self.orders = {}                     # anytime jobs: seq -> the experts in the order computed
         self.drop, self.refuse = set(), set()
         self.cache = {}
         self.served = []                     # (seq, status) in the order published
@@ -122,6 +132,71 @@ class FakePool:
         rows = late.pool_reference(experts, xd, wt, flags, alpha, beta)
         return 0, rows.float().cpu().numpy()
 
+    def _taken(self, s: int, seq: int) -> bool:
+        return (self.seg.get(self.seg.taken_off(s)) >> 8) == seq
+
+    def _any_job(self, s: int, seq: int, hdr) -> int:
+        """An anytime job (cpustage_seg2.h): the candidates merged by expert, ordered by value (the sum over rows of
+        roww x w^2 in float32, ties to the lower expert), at most `cap` of them computed one after another; after record
+        k the prefix bf16(S_k - M_k) and then the progress word (release); the taken word stops the job (a record done
+        after it is not published). The pool's own arithmetic is cpustage.cpp's; this one is float64 per record, summed
+        in float32 in order."""
+        tag, n_pick, n_rows, layer, flags, alpha, beta, e_min = hdr[:8]
+        co = self.seg.cand_off(s)
+        head = CAND_HEAD.unpack_from(self.seg.buf, co)
+        n, cap, roww = head[0], head[1], [np.float32(v) for v in head[2:10]]
+        bank = self.banks.get(layer)
+        T = n_rows
+        if not (1 <= n <= 128 and 1 <= cap <= 4 and 1 <= T <= 8 and T == (tag & 0xFF) and
+                (layer & 0xFF) == ((tag >> 8) & 0xFF) and bank is not None and alpha > 0 and beta >= 0):
+            return ERROR
+        if not all(np.isfinite(roww[t]) for t in range(T)):           # (the pool's refusals: cpustage.cpp)
+            return ERROR
+        mean = self.means.get(layer)
+        ex, seen = {}, set()
+        for i in range(n):
+            row, _pad, e, slot, w = CAND_PICK.unpack_from(self.seg.buf, co + 64 + 12 * i)
+            if row >= T or not 0 <= slot < bank.shape[0] or not np.isfinite(w) or (row, e) in seen or \
+                    (e in ex and ex[e]["slot"] != slot) or (mean is not None and e >= mean.shape[0]):
+                return ERROR                     # (an expert twice in a row, two bank records, past the mean table)
+            seen.add((row, e))
+            d = ex.setdefault(e, {"slot": slot, "w": [np.float32(0.0)] * 8})
+            d["w"][row] = np.float32(w)
+        for d in ex.values():
+            v = np.float32(0.0)
+            for t in range(T):
+                v = np.float32(v + np.float32(roww[t] * np.float32(d["w"][t] * d["w"][t])))
+            d["v"] = v
+        order = sorted(ex.items(), key=lambda kv: (-float(kv[1]["v"]), kv[0]))[:cap]
+        self.orders[seq] = [e for e, _ in order]
+        xo = self.seg.x_off(s)
+        xq = self.seg.u8[xo:xo + T * late.H].copy().reshape(T, late.H)
+        xe = self.seg.u8[xo + late.MAXT * late.H:xo + late.MAXT * late.H + T * (late.H // 32)].copy()
+        xd = dequant_rows(xq, xe).to(self.device)
+        S = np.zeros((T, late.H), dtype=np.float32)
+        M = np.zeros((T, late.H), dtype=np.float32)
+        mean = self.means.get(layer)
+        for k, (e, d) in enumerate(order, 1):
+            if self._taken(s, seq):
+                break
+            wt = torch.tensor([[float(d["w"][t]) for t in range(T)]], dtype=torch.float32).to(self.device)
+            y = late.pool_reference([self._experts(layer, d["slot"])], xd, wt, flags, alpha, beta)
+            S = (S + y.float().cpu().numpy()).astype(np.float32)
+            if mean is not None:
+                me = mean[e].float().numpy()
+                for t in range(T):
+                    if d["w"][t] != 0:
+                        M[t] = (M[t] + (np.float32(d["w"][t]) * me).astype(np.float32)).astype(np.float32)
+            R = torch.from_numpy(S - M).bfloat16()
+            if self.rec_delay_s:
+                time.sleep(self.rec_delay_s)
+            if self._taken(s, seq):
+                break
+            self.seg.prefix(s, k, T)[:] = R.view(torch.int16).numpy()
+            self.seg.set(self.seg.prog_off(s), (seq << 8) | ((1 if k == len(order) else 0) << 7) | k)
+            self.published.append((seq, k))
+        return 0
+
     def _run(self) -> None:
         NS = self.lo["nslot"]
         try:
@@ -141,6 +216,13 @@ class FakePool:
                 hdr = HDR.unpack_from(self.seg.buf, self.seg.job_off(s))
                 if hdr[0] >> 16 != seq:                    # overwritten by a newer job
                     self.stale += 1
+                    continue
+                if hdr[4] & ANYTIME:                       # prefixes, published as they are done
+                    status = self._any_job(s, seq, hdr)
+                    done = self.seg.done_off(s)
+                    self.seg.set(done + 8, status)
+                    self.seg.set(done, hdr[0])
+                    self.served.append((seq, status))
                     continue
                 if self.cuda_stream is not None:
                     with torch.cuda.stream(self.cuda_stream):

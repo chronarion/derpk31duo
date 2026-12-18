@@ -32,6 +32,13 @@ the GB300 build); the pool is tests/late_fakepool.py (a Python thread, float64 a
      "GB300" posted == the pool's single-thread kernel on the same records and rows (cpupool run_single), bit for bit;
      the landing that reads them == the device-row landing; six jobs through the ring; a job the pool holds back
      times out and adds nothing, and the ring goes on
+  E2 the same experts as hi2-k2 records (packed block scales), read in place and unpacked first (K31_POOL_K2): the
+     rows of posted jobs bit-equal to the hi2-k1 kernel's, the landings equal
+  F  anytime jobs (cpustage_seg2.h) posted from the host to the real pool and to the stand-in: the same order; the
+     real pool's prefixes bit-equal to run_single on the same first k records (no mean table) and within the
+     stand-in's float64 tolerance (with and without a mean table); the same prefixes published for the same taken
+     points (none, after record 1, inside record 2, before record 1); progress and taken words 0 and next_seq() 1 on a
+     new pool and after reset_ring
 """
 import contextlib
 import os
@@ -139,6 +146,61 @@ check("A1 plan == plan_reference on 400 calls (unitk rows, strict and ALLROWS); 
       not bad and not bad_allrows, f"(bad trials {bad[:8]}, ALLROWS violations {bad_allrows[:8]}; late picks in the "
       f"strict trials {n_late[0]}, in the ALLROWS trials {n_late[1]}: different calls)")
 
+# A1b (K31_LATE_ROWW): the plan with row weights == plan_reference with them; all-ones weights == none
+bad_w, moved = [], 0
+for trial in range(240):
+    g = torch.Generator().manual_seed(1000 + trial)
+    T = 1 + trial % 8
+    row, bank, band = rand_maps(g, int(torch.randint(0, 300, (1,), generator=g)), int(torch.randint(50, 500, (1,), generator=g)),
+                                int(torch.randint(0, 100, (1,), generator=g)) if trial % 3 == 0 else 0)
+    pool = int(torch.randint(16, late.E, (1,), generator=g))
+    ids = torch.stack([torch.randperm(pool, generator=g)[:16] for _ in range(T)]).to(torch.int32)
+    w = (torch.randint(1, 7, (T, 16), generator=g).float() / 8)
+    rows, _ = tl_.unitk_rows(ids, w, row, bank, trial % 5, 0, trial % 2 == 1)
+    D = 1 + trial % 4
+    bm = band if trial % 3 == 0 else None
+    acc = torch.sort(torch.rand(7, generator=g), descending=True).values
+    roww = torch.cat([torch.ones(1), acc]).float() if trial % 4 else torch.ones(8)
+    outs = []
+    for rw in (roww, None):
+        lslot = torch.full((8,), 7, dtype=torch.int32)
+        lw = torch.full((8, 8), 9.0)
+        lmask = torch.full((8, 16), 7, dtype=torch.int32)
+        cnt = torch.zeros(1, dtype=torch.int64)
+        late.plan(ids, w, row, bank, rows, 0, 16, D, lslot, lw, lmask, cnt, band_map=bm, pdl=False, roww=rw)
+        r = late.plan_reference(ids, w, row, bank, rows, 0, 16, D, band_map=bm, roww=rw)
+        if not (torch.equal(lslot, r[0]) and torch.equal(lw, r[1]) and torch.equal(lmask[:T], r[2]) and int(cnt) == r[3]):
+            bad_w.append(trial)
+        outs.append((lslot.clone(), lmask[:T].clone()))
+    if trial % 4 == 0 and not (torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])):
+        bad_w.append(-trial - 1)                                      # all-ones weights must plan as none
+    moved += int(trial % 4 != 0 and not torch.equal(outs[0][0], outs[1][0]))
+check("A1b K31_LATE_ROWW: plan == plan_reference with row weights on 240 calls; all-ones weights plan as none; the "
+      "weights move some calls' experts", not bad_w and moved > 0, f"(bad {bad_w[:8]}; calls whose experts moved {moved})")
+for spec, want in (("", []), ("1,0.7,0.45", [1.0, 0.7, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45])):
+    got = latetier._roww(spec)
+    check(f"A1c _roww({spec!r})", got == want, f"{got}")
+try:
+    latetier._roww("1,1.5")
+    check("A1c _roww refuses a weight over 1", False)
+except RuntimeError:
+    check("A1c _roww refuses a weight over 1", True)
+_t0 = latetier.TIER[0]
+latetier.TIER[0] = type("T", (), {"cfg": {3: (2, 0, 16, 50.0), 4: (2, 0, 16, 105.0)}})()
+_r0 = latetier.ROWW
+latetier.ROWW = []
+d_none = latetier.digest()
+latetier.ROWW = latetier._roww("1,0.7,0.45")
+d_w = latetier.digest()
+latetier.ROWW, latetier.TIER[0] = _r0, _t0
+import hashlib  # noqa: E402
+import json  # noqa: E402
+_cfg = {3: (2, 0, 16, 50.0), 4: (2, 0, 16, 105.0)}
+d_old = int.from_bytes(hashlib.sha256(json.dumps({"cfg": sorted((int(k), [int(c[0]), int(c[1]), int(c[2])])
+                                                                 for k, c in _cfg.items())}, sort_keys=True).encode()).digest()[:8], "little")
+check("A1c the digest covers the row weights (the stations must agree on them); unset: the same digest as before",
+      d_none != d_w and d_none == d_old, f"(unset {d_none:016x}, before {d_old:016x}, weighted {d_w:016x})")
+
 g = torch.Generator().manual_seed(11)
 table = (torch.randn(late.E, late.H, generator=g) * 0.05).bfloat16()
 worst = 0.0
@@ -217,9 +279,11 @@ cneg = lib.host_coef([3584.0, -3584.0, 3584.0, 3584.0], True, 1e-6)       # v = 
 okB3 &= bool(np.isfinite(cneg).all()) and cneg[0] == 1 and 500 < cneg[2] < 2000     # true ra = rsqrt(eps) = 1e3
 check("B3 landing coefficients against float64", okB3 and worst < 1e-6, f"(worst rel {worst:.1e})")
 
-seg_consts = dict(bytes=655360, door=128, state=256, done=512, job=4096, job_bytes=512, x=8192, x_stride=32768,
+seg_consts = dict(bytes=1638400, door=128, state=256, done=512, job=4096, job_bytes=512, x=8192, x_stride=32768,
                   res=139264, res_bytes=114688, nslot=4, pmax=8, maxt=8, h=3584, kb=112, magic=0x3253555043313343,
-                  job_size=328, off_slot=40, off_w=72, state_bytes=128, threads=512)
+                  job_size=328, off_slot=40, off_w=72, state_bytes=128, threads=512,
+                  taken=655360, cand=659456, cand_bytes=2048, prefix=671744, prefix_bytes=57344, prog_off=16, capmax=4,
+                  cmax=128, cand_size=1600, lh=8)
 g = torch.Generator().manual_seed(23)
 U = torch.randn(64, late.H, generator=g, dtype=torch.float64) * 0.02
 gw = torch.rand(late.H, generator=g, dtype=torch.float64) + 0.25
@@ -584,6 +648,291 @@ cp.stop()
 check("E  the real pool between the emulated kernels: rows bit-equal to its single-thread kernel, landings equal, a "
       "held job times out", okE, f"(pool: done {st_pool['done']}, stale {st_pool['stale']}, abandoned "
       f"{st_pool['abandoned']}, mean job {st_pool['mean_job_us']:.0f} us on one thread; {'; '.join(notes)})")
+
+# ---------------------------------------------------------------------------------------------------------- E2
+# The same through hi2-k2 records (packed block scales), read in place and unpacked first: the rows of a job the
+# emulated send posts are those of the hi2-k1 kernel on the same experts, bit for bit.
+k1E, k2E = tl_.synth_records_both(4, 61)
+cpk = cpupool.CpuPool(os.environ.get("K31_POOL_LIB", "engine/band/libcpustage.so"), threads=1, core0=core)   # hi2-k1
+jobsE = []
+g = torch.Generator().manual_seed(62)
+for j in range(4):
+    Tj = (5, 1, 8, 3)[j]
+    xj = (torch.randn(Tj, late.H, generator=g) * 0.5).bfloat16()
+    slots = [(j + q) % 4 for q in range(1 + j % 3)]
+    lwj = torch.zeros(8, 8)
+    for q in range(len(slots)):
+        lwj[q, torch.randperm(Tj, generator=g)[:max(1, Tj // 2)]] = 0.05 + 0.1 * torch.rand(1, generator=g)
+    want = cpk.run_single([k1E[s_].numpy() for s_ in slots], xj.float().numpy(), lwj[:len(slots), :Tj].numpy())
+    jobsE.append((Tj, xj, slots, lwj, want))
+okE2, noteE2 = True, []
+uE = (torch.randn(8, late.H, generator=g) * 0.7).bfloat16()
+for mode in cpupool.K2_MODES:
+    cp2 = cpupool.CpuPool(os.environ.get("K31_POOL_LIB", "engine/band/libcpustage.so"), threads=1, core0=core,
+                          fmt=cpupool.K2, k2_mode=mode)
+    cp2.set_layer(LE, k2E.numpy())
+    cp2.start(None)
+    seg2 = latetier.Segment.attach(lib, cp2, dev=cp2.addr)
+    st2 = torch.zeros(16, dtype=torch.int64)
+    st2[0] = cp2.next_seq() - 1
+    for Tj, xj, slots, lwj, want in jobsE:
+        lsj = torch.tensor(slots + [-1] * (8 - len(slots)), dtype=torch.int32)
+        lib.send(seg2.dev, st2, lsj, lwj, xj, Tj, LE, stream=NS)
+        tagj = int(st2[1])
+        sl = (tagj >> 16) % 4
+        if not seg2.wait(seg2.done_off(sl), tagj, 60.0):
+            okE2 = False
+            noteE2.append(f"{mode}: a job was not served")
+            break
+        got = seg2.rows(sl, Tj).copy()
+        okE2 &= bool(np.array_equal(got.view(np.uint32), want.view(np.uint32)))
+        xa, ca = torch.zeros(8, late.H, dtype=torch.bfloat16), torch.zeros(8, 4)
+        xb, cbb = torch.zeros(8, late.H, dtype=torch.bfloat16), torch.zeros(8, 4)
+        lib.land(seg2.dev, st2, uE[:Tj], None, None, gwt, xa, ca, Tj, EPS, LE, 30e6, stream=NS)
+        lib.land(None, None, uE[:Tj], torch.from_numpy(want), None, gwt, xb, cbb, Tj, EPS, LE, 0.0, stream=NS)
+        okE2 &= torch.equal(xa, xb) and torch.equal(ca, cbb)
+    cp2.stop()
+check("E2 the real pool on hi2-k2 records (scales read in place, and unpacked first): the rows of posted jobs "
+      "bit-equal to the hi2-k1 kernel on the same experts, the landings equal", okE2, f"({'; '.join(noteE2)})")
+
+# ---------------------------------------------------------------------------------------------------------- F
+# Anytime jobs (cpustage_seg2.h): the same job (candidates, header and rows written from the host) to the real pool
+# and to the stand-in (late_fakepool's _any_job). The order: the same experts in the same order; the prefixes: the real
+# pool's bit for bit against cpupool run_single on the same first k records (no mean table), and against the stand-in
+# within its float64 tolerance (with and without the layer's mean table, set while the pool runs); the taken word:
+# the same prefixes published for the same taken points (none, after record 1, inside record 2, before record 1).
+cpF = cpupool.CpuPool(os.environ.get("K31_POOL_LIB", "engine/band/libcpustage.so"), threads=1, core0=core)
+okF, notesF = True, []
+if not cpF.any:
+    check("F  anytime jobs: the real pool against run_single and the stand-in", False, "(no anytime jobs in the library)")
+else:
+    bankF_t = tl_.synth_records(4, 81)
+    bankF = bankF_t.numpy()
+    LF = 15
+
+    def ring_fresh():                                             # the taker's assumptions about a fresh ring
+        return cpF.next_seq() == 1 and all(cpF.prog(s_) == (0, 0, False) and cpF.word(cpupool.OFF_TAKEN + 128 * s_) == 0
+                                           for s_ in range(4))
+    if not ring_fresh():
+        okF = False
+        notesF.append("a new pool's progress / taken words are not 0 or its first sequence number is not 1")
+    cpF.set_layer(LF, bankF)
+    cpF.set_layer(LF + 1, bankF)
+    cpF.start(None)
+    g = torch.Generator().manual_seed(82)
+    meanF = (torch.randn(64, late.H, generator=g) * 0.01).bfloat16()
+    cpF.set_mean(LF + 1, meanF)                                    # while the pool runs, as the late tier's bind
+    segF = latetier.Segment(lib)
+    fpF = fp.FakePool(segF, {LF: bankF_t, LF + 1: bankF_t}, means={LF + 1: meanF}, rec_delay_s=0.25)
+    fpF.start()
+
+    def slot_of(e):                                                 # one expert, one bank record
+        return e % 4
+
+    def merged(picks):
+        ex = {}
+        for r, e, w in picks:
+            ex.setdefault(e, np.zeros(8, dtype=np.float32))[r] = np.float32(w)
+        return ex
+
+    def copy_job(seq):                                             # the real pool's slot bytes into the stand-in's
+        s = seq % 4
+        for off, nb in ((segF.job_off(s), lo["job_bytes"]), (segF.x_off(s), lo["x_stride"]),
+                        (segF.cand_off(s), lo["cand_bytes"])):
+            segF.u8[off:off + nb] = cpF.u8[off:off + nb]
+
+    def real_k(seq):
+        sq, k, _fin = cpF.prog(seq % 4)
+        return k if sq == seq else 0
+
+    def fake_k(seq):
+        return max([k for sq, k in fpF.published if sq == seq], default=0)
+
+    def wait_until(cond, timeout_s=120.0):
+        t0 = time.time()
+        while not cond():
+            if time.time() - t0 > timeout_s:
+                return False
+            time.sleep(0.0005)
+        return True
+
+    jobsF = [                                                       # (T, picks (row, expert, w), cap, roww)
+        (5, [(0, 12, 0.30), (0, 3, 0.11), (1, 3, 0.25), (2, 40, 0.07), (3, 12, 0.05), (4, 27, 0.33), (4, 40, 0.02)],
+         4, None),
+        (8, [(t, (5 * t + 1) % 13, 0.05 + 0.03 * t) for t in range(8)] + [(t, 50 + t % 3, 0.2) for t in range(0, 8, 2)],
+         3, [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3]),
+        (1, [(0, 17, 0.4)], 1, None),
+        (3, [(0, 21, 0.25), (1, 9, 0.25), (2, 33, 0.25)], 2, None),   # equal values: the lower ids
+    ]
+    seqF, nserved, worst, bitbad, orderbad, kbad = 0, 0, 0.0, 0, [], []
+    for layer in (LF, LF + 1):
+        for j, (T, picks, cap, roww) in enumerate(jobsF):
+            xj = (torch.randn(T, late.H, generator=g) * 0.5).bfloat16()
+            seqF += 1
+            s = seqF % 4
+            tagF = cpF.post_any(seqF, layer, xj.float().numpy(), [(r, e, slot_of(e), w) for r, e, w in picks], cap, roww)
+            if cpF.wait(tagF, 120.0) != 0:
+                okF = False
+                notesF.append(f"job {seqF} not served by the pool")
+                continue
+            copy_job(seqF)
+            segF.set(lo["door"], tagF)
+            nserved += 1
+            if not fpF.wait_served(nserved, 600.0):
+                okF = False
+                notesF.append(f"job {seqF} not served by the stand-in {fpF.errors}")
+                continue
+            sq, order = cpF.any_order(s)
+            if sq != seqF or order != fpF.orders.get(seqF):
+                orderbad.append((seqF, order, fpF.orders.get(seqF)))
+            K = len(order)
+            if real_k(seqF) != K or fake_k(seqF) != K:
+                kbad.append((seqF, real_k(seqF), fake_k(seqF), K))
+            ex = merged(picks)
+            for k in range(1, K + 1):
+                got = cpF.prefix(s, k, T).copy()
+                if layer == LF:                                  # before the mean: bit for bit the classic job's rows
+                    out = cpF.run_single([bankF[slot_of(e)] for e in order[:k]], xj.float().numpy(),
+                                         np.stack([ex[e][:T] for e in order[:k]]))
+                    bitbad += int((got != torch.from_numpy(out).bfloat16().view(torch.int16).numpy()).sum())
+                a = torch.from_numpy(got).view(torch.bfloat16).float()
+                b = torch.from_numpy(segF.prefix(s, k, T).copy()).view(torch.bfloat16).float()
+                worst = max(worst, rel(a, b))
+    # the taken points: none, after record 1, inside record 2, before record 1 -> the same prefixes published
+    T, picks, cap, roww = jobsF[0]
+    for point, want_k in (("after1", 1), ("inside2", 1), ("before1", 0), ("none", 4)):
+        xj = (torch.randn(T, late.H, generator=g) * 0.5).bfloat16()
+        seqF += 1
+        s = seqF % 4
+        if point == "after1":
+            cpF.any_pause(1, 1)
+        elif point == "inside2":
+            cpF.any_pause(2, 2)
+        elif point == "before1":
+            cpF.hold(True)
+            time.sleep(0.002)
+        tagF = cpF.post_any(seqF, LF + 1, xj.float().numpy(), [(r, e, slot_of(e), w) for r, e, w in picks], cap, roww)
+        if point == "before1":
+            cpF.take(seqF, 0)
+            cpF.hold(False)
+        elif point in ("after1", "inside2"):
+            paused = wait_until(lambda: cpF.any_paused() == (17 if point == "after1" else 34), 120.0)
+            cpF.take(seqF, 1)
+            cpF.any_pause(0)
+            if not paused:
+                notesF.append(f"{point}: the pool did not pause")
+                okF = False
+        st_r = cpF.wait(tagF, 120.0)
+        copy_job(seqF)
+        if point == "before1":
+            segF.set(segF.taken_off(s), (seqF << 8) | 0)
+        segF.set(lo["door"], tagF)
+        if point in ("after1", "inside2"):
+            wait_until(lambda: fake_k(seqF) >= 1, 600.0)
+            segF.set(segF.taken_off(s), (seqF << 8) | 1)
+        nserved += 1
+        ok_s = fpF.wait_served(nserved, 600.0)
+        kr, kf = real_k(seqF), fake_k(seqF)
+        if not (st_r == 0 and ok_s and kr == want_k and kf == want_k):
+            kbad.append((point, st_r, ok_s, kr, kf, want_k))
+        for k in range(1, min(kr, kf) + 1):
+            a = torch.from_numpy(cpF.prefix(s, k, T).copy()).view(torch.bfloat16).float()
+            b = torch.from_numpy(segF.prefix(s, k, T).copy()).view(torch.bfloat16).float()
+            worst = max(worst, rel(a, b))
+    stF = cpF.stats()
+    cpF.reset_ring()                                              # as the bind's self-check leaves the ring
+    if not ring_fresh():
+        okF = False
+        notesF.append("after reset_ring: progress / taken words not 0, or next_seq() != 1")
+    fpF.stop()
+    cpF.stop()
+    okF &= not orderbad and not kbad and bitbad == 0 and worst < 1e-2 and not fpF.errors
+    if orderbad:
+        notesF.append(f"orders differ {orderbad[:3]}")
+    if kbad:
+        notesF.append(f"prefix counts differ {kbad[:4]}")
+    check("F  anytime jobs: the real pool's order == the stand-in's, its prefixes bit-equal to run_single's first k "
+          "records (no mean) and within float64 tolerance of the stand-in's (with and without a mean), the same "
+          "prefixes published for the same taken points", okF,
+          f"(prefix elements differing from run_single {bitbad}; worst rel vs the stand-in {worst:.1e} (< 1e-2); pool: "
+          f"jobs {stF['any_jobs']}, prefixes {stF['any_records']}, taken {stF['any_taken']}, cut {stF['any_cut']}, "
+          f"first prefix {stF['any_first_us']:.0f} us, {stF['any_record_us']:.0f} us a record on one thread"
+          f"{'; ' + '; '.join(notesF) if notesF else ''})")
+
+# ---------------------------------------------------------------------------------------------------------- G
+# Anytime jobs end to end on the GB300 side's kernels (emulated) with the real pool between them: late_post writes the
+# candidates of a call (three bank experts in five rows, the rest staged on time) and rings the door; the pool merges,
+# orders and publishes prefixes with the layer's mean table subtracted; late_takep copies the last prefix and writes the
+# taken word. Each prefix against the pool's single-thread kernel on the first k records less the mean share, bit for
+# bit (the bind's anytime self-check, latetier._selfcheck_any, on the CPU).
+cpG = cpupool.CpuPool(os.environ.get("K31_POOL_LIB", "engine/band/libcpustage.so"), threads=1, core0=core)
+okG, notesG = bool(cpG.any), []
+if okG:
+    bankG = tl_.synth_records(3, 91).numpy()
+    LG, NE, TG = 17, 64, 5
+    cpG.set_layer(LG, bankG)
+    meanG = (torch.randn(NE, late.H, generator=torch.Generator().manual_seed(92)) * 0.02).bfloat16()
+    cpG.set_mean(LG, meanG)
+    cpG.start(None)
+    segG = latetier.Segment.attach(lib, cpG, dev=cpG.addr)
+    stG = torch.zeros(16, dtype=torch.int64)
+    stG[0] = cpG.next_seq() - 1
+    e0, e1, e2 = 5, 9, 14                                        # the bank experts (records 0, 1, 2), nothing resident
+    bank_map = torch.full((NE,), -1, dtype=torch.int32)
+    bank_map[e0], bank_map[e1], bank_map[e2] = 0, 1, 2
+    row_map = torch.full((NE,), -1, dtype=torch.int32)
+    w_of = {e0: {0: 0.31, 3: 0.12}, e1: {1: 0.22, 2: 0.05, 4: 0.40}, e2: {0: 0.02}}
+    others = [e for e in range(20, 36)]
+    ids = torch.zeros((TG, 16), dtype=torch.int32)
+    wts = torch.zeros((TG, 16), dtype=torch.float32)
+    rows = torch.zeros((TG, 16), dtype=torch.int32)              # staged on time: never a candidate
+    for t in range(TG):
+        k = 0
+        for e, ws in w_of.items():
+            if t in ws:
+                ids[t, k], wts[t, k], rows[t, k] = e, ws[t], -1
+                k += 1
+        for e in others[:16 - k]:
+            ids[t, k], wts[t, k] = e, 0.01
+            k += 1
+    xG = (torch.randn(TG, late.H, generator=torch.Generator().manual_seed(93)) * 0.5).bfloat16()
+    lib.post(segG.dev, stG, ids, wts, rows, row_map, bank_map, None, None, xG, TG, LG, 3, 0, 16, stream=NS)
+    tagG = int(stG[1])
+    seqG = tagG >> 16
+    slG = seqG % 4
+    okG = tagG != 0 and segG.wait(segG.prog_off(slG), (seqG << 8) | 0x80 | 3, 60.0)
+    if not okG:
+        notesG.append(f"no final prefix of 3 (progress {segG.get(segG.prog_off(slG)):#x})")
+    else:
+        order = [e1, e0, e2]                                    # by value: 0.2109, 0.1105, 0.0004
+        M = np.zeros((TG, late.H), dtype=np.float32)
+        mf = meanG.float().numpy()
+        bad = []
+        for k in range(1, 4):
+            wk = np.array([[w_of[e].get(t, 0.0) for t in range(TG)] for e in order[:k]], dtype=np.float32)
+            S = cpG.run_single([bankG[int(bank_map[e])] for e in order[:k]], xG.float().numpy(), wk)
+            for t in range(TG):
+                wv = w_of[order[k - 1]].get(t, 0.0)
+                if wv != 0.0:
+                    M[t] = (M[t] + (np.float32(wv) * mf[order[k - 1]]).astype(np.float32)).astype(np.float32)
+            want = torch.from_numpy((S - M).astype(np.float32)).bfloat16().view(torch.int16).numpy()
+            if not np.array_equal(segG.prefix(slG, k, TG), want):
+                bad.append(k)
+        vG = torch.full((8, late.H), 3.0).bfloat16()
+        lib.takep(segG.dev, stG, vG, TG, LG, stream=NS)
+        took = np.array_equal(vG[:TG].view(torch.int16).numpy(), segG.prefix(slG, 3, TG))
+        taken = segG.get(segG.taken_off(slG)) == (seqG << 8) | 3
+        okG = not bad and took and taken and int(stG[4]) == 1
+        if bad:
+            notesG.append(f"prefixes {bad} differ")
+        if not (took and taken):
+            notesG.append(f"the take copied {took}, the taken word {taken}")
+    cpG.stop()
+else:
+    notesG.append("no anytime jobs in the library")
+check("G  anytime jobs end to end on the emulated post and take with the real pool: three candidates merged and ordered, "
+      "each prefix bit-equal to run_single's first k records less the mean share, the take's copy and taken word", okG,
+      f"({'; '.join(notesG)})" if notesG else "")
 
 print("LATE CPU TEST " + ("PASS" if not fails else f"FAIL ({len(fails)}: {fails})"), flush=True)
 sys.exit(0 if not fails else 1)

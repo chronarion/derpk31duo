@@ -97,6 +97,12 @@ KDA_ROWS = int(os.environ.get("K31_LS_KDA_ROWS", "24") or 24)   # most rows of t
 KDA_SLOTS = 4                          # a layer's slot is its index % 4: free again two KDA layers later (a station
 #                                        sends layer k + 2 only after the peer's k + 1, sent after the peer read our k)
 KDA_BIG = int(os.environ.get("K31_LS_KDA_BIG", "256") or 256)   # most rows of a big slot
+# K31_LATE=1 (docs/late-tier.md, latetier.LsTier): a decode call's late rows (each station's own experts' late picks from
+# its Grace pool, or zeros when its pool missed the bound) cross after the layer's receiver as a message of their own: a
+# slot per (layer, call) of [T, 3584] BF16 (one chunk), [send | landing], its own doorbell. Both stations land the sum
+# of the same two sent rows. The handshake carries the switch and a digest of each layer's late records (both alike;
+# K31_LATE_BOUND_US is each station's own: it decides only what that station sends)
+LATE = os.environ.get("K31_LATE", "0") not in ("", "0")
 HS = 7168                              # the shared rows' width
 PCOLS = 24                             # phase stamps per (layer, call): [0] h ready, [1] finish start, [2] the RTX's
                                        # answer known, [3] ring, [4..10] k_up_rows' stamps, [15] the sequence; with K31_HQ
@@ -127,6 +133,10 @@ STAMPS = os.environ.get("K31_LS_STAMPS", "0") == "1"
 # a snapshot taken mid-forward pairs a new ring with an older sight (negative: dropped). duo/lsstamps.py reads them.
 # (v3 files, ls-stamps3-ROLE.bin, carry round 9 stage 0's per-call counts after the stamps when hook.py set them.)
 STAMP_DUMP_S = float(os.environ.get("K31_LS_STAMP_DUMP_S", "5") or 0)
+# K31_LATE_STAMPS' ring (latetier.py, DUMP_DIR/late-kst-ROLE.bin) on a cadence of its own: K31_LATE_KST_DUMP_S seconds
+# (default K31_LS_STAMP_DUMP_S's; at least the monitor's 5 s). The ring holds 64 latched forwards (with
+# K31_LS_STAMP_MASK=31 about 33 s of C1 decode), so 20 s loses none; each snapshot is 2 MiB.
+KST_DUMP_S = float(os.environ.get("K31_LATE_KST_DUMP_S", "") or STAMP_DUMP_S)
 # the stamps are latched: written only on forwards whose step & K31_LS_STAMP_MASK is 0 (default 127: one forward in
 # 128, the same forwards on both stations), each slot with its message's sequence (step x 256 + layer tag) in column
 # nch + 1 of both arrays (stamps_r's column nch is the receive's end), so the two stations' records pair by sequence
@@ -135,6 +145,13 @@ STAMP_MASK = int(os.environ.get("K31_LS_STAMP_MASK", "127") or 0)
 # ring since its last; a send reads the host's ack only when that many rings are outstanding: no host-memory round
 # trip on the common ring, L7's 7 us send)
 RING_K = int(os.environ.get("K31_LS_RING", "16") or 16)
+# K31_LS_WORD=1|2 (round 12; off): word mode (duo/duolink.h DUO_RING_WORD). A ring is one 64-bit store that says which
+# ring, how many bytes and where, so the send kernels write no descriptor and make no system fence: 1 = the message
+# released at device scope (fence.release.gpu), then the word; 2 = the word by st.async.release.sys. Both stations
+# must agree only with themselves (the wire is the same). Every region on one path, as K31_LS_DD=1 has it (the first
+# registration decides). 1.6: off by default; window W1 measured =2 on 12-12 (docs/word-ring.md, test_ringsites_cpu.py)
+WORD = int(os.environ.get("K31_LS_WORD", "0") or 0)
+RING_ARG = RING_K | (0x80000000 if WORD else 0) | (0x40000000 if WORD == 2 else 0)   # a channel's ring, a kernel's ring_k
 # K31_FIN_PARTS=1 (docs/tail.md): the finish of a call launched ahead sets a flag per half row (H bytes of the message)
 # behind the lean bell's descriptors, and the proxy posts the message once they are all there (band_finish_parts)
 FIN_PARTS = os.environ.get("K31_FIN_PARTS", "0") == "1"
@@ -305,7 +322,8 @@ def parse_peers(peers_spec: str, me: int, n_ranks: int, legacy_peer: str = "", d
 
 def check_nway_guards(n_ranks: int, env=None) -> None:
     """Fail closed when n_ranks > 2 if an intentionally N=2-only feature is enabled (KDA prompt-row split, DEV2, 1.6's
-    prompt promotions by price, 1.8's copy drafts, 1.8's prompt landings beside the attention and their cap)."""
+    prompt promotions by price, 1.8's copy drafts, 1.8's prompt landings beside the attention and their cap, 1.9's
+    prompt fold)."""
     if int(n_ranks) <= 2:
         return
     src = os.environ if env is None else env
@@ -321,8 +339,9 @@ def check_nway_guards(n_ranks: int, env=None) -> None:
         bad.append(f"K31_RES_PROMPT_PRICE={src.get('K31_RES_PROMPT_PRICE')} (1.6's prompt promotions by price: "
                    f"measured with two stations only; set it empty or 0)")
     # 1.8's copy drafts (docs/copy-drafts.md): the copies, the segment rows and steps of more than 4 drafts (DRAFTS=7's
-    # 8-row steps) were measured with two stations only; refused with more (unset, empty or 0: off)
-    for k in ("K31_COPY", "K31_DRAFTS_PLAIN", "K31_DRAFTS_SEG"):
+    # 8-row steps) were measured with two stations only; refused with more (unset, empty or 0: off). The same for the
+    # rows by confidence's history rule (K31_DRAFTS_HIST, docs/rows-confidence.md: 8-row steps on confident stretches)
+    for k in ("K31_COPY", "K31_DRAFTS_PLAIN", "K31_DRAFTS_SEG", "K31_DRAFTS_HIST"):
         if (src.get(k, "") or "").strip() not in ("", "0"):
             bad.append(f"{k}={src.get(k)} (copy drafts: measured with two stations only; set it empty or 0)")
     # 1.8's prompt landings beside the attention and their cap (residency.BESIDE, residency.SUB_LAND; docs/prefill.md):
@@ -333,6 +352,12 @@ def check_nway_guards(n_ranks: int, env=None) -> None:
         if (src.get(k, "") or "").strip() not in ("", "0"):
             bad.append(f"{k}={src.get(k)} (the prompt landings beside the attention and their cap: measured with two "
                        f"stations only; set it empty or 0)")
+    # 1.9's prompt fold (fold.py; docs/prefill.md): no lockstep code, its decisions from the request's tokens and the
+    # scheduler's state alike on every station, but measured with two stations only (window FU4); refused with more
+    # until a three-station window measures it (unset, empty or 0: off)
+    if (src.get("K31_PROMPT_FOLD", "") or "").strip() not in ("", "0"):
+        bad.append(f"K31_PROMPT_FOLD={src.get('K31_PROMPT_FOLD')} (the prompt fold: measured with two stations only; "
+                   f"set it empty or 0)")
     by = [x.strip() for x in (src.get("K31_DRAFTS_BY", "") or "").split(",") if x.strip()]
     if any(not x.isdigit() or int(x) > 4 for x in by):
         bad.append(f"K31_DRAFTS_BY={src.get('K31_DRAFTS_BY')} (more than 4 drafts a step, copy drafts' 8-row steps: measured "
@@ -494,6 +519,8 @@ class LockStep:
         self.n_ranks = RANKS if n_ranks is None else int(n_ranks)
         if not 2 <= self.n_ranks <= MAX_RANKS:
             raise RuntimeError(f"K31_LS_RANKS={self.n_ranks}: expected 2..{MAX_RANKS}")
+        if WORD and self.n_ranks > 2:          # (a word holds one offset for the source and the landing: one peer only)
+            raise RuntimeError(f"K31_LS_WORD={WORD} needs two stations (K31_LS_RANKS={self.n_ranks}): leave it unset")
         self.n_peers = self.n_ranks - 1
         role_in = ROLE if role is None else role
         try:
@@ -547,15 +574,23 @@ class LockStep:
         self.per_layer = self.nch * self.slot                              # one call's slots (all its chunks)
         self.region = (n * CALLS * self.per_layer + (1 << 16) - 1) >> 16 << 16
         self.bell_stride = duolink.BELL_BYTES + duolink.DESC_BYTES * RING_K + duolink.FLAG_BYTES
-        self.bells_h, self.bells_d = lnk.host_alloc((self.nch + 3 + KDA_MSGS) * self.bell_stride)   # (+ the lean bell,
-        #                                                                              the Xs bell, the seven KDA bells)
+        self.bells_h, self.bells_d = lnk.host_alloc((self.nch + 4 + KDA_MSGS) * self.bell_stride)   # (+ the lean bell,
+        #                                                    the Xs bell, the seven KDA bells, the late rows' bell)
         self.big_slot = int(self.dk.duok_x_slot(TBIG, H, self.nch, self.wire)) * self.nch
         self.big_region = (2 * self.big_slot + (1 << 16) - 1) >> 16 << 16
         self.loading = _loading()
         from . import prows as _prows                   # K31_PROMPT_ROWS_SPLIT: its kinds of layers, alike on both
+        if LATE and self.n_ranks != 2:
+            raise RuntimeError(f"K31_LATE: the late tier's message is the duo's (two stations); this lockstep has "
+                               f"{self.n_ranks} ranks")
+        # (the late tier's channel takes RING_ARG, as every lockstep channel; with word mode off, as quality mode runs, that
+        #  is RING_K: its rings stay descriptors. The two together are not validated yet: refused)
+        if LATE and WORD:
+            raise RuntimeError(f"K31_LATE with K31_LS_WORD={WORD}: the late tier is validated without word mode (quality "
+                               f"mode, duo-quality.env, leaves it off); not offered together yet")
         self.flags = (1 if LEAN else 0) | (2 if UPST else 0) | (4 if SHARED_HALF else 0) | (8 if KDA_HEADS else 0) | \
             (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0) | \
-            (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0)
+            (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0) | (512 if LATE else 0)
         from . import inprojfile as _ipf                # K31_INPROJ_DIR: the same folder on every station, or none on all
         self.inproj = _ipf.digest()
         t0 = time.time()
@@ -602,11 +637,11 @@ class LockStep:
             self.qs, self.rems = [self.q], [self.rem]
             P = duolink.ctypes.pointer(self.mr)
             land = self.rem.addr + self.region                             # the peer's landing region
-            chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_K)
+            chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_ARG)
                      for c in range(self.nch)]
             if LEAN:                                                       # the lean bell: one message per call
                 chans.append(duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + self.nch * self.bell_stride,
-                                          RING_K, H if FIN_PARTS else 0))
+                                          RING_ARG, H if FIN_PARTS else 0))
             self.big = lnk.device_alloc(2 * self.big_region)              # [send x 2 | landing x 2]
             self.big_mr = lnk.reg_gpu(self.d1, self.big, 2 * self.big_region)
             self.big_mrs = {(self.devname, self.gid): self.big_mr}
@@ -624,7 +659,7 @@ class LockStep:
                 big[(self.nch + 1) // 2:] = [(self.q2, duolink.ctypes.pointer(self.big_mr2), rem2)] * (self.nch // 2)
                 _LOG(f"K31_LS_DEV2: the second half of a prompt chunk's {self.nch} pieces over {DEV2}")
             chans += [duolink.Chan(q, pb, rem.addr + self.big_region, rem.rkey,
-                                   self.bells_big_h + c * self.bell_stride, RING_K)
+                                   self.bells_big_h + c * self.bell_stride, RING_ARG)
                       for c, (q, pb, rem) in enumerate(big)]
             if SHARED_HALF:                        # the shared halves' rows: a slot per (layer, call), [send | landing]
                 self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
@@ -639,7 +674,7 @@ class LockStep:
                 self.xs_rem.addr, self.xs_rem.rkey = theirs
                 PX = duolink.ctypes.pointer(self.xs_mr)
                 chans.append(duolink.Chan(self.q, PX, self.xs_rem.addr + self.xs_region, self.xs_rem.rkey,
-                                          self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
+                                          self.bells_h + (self.nch + 1) * self.bell_stride, RING_ARG))
                 self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
                 self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
             if KDA_HEADS:                          # the KDA rows: KDA_SLOTS slots, then two big ones; [send | landing]
@@ -654,12 +689,32 @@ class LockStep:
                 self.kda_rem.addr, self.kda_rem.rkey = theirs
                 PK = duolink.ctypes.pointer(self.kda_mr)
                 chans += [duolink.Chan(self.q, PK, self.kda_rem.addr + self.kda_region, self.kda_rem.rkey,
-                                       self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
+                                       self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_ARG)
                           for k in range(KDA_MSGS + 1)]
                 self.ringst_kda = torch.zeros((KDA_MSGS + 1, 2), dtype=torch.int64, device=dev)
                 self.cnt_kda = torch.zeros(KDA_MSGS + 2, dtype=torch.int32, device=dev)
                 self.kda_sent = self.kda_bigs = 0
                 self.stamps_k = torch.zeros((128, 8), dtype=torch.int64, device=dev) if STAMPS else None
+            if LATE:                               # K31_LATE: the late rows, a slot per (layer, call); [send | landing]
+                from . import latetier
+                self.late_digest = latetier.digest()   # each layer's late records and the bound (the same on both)
+                self.lt_slot = int(self.dk.duok_x_slot(T_MAX, H, 1, 0))
+                self.lt_region = (n * CALLS * self.lt_slot + (1 << 16) - 1) >> 16 << 16
+                self.lt = lnk.device_alloc(2 * self.lt_region)
+                self.lt_mr = lnk.reg_gpu(self.d1, self.lt, 2 * self.lt_region)
+                self.lt_rem = self.duolink.Remote()
+                theirs = struct.unpack("<QIQ", self._swap(struct.pack("<QIQ", self.lt, self.lt_mr.rkey, self.late_digest)))
+                if theirs[2] != self.late_digest:
+                    raise RuntimeError(f"K31_LATE: the peer's late tier differs from this station's (its digest "
+                                       f"{theirs[2]:016x}, this station's {self.late_digest:016x}): the same K31_LATE_MAP "
+                                       f"and K31_LATE_SLOTS on both, and a record bank in every late layer")
+                self.lt_rem.addr, self.lt_rem.rkey = theirs[0], theirs[1]
+                PL = duolink.ctypes.pointer(self.lt_mr)
+                chans.append(duolink.Chan(self.q, PL, self.lt_rem.addr + self.lt_region, self.lt_rem.rkey,
+                                          self.bells_h + (self.nch + 3 + KDA_MSGS) * self.bell_stride, RING_ARG))
+                self.ringst_lt = torch.zeros(2, dtype=torch.int64, device=dev)
+                self.cnt_lt = torch.zeros(2, dtype=torch.int32, device=dev)
+                self.lt_sent = 0
             if _prows.KINDS and not self.loop:
                 from . import rowsx
                 kda = "kda" in _prows.KINDS
@@ -725,10 +780,10 @@ class LockStep:
             self._mr_ptrs = mr_ptrs
             dests_small = [duolink.Dest(self.qs[p], mr_ptrs[self.peer_dev_keys[p]], self.rems[p].addr, self.rems[p].rkey)
                            for p in range(self.n_peers)]
-            chans2 = [duolink.make_chan2(dests_small, self.bells_h + c * self.bell_stride, RING_K)
+            chans2 = [duolink.make_chan2(dests_small, self.bells_h + c * self.bell_stride, RING_ARG)
                       for c in range(self.nch)]
             if LEAN:
-                chans2.append(duolink.make_chan2(dests_small, self.bells_h + self.nch * self.bell_stride, RING_K,
+                chans2.append(duolink.make_chan2(dests_small, self.bells_h + self.nch * self.bell_stride, RING_ARG,
                                                  H if FIN_PARTS else 0))
             self.big = lnk.device_alloc((1 + self.n_peers) * self.big_region)
             self.big_mrs = {key: lnk.reg_gpu(d, self.big, (1 + self.n_peers) * self.big_region)
@@ -748,7 +803,7 @@ class LockStep:
             self._big_mr_ptrs = big_mr_ptrs
             dests_big = [duolink.Dest(self.qs[p], big_mr_ptrs[self.peer_dev_keys[p]], self.big_rems[p].addr,
                                       self.big_rems[p].rkey) for p in range(self.n_peers)]
-            chans2 += [duolink.make_chan2(dests_big, self.bells_big_h + c * self.bell_stride, RING_K)
+            chans2 += [duolink.make_chan2(dests_big, self.bells_big_h + c * self.bell_stride, RING_ARG)
                        for c in range(self.nch)]
             if SHARED_HALF:
                 self.xs_slot = int(self.dk.duok_x_slot(T_MAX, HS, 1, 0))
@@ -773,7 +828,7 @@ class LockStep:
                 self._xs_mr_ptrs = xs_mr_ptrs
                 dests_xs = [duolink.Dest(self.qs[p], xs_mr_ptrs[self.peer_dev_keys[p]], self.xs_rems[p].addr,
                                          self.xs_rems[p].rkey) for p in range(self.n_peers)]
-                chans2.append(duolink.make_chan2(dests_xs, self.bells_h + (self.nch + 1) * self.bell_stride, RING_K))
+                chans2.append(duolink.make_chan2(dests_xs, self.bells_h + (self.nch + 1) * self.bell_stride, RING_ARG))
                 self.ringst_xs = torch.zeros(2, dtype=torch.int64, device=dev)
                 self.cnt_xs = torch.zeros(2, dtype=torch.int32, device=dev)
             if KDA_HEADS:
@@ -798,7 +853,7 @@ class LockStep:
                 self._kda_mr_ptrs = kda_mr_ptrs
                 dests_kda = [duolink.Dest(self.qs[p], kda_mr_ptrs[self.peer_dev_keys[p]], self.kda_rems[p].addr,
                                           self.kda_rems[p].rkey) for p in range(self.n_peers)]
-                chans2 += [duolink.make_chan2(dests_kda, self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_K)
+                chans2 += [duolink.make_chan2(dests_kda, self.bells_h + (self.nch + 2 + k) * self.bell_stride, RING_ARG)
                            for k in range(self.kda_max_msgs + 1)]
                 self.ringst_kda = torch.zeros((self.kda_max_msgs + 1, 2), dtype=torch.int64, device=dev)
                 self.cnt_kda = torch.zeros(self.kda_max_msgs + 2, dtype=torch.int32, device=dev)
@@ -910,7 +965,19 @@ class LockStep:
                 up.duo_up_staged4_n.argtypes = [V, ctypes.POINTER(_UpArgsN)]
             elif self.n_ranks > 2:
                 raise RuntimeError("/duo/libupst.so lacks duo_up_staged3_n / duo_up_staged4_n: rebuild duo/build.sh")
+            if LATE:                                                       # K31_LATE: the next receiver keeps y_r
+                up.duo_up_set_yr.restype = None
+                up.duo_up_set_yr.argtypes = [V]
             self.up = up
+            # (window LTF) every receiver's input checksum mismatch into a ring in mapped host memory: [0] the count,
+            # then up to 255 sequences (step x 256 + layer tag); the monitor logs them (K31_LS_MM_RING=0: none)
+            self.mm_h = 0
+            if os.environ.get("K31_LS_MM_RING", "1") == "1" and hasattr(up, "duo_up_set_mm_ring"):
+                self.mm_h, mm_d = lnk.host_alloc(256 * 4)
+                up.duo_up_set_mm_ring.restype = None
+                up.duo_up_set_mm_ring.argtypes = [V]
+                up.duo_up_set_mm_ring(mm_d)
+            self.mm_seen = 0
         peer_ld = ", ".join(f"{_owner.rank_name(r)} {LOADING.get(m, 'unknown')}"
                             for r, m in zip(self.peer_ranks, self.peer_loadings))
         _LOG(f"K31_LS={self.role}: the sharded lockstep's MoE exchange ({self.n_ranks} ranks) with {self.peer} "
@@ -1057,6 +1124,8 @@ class LockStep:
         """The residency plan's hash (0: none) into the plan word every message carries: owner-table checksum XOR it.
         Call it on the forward's stream between forwards (before the first forward after a decision tick); both
         stations change it at the same forward, or their receivers count owner-table mismatches (status [2])."""
+        if LATE and int(plan_hash) != getattr(self, "plan_hash", None):     # (window LTF: when each station changes it)
+            _LOG(f"K31_LS: the plan word changes at engine step {getattr(self, 'steps', -1)} (hash {int(plan_hash):#x})")
         self.plan_hash = int(plan_hash)
         self.plan_word.fill_(self._plan_value())
 
@@ -1109,8 +1178,34 @@ class LockStep:
         last = self.status.tolist()
         nxt = time.time() + STAMP_DUMP_S if STAMPS and STAMP_DUMP_S > 0 else None
         rows_last = self._rows_counts()
+        nxt_chk = time.time() + 30
+        nxt_kst = time.time() + max(KST_DUMP_S, 1.0)
         while True:
             time.sleep(5)
+            if LATE and time.time() >= nxt_kst:             # K31_LATE_STAMPS: the late pieces' ring to DUMP_DIR
+                nxt_kst = time.time() + max(KST_DUMP_S, 1.0)
+                try:
+                    from . import latetier
+                    t = latetier.TIER[0]
+                    if latetier.KSTAMPS and t is not None and hasattr(t, "kst_dump"):
+                        role = "A" if self.me == 0 else "B"
+                        t.kst_dump(os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp", f"late-kst-{role}.bin"))
+                except Exception as ex:  # noqa: BLE001
+                    _LOG(f"K31_LATE_STAMPS: the ring could not be written ({type(ex).__name__}: {ex})")
+                    nxt_kst = float("inf")
+            if LATE and time.time() >= nxt_chk:              # (window LTF) K31_LATE_CHECK's records to DUMP_DIR
+                nxt_chk = time.time() + 30
+                try:
+                    from . import latetier
+                    t = latetier.TIER[0]
+                    if latetier.CHECK and t is not None and hasattr(t, "check_dump"):
+                        role = "A" if self.me == 0 else "B"
+                        n = t.check_dump(os.path.join(DUMP_DIR if os.path.isdir(DUMP_DIR) else "/tmp",
+                                                      f"late-check-{role}.bin"))
+                        _LOG(f"K31_LATE_CHECK: {n} landing records written")
+                except Exception as ex:  # noqa: BLE001
+                    _LOG(f"K31_LATE_CHECK: the records could not be written ({type(ex).__name__}: {ex})")
+                    nxt_chk = float("inf")
             if nxt is not None and time.time() >= nxt:
                 nxt = time.time() + STAMP_DUMP_S if self._dump_stamps() else None
             s7 = int(self.status[7])                 # the first mismatch, kept here: a dump re-arms [7] (L6 logged 0)
@@ -1122,6 +1217,14 @@ class LockStep:
                 self._write_dump()
             s = self.status.tolist()
             rows_now = self._rows_counts()
+            if getattr(self, "mm_h", 0):                                 # (window LTF) the receivers' mismatches
+                ring = (ctypes.c_uint32 * 256).from_address(self.mm_h)
+                n = min(int(ring[0]), 255)
+                if n > self.mm_seen:
+                    new_ = [int(ring[1 + i]) for i in range(self.mm_seen, n)]
+                    self.mm_seen = n
+                    _LOG("K31_LS: input mismatches at step/layer tag " + " ".join(f"{v >> 8}/{v & 255}" for v in new_)
+                         + (f" ({int(ring[0])} in all)" if int(ring[0]) > 255 else ""))
             if s[:10] != last[:10] or rows_now != rows_last:          # ([12]-[15] change with every forward; the
                 _LOG(f"K31_LS: {self.line(s)}")                       # prompt rows' counts: a fresh line within 5 s
                 last, rows_last = s, rows_now                         # of a split piece, for the windows' readers)
@@ -1235,7 +1338,7 @@ class LockStep:
             ss = self.stamps_s[k].data_ptr() if STAMPS else None
             sr = self.stamps_r[k].data_ptr() if STAMPS else None
             rc |= self.dk.duok_x_send3(st, c.data_ptr(), T, H, self.nch, self.wire, self.arena + off, off,
-                                       self.bells_d, self.bell_stride, RING_K, self.ringst.data_ptr(), j + 1,
+                                       self.bells_d, self.bell_stride, RING_ARG, self.ringst.data_ptr(), j + 1,
                                        cks.data_ptr(), self.plan_word.data_ptr(), ss,
                                        self.seq.data_ptr(), off, self.cnt.data_ptr(), _bound(), self.status_d,
                                        *self.stamp_args)
@@ -1264,7 +1367,7 @@ class LockStep:
                 self.dk.duok_x_blocks(int(flags.num("K31_LS_X_BLOCKS", 0)))
             wire = 1 if WIRE_BIG and T > WIRE_BIG_ROWS else self.wire
             rc |= self.dk.duok_x_send3(st, c.data_ptr(), T, H, self.nch, wire, self.big + off, off,
-                                       self.bells_big_d, self.bell_stride, RING_K, self.ringst_big.data_ptr(),
+                                       self.bells_big_d, self.bell_stride, RING_ARG, self.ringst_big.data_ptr(),
                                        128 + j + 1, cks.data_ptr(), self.plan_word.data_ptr(), None,
                                        self.seq.data_ptr(), off, self.cnt[self.nch:].data_ptr(), _bound(),
                                        self.status_d, 0, -1)
@@ -1338,7 +1441,7 @@ class LockStep:
         rc = self._cks_join(j, hh, row0, st)                               # (row0: this call's first row)
         off = (j * CALLS + call) * self.per_layer                       # this call's own slots
         rc |= self.dk.duok_x_send3(st, c.data_ptr(), T, H, 1, 0, self.arena + off, off, self.bells_d,
-                                   self.bell_stride, RING_K, self.ringst.data_ptr(), j + 1,
+                                   self.bell_stride, RING_ARG, self.ringst.data_ptr(), j + 1,
                                    cks.data_ptr(), self.plan_word.data_ptr(), None, self.seq.data_ptr(), off,
                                    self.cnt.data_ptr(), _bound(), self.status_d, 0, -1)
         y = torch.empty_like(shared)
@@ -1380,7 +1483,7 @@ class LockStep:
         a = _LsSend(self.arena + off, self.bells_d + self.nch * self.bell_stride, self.ringst_lean.data_ptr(),
                     self.cks[j].data_ptr(), self.plan_word.data_ptr(), self.seq.data_ptr(),
                     self.stamps_p[k].data_ptr() if self.stamps_p is not None else None, self.status_d,
-                    off, _bound(), off, RING_K, j + 1, STAMP_MASK if self.stamps_p is not None else 0)
+                    off, _bound(), off, RING_ARG, j + 1, STAMP_MASK if self.stamps_p is not None else 0)
         self.lean_sent = (idx, call)
         return a, ev
 
@@ -1399,7 +1502,7 @@ class LockStep:
             self._advance()                                                # a forward begins (captured in graphs)
         off = (j % 2) * self.big_slot
         a = _LsSend(self.big + off, self.bells_big_d, self.ringst_big.data_ptr(), self.cks[j].data_ptr(),
-                    self.plan_word.data_ptr(), self.seq.data_ptr(), None, self.status_d, off, _bound(), off, RING_K,
+                    self.plan_word.data_ptr(), self.seq.data_ptr(), None, self.status_d, off, _bound(), off, RING_ARG,
                     128 + j + 1, 0)
         self.joint_sent = idx
         return a, p[3]
@@ -1449,7 +1552,7 @@ class LockStep:
         T = s.shape[0]
         st = torch.cuda.current_stream().cuda_stream
         rc = self.dk.duok_x_send3(st, s.data_ptr(), T, HS, 1, 0, self.xs + off, off,
-                                  self.bells_d + (self.nch + 1) * self.bell_stride, self.bell_stride, RING_K,
+                                  self.bells_d + (self.nch + 1) * self.bell_stride, self.bell_stride, RING_ARG,
                                   self.ringst_xs.data_ptr(), j + 1, None, self.plan_word.data_ptr(), None,
                                   self.seq.data_ptr(), off, self.cnt_xs.data_ptr(), _bound(), self.status_d, 0, -1)
         if rc:
@@ -1483,7 +1586,7 @@ class LockStep:
         s = hf(h)
         rc = self.dk.duok_x_send3(torch.cuda.current_stream().cuda_stream, s.data_ptr(), s.shape[0], HS, 1, 0,
                                   self.xs + off, off, self.bells_d + (self.nch + 1) * self.bell_stride, self.bell_stride,
-                                  RING_K, self.ringst_xs.data_ptr(), 128 + j + 1, None, self.plan_word.data_ptr(), None,
+                                  RING_ARG, self.ringst_xs.data_ptr(), 128 + j + 1, None, self.plan_word.data_ptr(), None,
                                   self.seq.data_ptr(), off, self.cnt_xs.data_ptr(), _bound(), self.status_d, 0, -1)
         if rc:
             raise RuntimeError(f"K31_LS_MANY_HALF: the shared rows' send failed ({rc})")
@@ -1513,7 +1616,7 @@ class LockStep:
         return shhalf.ShSend(
             slot=self.xs + off, bell=self.bells_d + (self.nch + 1) * self.bell_stride, ringst=self.ringst_xs.data_ptr(),
             plan=self.plan_word.data_ptr(), seq_ctr=self.seq.data_ptr(), cnt=self.cnt_xs.data_ptr(), status=self.status_d,
-            dst_base=off, timeout_ns=_bound(), src_off=off, ring_k=RING_K, tag=j + 1 if tag is None else tag)
+            dst_base=off, timeout_ns=_bound(), src_off=off, ring_k=RING_ARG, tag=j + 1 if tag is None else tag)
 
     # ------------------------------------------------------------------------------------------- K31_HQ
     def hq_half(self, mlp):
@@ -1579,6 +1682,42 @@ class LockStep:
             raise RuntimeError(f"K31_LS_SHARED_HALF: the shared rows' receive failed ({rc})")
         return out
 
+    # ------------------------------------------------------------------------------------------- K31_LATE
+    def lean_landing(self, idx: int, call: int) -> int:
+        """The address of the peer's partial of (layer idx, call) as it landed (K31_LS_LEAN's slot: plain [T, 3584] BF16
+        rows, or the flow layout when k_up_flow received it); it stays put until the next forward's message."""
+        return self.arena + self.region + (self.j[idx] * CALLS + call) * self.per_layer
+
+    def late_slot(self, idx: int, call: int) -> int:
+        """K31_LATE_SENDFUSE: the device address of (layer idx, call)'s late send slot, where the take writes the
+        message's rows itself ([T, 3584] BF16, the transport's payload; late_send(..., fused=True) then rings it)."""
+        return self.lt + (self.j[idx] * CALLS + call) * self.lt_slot
+
+    def late_send(self, idx: int, call: int, v: torch.Tensor, stream, fused: bool = False) -> None:
+        """K31_LATE: this station's late rows of (layer idx, call), v [T, 3584] BF16 (the pool's rows or zeros:
+        late_take), to the peer's late slot of the call (a message of their own, on its own doorbell). fused: the rows
+        are in the slot already (late_slot; K31_LATE_SENDFUSE): only the trailer and the ring (v gives T)."""
+        j = self.j[idx]
+        off = (j * CALLS + call) * self.lt_slot
+        rc = self.dk.duok_x_send3(stream.cuda_stream, None if fused else v.data_ptr(), v.shape[0], H, 1, 0, self.lt + off, off,
+                                  self.bells_d + (self.nch + 3 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_ARG,
+                                  self.ringst_lt.data_ptr(), j + 1, None, self.plan_word.data_ptr(), None,
+                                  self.seq.data_ptr(), off, self.cnt_lt.data_ptr(), _bound(), self.status_d, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LATE: the late rows' send failed ({rc})")
+        self.lt_sent += 1
+
+    def late_recv(self, idx: int, call: int, v_own: torch.Tensor, out: torch.Tensor, stream) -> None:
+        """K31_LATE: out = bf16(v_own + v_peer) [T, 3584], the peer's late rows of (layer idx, call) from this station's
+        late slot (a one-chunk receive; one float add, so both stations sum the same two rows to the same bits)."""
+        j = self.j[idx]
+        off = (j * CALLS + call) * self.lt_slot
+        rc = self.dk.duok_x_recv3(stream.cuda_stream, self.lt + self.lt_region + off, v_own.shape[0], H, 1, 0,
+                                  v_own.data_ptr(), j + 1, None, self.plan_word.data_ptr(), out.data_ptr(), None,
+                                  _bound(), self.status_d, self.seq.data_ptr(), None, 0, None, 0, None, 0, 0, -1)
+        if rc:
+            raise RuntimeError(f"K31_LATE: the late rows' receive failed ({rc})")
+
     # ------------------------------------------------------------------------------------------- K31_LS_KDA_HEADS
     def live(self) -> bool:
         """Whether a forward launched now exchanges with the peer (start-up's eager steps do not)."""
@@ -1593,7 +1732,7 @@ class LockStep:
         f = dict(
             bell=self.bells_d + (self.nch + 2) * self.bell_stride, ringst=self.ringst_kda.data_ptr(),
             cnt=self.cnt_kda.data_ptr(), plan=self.plan_word.data_ptr(), seq_ctr=self.seq.data_ptr(), tag=idx + 1,
-            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_K,
+            status=self.status_d, timeout_ns=TIMEOUT_NS, dst_base=off, src_off=off, ring_k=RING_ARG,
             payload=T * self.kda_kh * 2,
             stamp_mask=STAMP_MASK, rstamp=self.stamps_k[idx, 6:].data_ptr() if self.stamps_k is not None else None)
         if not whole:
@@ -1655,7 +1794,7 @@ class LockStep:
             out = torch.empty_like(c)
             zero = torch.zeros_like(c)
             rc = self.dk.duok_x_send3(st, c.data_ptr(), T, KH, 1, 0, self.kda + off, off,
-                                      self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_K,
+                                      self.bells_d + (self.nch + 2 + KDA_MSGS) * self.bell_stride, self.bell_stride, RING_ARG,
                                       self.ringst_kda[KDA_MSGS].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
                                       None, self.seq.data_ptr(), off, self.cnt_kda[KDA_MSGS:].data_ptr(), _bound(),
                                       self.status_d, 0, -1)
@@ -1665,7 +1804,7 @@ class LockStep:
         else:
             big_k = self.kda_max_msgs
             rc = self.dk.duok_x_send3(st, c.data_ptr(), T, self.kda_kh, 1, 0, self.kda + off, off,
-                                      self.bells_d + (self.nch + 2 + big_k) * self.bell_stride, self.bell_stride, RING_K,
+                                      self.bells_d + (self.nch + 2 + big_k) * self.bell_stride, self.bell_stride, RING_ARG,
                                       self.ringst_kda[big_k].data_ptr(), 128 + idx + 1, None, self.plan_word.data_ptr(),
                                       None, self.seq.data_ptr(), off, self.cnt_kda[big_k:].data_ptr(), _bound(),
                                       self.status_d, 0, -1)
@@ -1800,6 +1939,8 @@ class LockStep:
             m = (self.first_mm if self.first_mm is not None else s[7]) & 0xFFFFFFFF
             first = f" (the first at step {m >> 8} layer tag {m & 255})"
         kda = f"; KDA by heads: {self.kda_sent} messages, {self.kda_bigs} long ones" if KDA_HEADS else ""
+        if LATE:
+            kda += f"; late rows: {self.lt_sent} messages"
         if getattr(self, "rows", None) is not None:
             from . import prows
             kda += f"; {self.rows.line()} ({prows.line()})"

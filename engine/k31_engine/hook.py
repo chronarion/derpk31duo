@@ -178,7 +178,8 @@ FIN_WORD = (HQ_LATE or HQ_DOWN) and os.environ.get("K31_FIN_WORD", "0") == "1"
 # which lets it be launched once all its blocks run
 MM_GO = HQ_CHAIN and os.environ.get("K31_MM_GO", "0") == "1"
 GO_SMS = int(os.environ.get("K31_MM_GO_SMS", "24") or 24)
-GO_BIT, _GO = 16, {"words": None}      # control word 11's bit 4: words 2-3 hold the go block's address
+GO_PAIRS = int(os.environ.get("K31_MM_GO_PAIRS", "1") == "1")   # (the stager's blocks two to a pair of SMs, as MegaMoE's)
+_GO: dict = {"words": None}
 if HQ_CHAIN and not (os.environ.get("K31_SIDE_PRIO", "0") == "1" and os.environ.get("K31_CARVEOUT", "0") == "1"):
     raise RuntimeError("K31_HQ_CHAIN=1 needs K31_SIDE_PRIO=1 and K31_CARVEOUT=1")
 _HQC: dict = {"idx": -1}           # the call _hq_call launched: its layer, rows, streams, events
@@ -781,6 +782,14 @@ BAND_EAGER_TIMEOUT_US = float(os.environ.get("K31_BAND_EAGER_TIMEOUT_US", "5000"
 BAND_BULK = os.environ.get("K31_BAND_BULK", "0") == "1"
 BAND_BULK_MIN = int(os.environ.get("K31_BAND_BULK_MIN", "48"))
 _BULK: list = [None]
+# K31_BAND_IDLE_S=S (> 0, with K31_BAND_BULK=1; 0 = off): once start-up is over and no step has begun or ended for S
+# seconds, a thread parks the sidecar's service kernel with the bulk switch (band.Bulk.park_if), so an idle RTX stops
+# spinning. Nothing else changes: every step already calls set_mode first, and a decode step's set_mode(False)
+# restarts the kernel and waits for the acknowledgement (~0.2 ms) before its calls go out, as after every prompt
+# chunk. The step's start is stamped before set_mode and the park holds set_mode's lock, so a step that begins while
+# the park runs waits for it and then restarts the kernel.
+BAND_IDLE_S = float(os.environ.get("K31_BAND_IDLE_S", "0") or 0)
+_LAST_STEP: list = [time.time()]                            # time.time() at the last step's start or end
 BAND_WAIT_S = float(os.environ.get("K31_BAND_WAIT_S", "1200"))            # bind waits this long for the sidecar
 BAND_FUSED = os.environ.get("K31_BAND_FUSED", "1") == "1"   # 2 launches per call (rtxband_fused.cu) instead of 6
 # K31_BAND_SIDE=1: the band send (plan + MXFP8 rows + mailbox release) on its own side stream forked after the router,
@@ -819,6 +828,11 @@ SHARED_FIRST = os.environ.get("K31_SHARED_FIRST", "0") == "1"
 # shared down on the split-K W8A16 kernel, which shares SMs with the norm and the up-projection; that changes bits).
 # Both decode paths: one call (moe_shared_side) and the joint batches of several requests (joint_forward, per chunk).
 SHARED_LATE = os.environ.get("K31_SHARED_LATE", "0") == "1"
+# K31_LATE_MANY=1 (default; 12-17, the C4 item): with the late tier on (K31_LATE), a decode batch of 9-24 rows keeps
+# K31_LS_MANY_UP's and K31_LS_MANY_HALF's MoE end (_late_ok's many=True): the tier sends nothing from a batch of more
+# than 8 rows, so its transform runs vLLM's own steps there. 0: K31_LATE turns both off in every layer, as windows LTG2
+# and LTB0 ran (their C4 cells read -3.3 to -3.45% with almost no jobs; duo.env's note gives that group +3.0% at C4).
+LATE_MANY = os.environ.get("K31_LATE_MANY", "1") == "1"
 # K31_SHARED_SIDE=3: as 2, and the router's latent down-projection (vLLM runs it on its aux stream and
 # joins it before _maybe_overlap_router_and_down_proj returns) is joined only where its output is read: the band send
 # (its own branch) and prep / MegaMoE. unitk and the stager read top-k's outputs only, so they no longer wait for it.
@@ -1441,7 +1455,8 @@ def _forward(self, hidden_states, topk_weights, topk_ids, shared_experts=None):
             if nop is not None:
                 _nop().index_done(nop)
         if _LT[0] is not None:                           # K31_LATE: this call's late job, on the late stream
-            _LT[0].post(st, hidden_states, topk_ids, topk_weights, ids, main, _LD["ev"], _breakable_capture())
+            _LT[0].post(st, hidden_states, topk_ids, topk_weights, ids, main, _LD["ev"], _breakable_capture(),
+                        call=_SPLIT["call"] if sub else 0, sub=bool(sub))
         tail = TAIL1 and BAND_FIN_SIDE and band_on and not DEFER and _BAND.get("fused") is not None and T <= 8 \
             and getattr(st, "msum", None) is not None
         if wing is not None and not tail:
@@ -1545,6 +1560,8 @@ def _forward(self, hidden_states, topk_weights, topk_ids, shared_experts=None):
             out = _mm_split(self, hidden_states, topk_weights, ids.to(topk_ids.dtype), stage_ev)
         if out is None:
             out = _orig["forward"](self, hidden_states, topk_weights, ids.to(topk_ids.dtype), shared_experts)
+        if _LT[0] is not None and getattr(_LT[0], "post_pend", None) is not None:
+            _LT[0].post_launch(main)                     # K31_LATE_ANY with K31_LATE_POST=moe: the post behind MegaMoE
         if wing is not None and not (out.dim() == 2 and out.is_contiguous()):
             raise RuntimeError(f"K31_DUO_WING: layer {st.idx}'s MegaMoE output cannot take the fold")
         if tail and out.dim() == 2 and out.is_contiguous():
@@ -1924,7 +1941,8 @@ def _bind(runner) -> None:
         raise RuntimeError(f"K31_STAGE_CAP={STAGE_CAP} outside 1..{SLOTS}")
     if DECODE_SPLIT:
         # (K31_MEGAMOE_NOPREP: only unsplit, non-joint calls take its path; the others keep vLLM's prep)
-        off = [n for n, v in (("K31_DEFER", DEFER), ("K31_PRESTAGE", PRESTAGE), ("K31_LATE", LATE),
+        # (K31_LATE with K31_LS: latetier.LsTier sends no job from a split batch's calls)
+        off = [n for n, v in (("K31_DEFER", DEFER), ("K31_PRESTAGE", PRESTAGE), ("K31_LATE", LATE and not _LSK.on()),
                               ("K31_WINDOW_TEST", WINDOW_TEST)) if v]
         if MODE != "staged" or off or not 1 <= SPLIT_ROWS <= 8 or not SPLIT_ROWS < SPLIT_MAX <= PEND_ROWS:
             raise RuntimeError(f"K31_DECODE_SPLIT=1 needs K31_MODE=staged, K31_DECODE_SPLIT_ROWS in 1..8, "
@@ -1978,9 +1996,6 @@ def _bind(runner) -> None:
         if want and want != recfmt.fmt(layout):
             raise RuntimeError(f"K31_REC_FMT={want} (the profile's maps are sized for that record format) but {HI2} is "
                                f"{recfmt.fmt(layout)}: point HI2_DIR at a {want} store (store/convert_store.py)")
-        if recfmt.fmt(layout) != recfmt.K1 and (LATE or os.environ.get("K31_POOL", "0") == "1"):
-            raise RuntimeError(f"K31: the Grace pool and the late tier (K31_POOL, K31_LATE) compute hi2-k1 records in "
-                               f"place; {HI2} is {recfmt.fmt(layout)}")
         _LOG(f"record store {HI2}: {recfmt.fmt(layout)}, {layout['record_bytes']:,} B per record")
     if EXACT_SRC not in ("native", "store"):
         raise RuntimeError(f"K31_EXACT_SRC={EXACT_SRC}: native (the official checkpoint) or store (hi2 + lo2 records)")
@@ -2128,7 +2143,9 @@ def _bind(runner) -> None:
         _LOG(f"DeepGEMM kernels on {DG_SMS} SMs (side work: merges, staging)")
     if MODE == "staged" and os.environ.get("K31_POOL", "0") == "1":     # the Grace pool (cpupool.py), off by default
         from . import cpupool
-        cpupool.from_env([(i, s.bank_cpu, len(s.bank)) for i, s in sorted(LAYERS.items())], log=_LOG)
+        from . import recfmt as _rf                                     # the pool reads hi2-k1 and hi2-k2 records
+        cpupool.from_env([(i, s.bank_cpu, len(s.bank)) for i, s in sorted(LAYERS.items())], log=_LOG,
+                         fmt=_rf.fmt(layout))
     if BAND_N:
         _bind_band(dev)
     if DECODE_JOINT:
@@ -2393,31 +2410,29 @@ def _bind_words(ls) -> None:
 
 
 def _bind_go(ls) -> None:
-    """K31_MM_GO, before any graph is captured: each layer's go block (8 x uint64: the addresses of the front's word, the
-    merged kernel's, the stager's and the forward counter; the words' tags; the staging rows and the stager's blocks) and
-    the second control block that points MegaMoE at it."""
-    dev, n = ls.seq.device, 0
-    if _FWORD[0] is None:
-        _FWORD[0] = torch.zeros(1024, dtype=torch.int64, device=dev)
-    if ls.hq_word is None:
-        ls.hq_word = torch.zeros(1024, dtype=torch.int64, device=dev)
-    _GO["words"] = torch.zeros(1024, dtype=torch.int64, device=dev)   # [layer % 64][16]: [0] the stager's word, [8] its count
+    """K31_MM_GO, before any graph is captured: each layer's second control block (sf6rows.go_block), for the calls whose MegaMoE
+    waits for the routing front's word, the merged kernel's and, where it comes to a staged expert, the stager's."""
+    from vllm.utils.deep_gemm import _import_deep_gemm
+    from . import sf6rows
+    sf6rows.check_go(os.path.dirname(os.path.abspath(_import_deep_gemm().__file__)))
+    if _FWORD[0] is None or ls.hq_word is None:
+        _bind_words(ls)
+    n = 0
+    _GO["words"] = torch.zeros(1024, dtype=torch.int64, device=ls.seq.device)   # [layer % 64][16]: [0] the stager's word, [8] its count
     for idx, st in LAYERS.items():
         had = getattr(st.mod, "_k31_sf6_ctl", None)
         if had is None:
             continue
         j = ls.j[idx]
         off = 8 * 16 * (j % 64)
-        blk = torch.tensor([_FWORD[0].data_ptr() + off, ls.hq_word.data_ptr() + off, _GO["words"].data_ptr() + off,
-                            ls.seq.data_ptr(), j + 1, j + 1, j + 1, SHARED | GO_SMS << 32], dtype=torch.int64, device=dev)
-        buf = had[0].clone()
-        buf[11] += GO_BIT
-        buf[:16].view(torch.int64)[1] = blk.data_ptr()
+        said = _GO["words"].data_ptr() + off
+        buf = sf6rows.go_block(had[0], _FWORD[0].data_ptr() + off, ls.hq_word.data_ptr() + off, said, ls.seq.data_ptr(), j + 1,
+                               SHARED, GO_SMS)
         rows = st.mod._kernel_kwargs["cumulative_local_expert_recv_stats"].numel()
-        st.go = {"keep": (blk, buf), "ctl": buf[:rows], "args": tuple(int(v) for v in blk.tolist()),   # (K31_DECMOE)
-                 "said": (_GO["words"].data_ptr() + off, _GO["words"].data_ptr() + off + 64, j + 1)}
+        st.go = {"keep": buf, "ctl": buf[:rows], "said": (said, said + 64, j + 1, GO_PAIRS)}
         n += 1
-    _LOG(f"K31_MM_GO: MegaMoE by words in {n} layers (the staged rows awaited one by one, {GO_SMS} stager blocks)")
+    _LOG(f"K31_MM_GO: MegaMoE by words in {n} layers (staged experts last; {GO_SMS} stager blocks"
+         f"{' in pairs' if GO_PAIRS else ''})")
 
 
 def _hq_call(moe, h, side, box):
@@ -2557,7 +2572,7 @@ def _ls_half(moe, h) -> bool:
     the staged up-projection: the conditions moe_shared_side's lean branch checks, decided before the side stream
     forks; both stations decide alike)."""
     ls = _ls()
-    if ls is None or not _LSK.SHARED_HALF or moe.experts._k31 is None or _LT[0] is not None:
+    if ls is None or not _LSK.SHARED_HALF or moe.experts._k31 is None or (_LT[0] is not None and not _LT[0].fused):
         return False
     rot = getattr(moe, "routed_output_transform", None)
     i8 = getattr(getattr(rot, "up_proj", None), "_k31_i8", None) if rot is not None else None
@@ -2906,6 +2921,8 @@ def _patch_runner(module) -> None:
             if _VS.ANY:
                 raise RuntimeError("K31_LS with timing-only switches (vstub.py): one of them")
             _LS[0] = _LSK.LockStep(sorted(LAYERS), torch.device("cuda", torch.cuda.current_device()))
+            if _LT[0] is not None and hasattr(_LT[0], "attach"):   # K31_LATE: the lockstep's form (latetier.LsTier)
+                _LT[0].attach(_LS[0], _ls)
             if HQ or SEND_AUX:
                 _bind_words(_LS[0])
             if MM_GO:
@@ -2961,6 +2978,9 @@ def _patch_runner(module) -> None:
         if os.environ.get("K31_LEAN_ENDS", "0") == "1":      # docs/lean-ends.md (after vsplit wraps runner.sample)
             from . import leanends
             leanends.bind(self)
+        if os.environ.get("K31_COMMIT_SPLIT", "0") not in ("", "0"):  # docs/between-many.md: the KDA commit beside the forward
+            from . import commitsplit
+            commitsplit.bind(self)
         if any(os.environ.get(k, "0") == "1" for k in ("K31_DRAFT_W8_ONLY", "K31_EMBED_HOST", "K31_HEAD_W8_ONLY")):
             from . import hbmfree                # after everything that copies weights (docs/between-many.md, "Memory")
             hbmfree.bind(self)
@@ -3053,7 +3073,8 @@ def _patch_runner(module) -> None:
         return bool(per) and max(per) > _SPLIT["P"]
 
     def execute_model(self, *args, **kwargs):
-        if COMMIT_SIDE:                                          # K31_COMMIT_SIDE: the last step's postprocess is done
+        _LAST_STEP[0] = time.time()                              # K31_BAND_IDLE_S: before this step's set_mode
+        if COMMIT_SIDE:                                         # K31_COMMIT_SIDE: the last step's postprocess is done
             from . import commitside                             # before this step reads or writes any of its state
             commitside.join()
         so = args[0] if args else kwargs.get("scheduler_output")
@@ -3110,6 +3131,7 @@ def _patch_runner(module) -> None:
         finally:
             _IN_EXEC[0] = False
             _SPLIT["decode"] = False
+            _LAST_STEP[0] = time.time()
         if _DMODE.ON and forward:
             _DMODE.DUO.after_forward(so)
         if MEM_PEAK:
@@ -3363,25 +3385,29 @@ def _duo_join(box, main) -> None:
             d.wait_shared(c)
 
 
-def _late_ok(moe) -> bool:
+def _late_ok(moe, many: bool = False) -> bool:
     """K31_SHARED_LATE: is the late join bit-equal for this layer? Only where the routed output transform adds its
     residual in the int8 up-projection's epilogue (K31_I8_ACC, the w8i up-projection, no bias; not K31_FUSE_UP, whose
     fused kernel adds in float32, nor K31_LATE's transform): there the early form computes bf16(y + bf16(up)), the late
-    one bf16(up) and then y.add_(up). Decided once per layer, said once."""
+    one bf16(up) and then y.add_(up). Decided once per layer, said once. many: a decode batch of 9-24 rows
+    (K31_LS_MANY_UP, K31_LS_MANY_HALF), which the late tier never sends from: K31_LATE's transform is not in its way
+    (K31_LATE_MANY=1, the default)."""
     ok = getattr(moe, "_k31_late_ok", None)
     if ok is None:
         tr = getattr(moe, "routed_output_transform", None)
         up = getattr(tr, "up_proj", None) if tr is not None else None
         has_i8 = up is not None and getattr(up, "_k31_i8", None) is not None
-        ok = bool(I8_ACC and not FUSE_UP and not LATE and has_i8 and getattr(up, "bias", None) is None)
+        ok = bool(I8_ACC and not FUSE_UP and has_i8 and getattr(up, "bias", None) is None)
         moe._k31_late_ok = ok
         if not _LATE_SAID[0] or not ok:
             _LATE_SAID[0] = True
-            why = "int8 up-projection with its epilogue add" if ok else \
+            why = ("int8 up-projection with its epilogue add" + (
+                   f"; with K31_LATE {'in decode batches of 9-24 rows only (K31_LATE_MANY)' if LATE_MANY else 'nowhere (K31_LATE_MANY=0)'}"
+                   if LATE else "")) if ok else \
                 f"the transform adds another way: I8_ACC {I8_ACC}, FUSE_UP {FUSE_UP}, LATE {LATE}, int8 up {has_i8}"
             _LOG(f"K31_SHARED_LATE: {'the shared output joins after the up-projection' if ok else 'kept the early join'}"
                  f" ({why})")
-    return ok
+    return ok and (not LATE or (many and LATE_MANY))
 
 
 _LATE_SAID = [False]
@@ -3505,11 +3531,43 @@ def _patch_model(module) -> None:
             """K31_LATE: the previous layer's late share (landed beside this layer's attention) goes into the attention
             output, or into the stored block state the previous layer ended, before this layer's MoE input mix."""
             lt = _LT[0]
-            if lt is not None and lt.pend is not None:
-                hidden_states = lt.join(self.layer_idx, hidden_states, residual)
-            return orig_pan(self, hidden_states, residual, prefix_sum)
+            if lt is not None and (lt.pend is not None or getattr(lt, "pend2", None) or getattr(lt, "posted", None) or
+                                   getattr(lt, "land_pend", None) or getattr(lt, "used", None)):
+                hidden_states = lt.join(self.layer_idx, hidden_states, residual)   # (used: the last layer joins the
+            return orig_pan(self, hidden_states, residual, prefix_sum)              #  late streams a forward forked)
         dlate._post_attn_norm = _post_attn_norm_late
+        if os.environ.get("K31_LATE_OPERAND", "0") not in ("", "0"):
+            orig_pre_l = dlate._pre_attn_norm
+
+            def _pre_attn_norm_late(self, hidden_states, residual, prefix_sum):
+                """K31_LATE_OPERAND: this layer's AttnRes operands (the running sum the MoE input mix adds the attention
+                output to in place, the stored blocks), for a late landing behind its in_proj (latetier.attn_hook)"""
+                out = orig_pre_l(self, hidden_states, residual, prefix_sum)
+                lt = _LT[0]
+                if lt is not None and hasattr(lt, "note_ops"):
+                    lt.note_ops(self.layer_idx, out[1], out[2], bool(getattr(self, "is_block_write_layer", False)))
+                return out
+            dlate._pre_attn_norm = _pre_attn_norm_late
         dlate._k31_late = True
+        mdl_l = module.KimiLinearModel
+        if not getattr(mdl_l, "_k31_late_end", False):
+            orig_mf_l = mdl_l.forward
+
+            def model_forward_late(self, *a, **kw):
+                """K31_LATE: the forward's epilogue, after every callback that can fork a late stream: a late stream
+                still forked here (the last MoE layer's join normally joined them all) is joined on the forward's
+                stream, counted and logged once (a capture must end with none open; a review's backstop, 12-17)"""
+                out = orig_mf_l(self, *a, **kw)
+                lt = _LT[0]
+                if lt is not None and getattr(lt, "used", None):
+                    lt.n_backstop = getattr(lt, "n_backstop", 0) + 1
+                    if lt.n_backstop == 1:
+                        _LOG(f"K31_LATE: the forward ended with {len(lt.used)} late stream(s) still forked: joined "
+                             f"at its end (the backstop; the last MoE layer's join should have)")
+                    lt._join_used(torch.cuda.current_stream())
+                return out
+            mdl_l.forward = model_forward_late
+            mdl_l._k31_late_end = True
     if not DEFER and not SHARED_SIDE and not DECODE_SPLIT:
         return
     cls = module.KimiMoE
@@ -3727,7 +3785,7 @@ def _patch_model(module) -> None:
         i8 = getattr(getattr(rot, "up_proj", None), "_k31_i8", None) if rot is not None else None
         # whether a lean call's receiver will be the staged up-projection (k_up_rows)
         up_rows = box["ev"] is not None and box.get("duo") is None and i8 is not None and \
-            getattr(rot, "norm", None) is not None and _LT[0] is None
+            getattr(rot, "norm", None) is not None and (_LT[0] is None or _LT[0].fused)
         # K31_LS_UP_AHEAD: only a layer's first call. The finish's word holds step x 256 + layer, the same for every call
         # of a prompt step's layer: a later call's k_up_rows would find the first call's and read its own partial too
         # early (L13b: the stations apart from the first prompt step on)
@@ -3752,9 +3810,14 @@ def _patch_model(module) -> None:
                     else:
                         main.wait_event(box["ev"])          # the shared output is complete (k_up_rows reads it first)
                     _FIN.pop("rstd", None)
+                    # K31_LATE (latetier.LsTier): a call that sent a late job has its receiver keep y_r
+                    lt = _LT[0] if _LT[0] is not None and _LT[0].arm(self.experts._k31.idx, num_tokens) else None
                     y = ls.exchange_lean(self.experts._k31.idx, final, h, box["out"], rot.norm.weight, i8[0],
                                              rot.norm.variance_epsilon, row0=_SPLIT["row0"], call=_SPLIT["call"],
                                              xs=box.get("half", False), **kw)
+                    if lt is not None:                      # its late rows both ways, its landing (late stream)
+                        lt.after_receiver(self.experts._k31.idx, final, rot, i8, bool(kw.get("own_done")) and ls.up_flow,
+                                          main)
                     return y.view(num_tokens, hidden_size)
                 if box.get("half"):                         # (the peer's half from its slot, summed with ours)
                     main.wait_event(box["ev"])
@@ -3817,7 +3880,7 @@ def _patch_model(module) -> None:
         """K31_LS_MANY_UP: the end of a decode batch's MoE layer in one kernel (lockstep.exchange_up_many), or None: one
         dense chunk, an int8 up-projection that would add in its epilogue, its shared output there."""
         from . import upmany
-        if not upmany.ON or len(chunks) != 1 or not _late_ok(self):
+        if not upmany.ON or len(chunks) != 1 or not _late_ok(self, many=True):
             return None
         box, rot = fronts[0][3], self.routed_output_transform
         norm = getattr(rot, "norm", None)
@@ -3849,8 +3912,8 @@ def _patch_model(module) -> None:
                 fronts, lds = [], []
                 _JT["front"] = JOINT_FRONT and _joint_front_ok(self, T, blocks)
                 # K31_LS_MANY_HALF: one dense chunk, the band's joint finish as its sender, the receive in one kernel
-                _JT["halves"] = len(chunks) == 1 and BAND_J and _ls() is not None and _ls().many_half(T) and _late_ok(self) \
-                    and st.band_map is not None and getattr(st, "msum", None) is not None
+                _JT["halves"] = len(chunks) == 1 and BAND_J and _ls() is not None and _ls().many_half(T) and \
+                    _late_ok(self, many=True) and st.band_map is not None and getattr(st, "msum", None) is not None
                 if _JT["halves"]:
                     _ls().begin_many(st.idx, T)
                 _JT["views"] = _nop().many_views(self, T) if _JT["front"] and len(chunks) == 1 else None    # K31_MANY_NOPREP
@@ -4236,6 +4299,36 @@ def _shelf_fill() -> None:
     shelf.start(LAYERS, layout, HI2, selfcheck=SELFCHECK)
 
 
+def _band_idle_start() -> None:
+    """K31_BAND_IDLE_S: the thread that parks the RTX band's service kernel while no step runs (from the end of
+    start-up on: the warm-up steps and graph capture never meet a kernel parked this way)."""
+    if BAND_IDLE_S <= 0 or _BULK[0] is None or _BAND.get("idle_thread") is not None:
+        return
+    import threading
+
+    def idle() -> bool:
+        return not _IN_EXEC[0] and time.time() - _LAST_STEP[0] >= BAND_IDLE_S
+
+    def loop() -> None:
+        look = min(max(BAND_IDLE_S / 4, 0.25), 5.0)
+        while True:
+            time.sleep(look)
+            b = _BULK[0]
+            try:
+                if b is not None and idle() and b.park_if(idle):
+                    if b.idle_parks <= 3 or b.idle_parks % 100 == 0:
+                        _LOG(f"band idle: no step for {BAND_IDLE_S:g} s, the RTX's service kernel parked "
+                             f"(idle park {b.idle_parks}); the next decode step restarts it")
+            except Exception as ex:                              # noqa: BLE001  (the next step's set_mode reports)
+                _LOG(f"band idle: park failed ({type(ex).__name__}: {ex})")
+
+    _LAST_STEP[0] = time.time()
+    t = threading.Thread(target=loop, name="k31-band-idle", daemon=True)
+    _BAND["idle_thread"] = t
+    t.start()
+    _LOG(f"band idle: the RTX's service kernel parks after {BAND_IDLE_S:g} s without a step (K31_BAND_IDLE_S)")
+
+
 def _patch_worker(module) -> None:
     """The residency starts ticking when the worker's start-up (profile run, kernel warm-up steps, graph capture; or
     the eager path) is over: residency.start_serving, also when start-up fails part-way."""
@@ -4261,6 +4354,7 @@ def _patch_worker(module) -> None:
             if os.environ.get("K31_ACC_LEDGER", ""):  # the ledger's flusher may make CUDA calls from here on
                 from . import ledger
                 ledger.serving()
+            _band_idle_start()                       # K31_BAND_IDLE_S: idle parks from here on
     compile_or_warm_up_model._k31 = True
     cls.compile_or_warm_up_model = compile_or_warm_up_model
 
@@ -4311,6 +4405,19 @@ if _LSK.KDA_HEADS:
     _prev_kh = PATCHES.get(_mgr)
     _fn_kh = lambda m: __import__("k31_engine.kdaheads", fromlist=["patch_manager"]).patch_manager(m)   # noqa: E731
     PATCHES[_mgr] = _fn_kh if _prev_kh is None else (lambda m, _a=_prev_kh, _b=_fn_kh: (_a(m), _b(m)))
+# K31_PROMPT_FOLD=1 (fold.py): a prompt's last 1-64 tokens read with its last piece, the KDA state at its last 64-token
+# boundary saved from inside it: the scheduler's split rule (its innermost wrapper) and schedule (its outermost), the
+# KDA groups' managers, the model runner and vLLM's checkpoint metadata
+if os.environ.get("K31_PROMPT_FOLD", "0") == "1":
+    from . import fold as _fold
+    _sc = "vllm.v1.core.sched.scheduler"
+    PATCHES[_sc] = lambda m, _a=PATCHES.get(_sc): (_fold.patch_split(m), _a(m) if _a is not None else None,
+                                                    _fold.patch_schedule(m))
+    for _name, _fn in (("vllm.v1.core.single_type_kv_cache_manager", _fold.patch_manager),
+                       ("vllm.model_executor.layers.mamba.checkpoint", _fold.patch_checkpoint),
+                       ("vllm.v1.worker.gpu.model_runner", _fold.patch_runner)):
+        _prev = PATCHES.get(_name)
+        PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
 # K31_COMMIT_SIDE=1 (commitside.py; round 7, item 3): a decode step's postprocess_state (RecoverSSM's KDA state commit,
 # the align postprocess) beside the drafter
 if os.environ.get("K31_COMMIT_SIDE", "0") == "1":

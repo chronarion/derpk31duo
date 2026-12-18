@@ -31,6 +31,20 @@ constexpr int UNIT_U4 = 32 * SPW;      // uint4 per (group, k-block) unit: 2 KB
 constexpr int MAXT = 8;                // rows (tokens) per call
 constexpr int MAXP = 4;                // pieces (blocks) a group may span
 
+// A receiver's input checksum mismatch (window LTF, 12-17): the count ([1]), the first one's sequence ([7], step x 256 +
+// layer tag, as duok's receive records it) and, with duo_up_set_mm_ring's ring (mapped host memory: [0] the count, then
+// up to 255 sequences), every one's sequence. Only the mismatch branch runs it.
+__device__ unsigned *g_mm_ring = nullptr;
+__device__ __noinline__ void mm_note(int *status, uint64_t seq) {
+  atomicAdd(status + 1, 1);
+  atomicCAS((unsigned *)status + 7, 0u, (unsigned)seq);
+  unsigned *r = g_mm_ring;
+  if (r != nullptr) {
+    const unsigned i = atomicAdd(r, 1u);
+    if (i < 255u) r[1 + i] = (unsigned)seq;
+  }
+}
+
 DEV float bf(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
 DEV uint16_t to_bf(float f) {
   __nv_bfloat16 h = __float2bfloat16_rn(f);
@@ -135,6 +149,9 @@ struct UpArgs {
   const uint64_t *own_done = nullptr; // duo_up_staged4 (K31_LS_UP_AHEAD): launched while this station's band finish
                                       // still works: c_own is complete once this word holds the call's sequence
   const uint64_t *s_own_done = nullptr;   // k_up_land: s_own is complete once this word holds it (null: it is already)
+  int nofence = 0;                    // K31_LS_RECV_NOFENCE=1: no system fence behind the markers' acquire (recv_nofence)
+  uint16_t *yr = nullptr;  // K31_LATE (docs/late-tier.md): [T][N] bf16, the routed up-projection's output before the
+                           // shared rows are added (the bf16 o of y's formula); null: nothing stored
 };
 
 constexpr int UP_MAX_PEERS = 7;
@@ -268,7 +285,7 @@ __global__ void __launch_bounds__(NW * 32, 1) k_up_staged(UpArgs a, int units_ma
     while (!marker_seen(mk, a.seq)) {
       if ((long long)(gtime() - t0) > a.timeout_ns) { atomicAdd(a.status, 1); break; }
     }
-    __threadfence_system();                  // the peer's data after its marker, at system scope
+    if (!a.nofence) __threadfence_system();  // the peer's data after its marker (round 12: K31_LS_RECV_NOFENCE)
     if (a.stamps && blockIdx.x == 0) a.stamps[2] = gtime();
   }
   __syncthreads();
@@ -391,7 +408,7 @@ __global__ void __launch_bounds__(NW * 32, 1) k_up_staged(UpArgs a, int units_ma
     while (!marker_seen(mk, a.seq)) {
       if ((long long)(gtime() - t0) > a.timeout_ns) { atomicAdd(a.status, 1); break; }
     }
-    __threadfence_system();                  // the peer's data after its marker, at system scope
+    if (!a.nofence) __threadfence_system();  // the peer's data after its marker (round 12: K31_LS_RECV_NOFENCE)
     if (a.stamps && blockIdx.x == 0) a.stamps[3] = gtime();
   }
   __syncthreads();                                    // (x is dead from here: the reduction buffers overlay it)
@@ -472,6 +489,7 @@ __global__ void __launch_bounds__(NW * 32, 1) k_up_staged(UpArgs a, int units_ma
       for (int p = 0; p < npc[bj]; p++) v += __ldcg(&a.part[((size_t)(g0 + bj) * MAXP + p) * FR + ii]);
     const uint16_t o = to_bf(v * esc[u]);
     a.y[(size_t)em[u] * N + erow[u]] = to_bf(esh[u] + bf(o));
+    if (a.yr) a.yr[(size_t)em[u] * N + erow[u]] = o;
   }
   if (a.stamps && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
 }
@@ -571,11 +589,11 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows(UpArgs a) {
     while (ok && !marker_seen(tr + 24, seq))
       if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) ok = false;
     if (g == 1) atomicAdd(a.status, 1);      // (this wait's own bound: [0] counts it)
-    __threadfence_system();                  // the peer's data after its marker, at system scope
+    if (!a.nofence) __threadfence_system();  // the peer's data after its marker (round 12: K31_LS_RECV_NOFENCE)
     if (ok && blockIdx.x == 0) {
       const volatile uint64_t *pt = (const volatile uint64_t *)tr;
       const unsigned long long own = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
-      if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) atomicAdd(a.status + 1, 1);
+      if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) mm_note(a.status, seq);
       if (a.my_cks != nullptr && ((pt[2] ^ own) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
       // the peer's control byte (lockstep.py peer_byte), in the first MoE layer only (tag 1): every message of a forward
       // carries it, and this kernel's end waits for a store to host memory (0.9 us)
@@ -735,7 +753,7 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows(UpArgs a) {
     while (!marker_seen(mk, seq))
       if ((++sp & 255u) == 0u && (g = up_give_up(t0, a.timeout_ns, a.status, F)) != 0) { s_got = 0; break; }
     if (g == 1) atomicAdd(a.status, 1);
-    __threadfence_system();                  // the peer's data after its marker, at system scope
+    if (!a.nofence) __threadfence_system();  // the peer's data after its marker (round 12: K31_LS_RECV_NOFENCE)
     if (stp && blockIdx.x == 0) a.stamps[3] = gtime();
   }
   __syncthreads();                                                   // x is dead: the warps' sums overlay it
@@ -769,6 +787,7 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows(UpArgs a) {
     }
     const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
     a.y[(size_t)em[u] * N + erow[u]] = to_bf(__fadd_rn(esh[u], bf(o)));
+    if (a.yr) a.yr[(size_t)em[u] * N + erow[u]] = o;
   }
   if (a.bstamps) {
     __syncthreads();
@@ -871,7 +890,7 @@ __global__ void __maxnreg__(88) k_up_ahead(UpArgs a) {
       if (ok && blockIdx.x == 0) {           // (k_up_rows': the checksums, the plan word's low 56 bits, the control byte)
         const volatile uint64_t *pt = (const volatile uint64_t *)tr;
         const unsigned long long own = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
-        if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) atomicAdd(a.status + 1, 1);
+        if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) mm_note(a.status, seq);
         if (a.my_cks != nullptr && ((pt[2] ^ own) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
         if (F != 0u && (seq & 127ull) == 1ull)
           *(volatile int *)(a.status + 12 + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56));
@@ -1059,6 +1078,7 @@ __global__ void __maxnreg__(88) k_up_ahead(UpArgs a) {
       const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
       const uint16_t yv = to_bf(__fadd_rn(esh[u], bf(o)));
       if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
+      if (real && a.yr) a.yr[(size_t)em[u] * N + erow[u]] = o;
     }
   }
   if (stp && threadIdx.x == 0) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
@@ -1365,12 +1385,13 @@ __global__ void __maxnreg__((MT > MAXT3 ? 112 : 96)) k_up_land(UpArgs a, const _
       const uint16_t o = to_bf(__fmul_rn(v, esc[u]));
       const uint16_t yv = to_bf(__fadd_rn(esh[u], bf(o)));
       if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
+      if (real && a.yr) a.yr[(size_t)em[u] * N + erow[u]] = o;
     }
   }
   if (tid == 0) {
     if (blockIdx.x == 0 && ok && a.my_cks != nullptr) {
       // (k_up_rows': the checksums, the plan word's low 56 bits, the control byte)
-      if (ck[0] != ck[3] || ck[1] != ck[4]) atomicAdd(a.status + 1, 1);
+      if (ck[0] != ck[3] || ck[1] != ck[4]) mm_note(a.status, seq);
       if (((ck[2] ^ ck[5]) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
       if (F != 0u && (seq & 127ull) == 1ull)
         *(volatile int *)(a.status + 12 + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(ck[2] >> 56));
@@ -1492,7 +1513,7 @@ __global__ void __maxnreg__(96) k_up_flow(UpArgs a, const __grid_constant__ CUte
       const unsigned long long plan = a.owner_p != nullptr ? *(const volatile unsigned long long *)a.owner_p : a.my_owner;
       if (ok) {                              // (k_up_rows': the checksums, the plan word's low 56 bits, the control byte)
         const unsigned long long theirs = pt[2];
-        if (pt[0] != mc[0] || pt[1] != mc[1]) atomicAdd(a.status + 1, 1);
+        if (pt[0] != mc[0] || pt[1] != mc[1]) mm_note(a.status, seq);
         if (((theirs ^ plan) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
         if (F != 0u && (seq & 127ull) == 1ull)
           *(volatile int *)(a.status + 12 + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(theirs >> 56));
@@ -1644,6 +1665,7 @@ __global__ void __maxnreg__(96) k_up_flow(UpArgs a, const __grid_constant__ CUte
       if (a.s_peer) sh = bf(to_bf(__fadd_rn(sh, px[u])));
       const uint16_t yv = to_bf(__fadd_rn(sh, bf(o)));
       if (real) a.y[(size_t)em[u] * N + erow[u]] = yv;
+      if (real && a.yr) a.yr[(size_t)em[u] * N + erow[u]] = o;
     }
   }
   if (tid == 0 && stp) atomicMax((unsigned long long *)&a.stamps[4], (unsigned long long)gtime());
@@ -1744,7 +1766,7 @@ __global__ void __launch_bounds__(NW3 * 32, 1) k_up_rows_n(UpArgsN a) {
       for (int p = 0; p < np; p++) {
         if (!(got_mask & (1u << p))) continue;
         const volatile uint64_t *pt = (const volatile uint64_t *)(a.c_peers[p] + (size_t)T * K * 2);
-        if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) atomicAdd(a.status + 1, 1);
+        if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) mm_note(a.status, seq);
         if (a.my_cks != nullptr && ((pt[2] ^ own) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
         if (F != 0u && (seq & 127ull) == 1ull)
           *(volatile int *)(a.status + 12 + 4 * p + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56));
@@ -2040,7 +2062,7 @@ __global__ void __maxnreg__(88) k_up_ahead_n(UpArgsN a) {
         for (int p = 0; p < np; p++) {
           if (!(got_mask & (1u << p))) continue;
           const volatile uint64_t *pt = (const volatile uint64_t *)(a.c_peers[p] + (size_t)T * K * 2);
-          if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) atomicAdd(a.status + 1, 1);
+          if (a.my_cks != nullptr && (pt[0] != a.my_cks[0] || pt[1] != a.my_cks[1])) mm_note(a.status, seq);
           if (a.my_cks != nullptr && ((pt[2] ^ own) & 0x00ffffffffffffffull) != 0ull) atomicAdd(a.status + 2, 1);
           if (F != 0u && (seq & 127ull) == 1ull)
             *(volatile int *)(a.status + 12 + 4 * p + (F & 3u)) = (int)(((F & 0xffffffu) << 8) | (unsigned)(pt[2] >> 56));
@@ -3016,7 +3038,27 @@ static const CUtensorMap *up_map(const void *w, int N, int K) {
   return &(maps[key] = t);
 }
 
+#include <stdlib.h>
+// K31_LS_RECV_NOFENCE=1 (off by default; round 12): no system fence behind a receiver's ld.acquire.sys of the peer's
+// marker. The acquire load alone orders the reads after it; the fence only adds a store-side wait over C2C.
+static int recv_nofence() {
+  static const int v = [] {
+    const char *e = getenv("K31_LS_RECV_NOFENCE");
+    return e != nullptr && e[0] == '1' && e[1] == 0 ? 1 : 0;
+  }();
+  return v;
+}
+
 extern "C" {
+
+// K31_LATE (docs/late-tier.md): the next launch of any duo_up_staged* stores the routed output's bf16 (UpArgs::yr) at
+// yr ([T][N] bf16 of the caller's); the setting is consumed by that launch (a null or no call: nothing stored, the
+// kernels' arithmetic and outputs as before). The lockstep sets it only for a (layer, call) that sent a late job.
+static void *g_yr = nullptr;
+void duo_up_set_yr(void *yr) { g_yr = yr; }
+// the mismatch ring (mapped host memory, 256 words; null: none) for every receiver's mismatch branch (mm_note)
+void duo_up_set_mm_ring(void *r) { unsigned *p = (unsigned *)r; cudaMemcpyToSymbol(g_mm_ring, &p, sizeof(p)); }
+static uint16_t *take_yr() { uint16_t *p = (uint16_t *)g_yr; g_yr = nullptr; return p; }
 
 // the dynamic shared memory one block needs (units of this grid, then x / the reduction buffers)
 size_t duo_up_smem(int N, int K, int nblocks) {
@@ -3041,6 +3083,8 @@ int duo_up_staged(cudaStream_t st, const void *w, const float *scale, const void
     UpArgs a{(const uint4 *)w, scale, (const uint16_t *)c_own, (const uint8_t *)c_peer, (const uint16_t *)s_own,
              (const uint8_t *)s_peer, (const uint16_t *)g, eps, T, N, K, seq, (uint16_t *)y, part, cnt, stamps,
              timeout_ns, status, bstamps, (const uint64_t *)seq_ctr, (const unsigned long long *)my_cks, my_owner};
+    a.nofence = recv_nofence();
+    a.yr = take_yr();
     if (nblocks == -1) k_up_rows<true><<<(N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
     else k_up_rows<false><<<(N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
     return cudaGetLastError() == cudaSuccess ? 0 : -4;
@@ -3055,6 +3099,8 @@ int duo_up_staged(cudaStream_t st, const void *w, const float *scale, const void
   UpArgs a{(const uint4 *)w, scale, (const uint16_t *)c_own, (const uint8_t *)c_peer, (const uint16_t *)s_own,
            (const uint8_t *)s_peer, (const uint16_t *)g, eps, T, N, K, seq, (uint16_t *)y, part, cnt, stamps,
            timeout_ns, status, nullptr, nullptr, nullptr, 0ull};
+  a.nofence = recv_nofence();
+  a.yr = take_yr();
   const int umax = (total + nblocks - 1) / nblocks;
   k_up_staged<<<nblocks, NW * 32, smem, st>>>(a, umax);
   return cudaGetLastError() == cudaSuccess ? 0 : -4;
@@ -3074,6 +3120,8 @@ int duo_up_staged2(cudaStream_t st, const void *w, const float *scale, const voi
              (const uint8_t *)s_peer, (const uint16_t *)g, eps, T, N, K, seq, (uint16_t *)y, part, cnt, stamps,
              timeout_ns, status, bstamps, (const uint64_t *)seq_ctr, (const unsigned long long *)my_cks, 0ull,
              (const unsigned long long *)owner_p};
+    a.nofence = recv_nofence();
+    a.yr = take_yr();
     if (nblocks == -1) k_up_rows<true><<<(N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
     else k_up_rows<false><<<(N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
     return cudaGetLastError() == cudaSuccess ? 0 : -4;
@@ -3088,6 +3136,8 @@ int duo_up_staged2(cudaStream_t st, const void *w, const float *scale, const voi
   UpArgs a{(const uint4 *)w, scale, (const uint16_t *)c_own, (const uint8_t *)c_peer, (const uint16_t *)s_own,
            (const uint8_t *)s_peer, (const uint16_t *)g, eps, T, N, K, seq, (uint16_t *)y, part, cnt, stamps,
            timeout_ns, status, nullptr, nullptr, nullptr, 0ull};
+  a.nofence = recv_nofence();
+  a.yr = take_yr();
   const int umax = (total + nblocks - 1) / nblocks;
   k_up_staged<<<nblocks, NW * 32, smem, st>>>(a, umax);
   return cudaGetLastError() == cudaSuccess ? 0 : -4;
@@ -3108,6 +3158,8 @@ int duo_up_staged3(cudaStream_t st, const void *w, const float *scale, const voi
              (const uint8_t *)s_peer, (const uint16_t *)g, eps, T, N, K, seq, (uint16_t *)y, part, cnt, stamps,
              timeout_ns, status, bstamps, (const uint64_t *)seq_ctr, (const unsigned long long *)my_cks, 0ull,
              (const unsigned long long *)owner_p, stamp_mask, seq_col};
+    a.nofence = recv_nofence();
+    a.yr = take_yr();
     if (nblocks == -1) k_up_rows<true><<<(N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
     else k_up_rows<false><<<(N / 16 + NS3 - 1) / NS3, NW3 * 32, smem, st>>>(a);
     return cudaGetLastError() == cudaSuccess ? 0 : -4;
@@ -3122,6 +3174,8 @@ int duo_up_staged3(cudaStream_t st, const void *w, const float *scale, const voi
   UpArgs a{(const uint4 *)w, scale, (const uint16_t *)c_own, (const uint8_t *)c_peer, (const uint16_t *)s_own,
            (const uint8_t *)s_peer, (const uint16_t *)g, eps, T, N, K, seq, (uint16_t *)y, part, cnt, stamps,
            timeout_ns, status, nullptr, nullptr, nullptr, 0ull};
+  a.nofence = recv_nofence();
+  a.yr = take_yr();
   const int umax = (total + nblocks - 1) / nblocks;
   k_up_staged<<<nblocks, NW * 32, smem, st>>>(a, umax);
   return cudaGetLastError() == cudaSuccess ? 0 : -4;
@@ -3187,6 +3241,8 @@ int duo_up_staged4(cudaStream_t st, const void *w, const float *scale, const voi
            timeout_ns, status, nullptr, (const uint64_t *)seq_ctr, (const unsigned long long *)my_cks, 0ull,
            (const unsigned long long *)owner_p, stamp_mask, seq_col, (const uint64_t *)own_done,
            (const uint64_t *)s_own_done};
+  a.nofence = recv_nofence();
+  a.yr = take_yr();
   cudaLaunchConfig_t cfg = {};
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;

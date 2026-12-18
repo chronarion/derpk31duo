@@ -23,7 +23,10 @@ copies its task table (k31_engine/mmdtab.build) into the block first, in both ar
 CODE=1: two arms of the same kernel, "cold" as above (the fill, the prep and the predecessor's kernels run between two
 calls) and "warm": another call of it on other experts right before the stamped one (its stamps wiped in between), so
 that the SMs' instruction caches hold its code: what the kernel's code costs when it comes from the L2.
+WASH_LIB=<path to tests/wash.cu built as a library> (item 6's unit): the cold arm also runs wash.cu's four kernels of
+64 KB of straight code on every SM after the prep, as a layer's other kernels do to the SMs' instruction caches.
 """
+import ctypes
 import os
 import statistics
 import sys
@@ -101,6 +104,14 @@ ARMS = ("k2", "mmd") if MMD else ("cold", "warm") if CODE else ("",)
 symm = dg.get_symm_buffer_for_mega_moe(group, E, TMAX, c.K, c.H, c.I, activation="situ", mma_type="fp8xfp4")
 Y = torch.empty(TMAX, c.H, dtype=torch.bfloat16, device=dev)
 FL = torch.empty(256 << 20, dtype=torch.uint8, device=dev) if FLUSH else None
+WASH_LIB = os.environ.get("WASH_LIB", "")
+wash, WASH_ON = None, [False]
+if WASH_LIB:
+    _lw = ctypes.CDLL(WASH_LIB)
+    _lw.wash.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _scr = torch.ones(8, device=dev)
+    wash = lambda: _lw.wash(torch.cuda.current_stream().cuda_stream, _scr.data_ptr())     # noqa: E731
+    print(f"code wash between calls of the cold arm: {WASH_LIB}", flush=True)
 
 
 def cycles_per_us():
@@ -125,6 +136,8 @@ def call(x, ids, w, tab, T, other=None):
     if tab is not None:
         TABLE.copy_(tab)
     prepare_megamoe_inputs(x, w, ids, symm.x[:T], symm.x_sf[:T], symm.topk_idx[:T], symm.topk_weights[:T])
+    if WASH_ON[0]:
+        wash()
     if pre is not None:
         pre()
     dg.fp8_fp4_mega_moe(Y[:T], (W4[0], W4[1]), (W4[2], W4[3]), symm, fast_math=True, **kw)
@@ -191,6 +204,7 @@ gran = []
 results = {}
 RT = {(T, nd): routings(T, nd) for T in TS for nd in NDS}   # the same routings in every arm
 for arm in ARMS:
+    WASH_ON[0] = wash is not None and arm == "cold"
     if MMD:                                       # K2's code: the control bit off; MM-D: on
         if arm == "mmd":
             CTL[11] |= k31x.CTL_BIT

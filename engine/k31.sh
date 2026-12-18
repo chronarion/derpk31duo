@@ -41,6 +41,11 @@ if [ "${K31_POOL:-0}" = 1 ]; then
   CPUS=${POOL_CPUS:-0-71}
   BAND_CPUS=${BAND_CPUS:-22-23}
   export K31_POOL_HOST_CPUS=${K31_POOL_HOST_CPUS:-0-21}
+  # with the lockstep (K31_LS), its doorbell proxies move to the host cores' last two (docs/late-tier.md "Cores"): a
+  # proxy spins on its core, and none may share one with a pool thread (they move off it themselves: K31_LS_CORE_ONLY)
+  if [ -n "${K31_LS:-}" ] && [ "${K31_LS_CORE:-52}" -ge "${K31_POOL_CORE0:-24}" ]; then
+    export K31_LS_CORE=20 K31_LS_VSPLIT_CORE=21
+  fi
 fi
 IMG=${IMG:-vllm/vllm-openai:kimi-k31}
 MODEL=${MODEL:?set MODEL (the stripped checkpoint, store/run_kstrip.sh) in config.env}
@@ -246,6 +251,7 @@ log() { echo "[k31 $(date +%T)] $*"; }
 [ -n "${ROWS_NOTE:-}" ] && [ "${1:-}" = up ] && log "$ROWS_NOTE"        # (duo.env: the KDA layers' rows split off by default)
 [ -n "${COPY_NOTE:-}" ] && [ "${1:-}" = up ] && log "$COPY_NOTE"        # (duo.env: copy drafts off with CONTEXT=1M)
 [ -n "${LAND_NOTE:-}" ] && [ "${1:-}" = up ] && log "$LAND_NOTE"        # (duo.env: the landings beside the attention off)
+[ -n "${FOLD_NOTE:-}" ] && [ "${1:-}" = up ] && log "$FOLD_NOTE"        # (duo.env: the prompt fold off)
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
 # read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
@@ -289,6 +295,8 @@ band_up() {
     --memory 24g --ulimit core=0 --ulimit memlock=-1:-1 --user $RUN_AS -e HOME=/work/home -e CUDA_MODULE_LOADING=EAGER \
     -e BAND_READAHEAD=${BAND_READAHEAD:-0} -e K31_FADV_RANDOM=${K31_FADV_RANDOM:-0} -e K31_ODIRECT=${K31_ODIRECT:-1} \
     -e K31_BAND_RING=${K31_BAND_RING:-0} -e K31_BAND_PIPE=${K31_BAND_PIPE:-0} -e K31_BAND_AHEAD=${K31_BAND_AHEAD:-0} \
+    -e K31_BAND_AHEAD_MODE=${K31_BAND_AHEAD_MODE:-0} -e K31_BAND_AHEAD_DEPTH=${K31_BAND_AHEAD_DEPTH:-8} \
+    -e K31_BAND_AHEAD_DECAY=${K31_BAND_AHEAD_DECAY:-614} \
     -e K31_BAND_BULK=${K31_BAND_BULK:-0} -e K31_BAND_BULK_ROWS=${K31_BAND_BULK_ROWS:-4096} \
     -e K31_BAND_BULK2=${K31_BAND_BULK2:-0} -e K31_BAND_BULK_LOG=${K31_BAND_BULK_LOG:-0} \
     --device nvidia.com/gpu=$RTX -v $REPO/sidecar:/work/code:ro -v $SIDECAR_BUILD:/work/build:ro \
@@ -435,6 +443,36 @@ up() {
       FORK_INC=$_k2
     fi
     log "MegaMoE: the K2 build (DRP_K2 ${K31_MM_K2_BITS:-13}) from $FORK_INC"
+  fi
+  # K31_MM_K2D=1 (DerpK31Duo 1.6 item 6, docs/mm-decode-trim.md): the K2D build (overlay/megamoe_k31_k2d: K2's headers
+  # with less code on a decode call's path, in the decode instantiations alone (BLOCK_M 16 / 32); the same tasks and
+  # bits; DRP_K2D 2 = the task lookup by chunk totals; a separate JIT instantiation of every MegaMoE kernel). On K2
+  # (K31_MM_K2=1). K31_MM_K2D_BITS=N serves other bits (a copy of the K2D kernel header with "#define DRP_K2D N" in
+  # front, in $STATE/megamoe_k2d_bN; bit 8 = the warm pass: each epilogue warp runs its first up and down task dry
+  # before the real one, same bits; 10 = the default 2 with it)
+  if [ "${K31_MM_K2D:-0}" = 1 ]; then
+    [ "${K31_MM_K2:-0}" = 1 ] || { log "K31_MM_K2D needs K31_MM_K2=1 (K2D is the K2 build with the decode trims)"; return 1; }
+    [ -z "${K31_MM_K2_BITS:-}" ] || { log "K31_MM_K2D and K31_MM_K2_BITS are separate builds"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_k2d/include/deep_gemm
+    if [ -n "${K31_MM_K2D_BITS:-}" ]; then
+      [[ "$K31_MM_K2D_BITS" =~ ^([0-9]|1[0-5])$ ]] || { log "K31_MM_K2D_BITS=$K31_MM_K2D_BITS: 0-15 (bit 8: the warm pass)"; return 1; }
+      _k2d=$STATE/megamoe_k2d_b$K31_MM_K2D_BITS
+      mkdir -p $_k2d/impls $_k2d/scheduler || return 1
+      { echo "#define DRP_K2D $K31_MM_K2D_BITS"; cat $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh; } > $_k2d/impls/sm100_fp8_fp4_mega_moe_situ.cuh || return 1
+      cp $FORK_INC/scheduler/mega_moe.cuh $_k2d/scheduler/mega_moe.cuh || return 1
+      FORK_INC=$_k2d
+    fi
+    log "MegaMoE: the K2D build (DRP_K2D ${K31_MM_K2D_BITS:-2}) from $FORK_INC"
+  elif [ -n "${K31_MM_K2D_BITS:-}" ]; then
+    log "K31_MM_K2D_BITS needs K31_MM_K2D=1"; return 1
+  fi
+  # K31_MM_GO=1 (docs/hq.md, "MegaMoE by words"; with K31_HQ_CHAIN): the K2 build whose decode calls start on their inputs'
+  # words and compute the staged experts last (overlay/megamoe_k31_go; a separate JIT instantiation)
+  if [ "${K31_MM_GO:-0}" = 1 ]; then
+    [ "${K31_MM_K2D:-0}" = 1 ] && { log "K31_MM_GO and K31_MM_K2D are separate builds of K2's headers (megamoe_k31_go, megamoe_k31_k2d): one at a time"; return 1; }
+    [ "${K31_MM_K2:-0}" = 1 ] && [ -z "${K31_MM_K2_BITS:-}" ] || { log "K31_MM_GO needs K31_MM_K2=1 without K31_MM_K2_BITS"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_go/include/deep_gemm
+    log "MegaMoE: K31_MM_GO's build from $FORK_INC"
   fi
   # K31_RES_PROMPT_BESIDE=1 (residency.py; the duo profile's default since 1.8, docs/prefill.md): a prompt piece's
   # residency sub-tick at the end of its layer, its merges and map writes beside the next layer's attention, each layer

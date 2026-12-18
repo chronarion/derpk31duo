@@ -97,6 +97,7 @@ struct Args {                                // k31_engine/i8rows.py _Args has t
   unsigned stamp_mask;
   int lag;                                   // a block that started early refills a buffer this many rounds after its
                                              // own (1: at once, as the others)
+  int nofence;                               // K31_LS_RECV_NOFENCE=1: no system fence behind the trailers' acquire
 };
 
 // Multi-peer ArgsN (N = 2..8; docs/nway-reduction.md): arbitrary per-rank ring-buffer slices in global rank order
@@ -428,7 +429,9 @@ __global__ void __launch_bounds__(Shape<G>::NT, 1) k_i8_rows(const Args a, const
           if (g == 1) atomicAdd(a.status, 1);
           break;                             // (the lockstep is broken: the forward's rows are never used)
         }
-        __threadfence_system();
+        // (round 12, K31_LS_RECV_NOFENCE=1: no system fence here. ld_sys is ld.acquire.sys, the whole acquire; the
+        // columns are loaded past the L1. The fence is a store-side wait over C2C on the path of a layer's messages.)
+        if (!a.nofence) __threadfence_system();
         set_flag(&s_there[i]);
       }
       __syncwarp();

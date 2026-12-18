@@ -61,7 +61,51 @@ for env, name in (({"K31_I8_ACC": "0"}, "K31_I8_ACC=0"), ({"K31_FUSE_UP": "1"}, 
     check(f"_late_ok with {name}: the early join (the transform adds another way)", isinstance(got, tuple) and
           got[0] == 0, f"({got})")
 
+# K31_LATE_MANY (12-17, the C4 item): a decode batch of 9-24 rows (many=True) keeps its late MoE end under K31_LATE (the
+# tier sends nothing from such a batch); a one-call layer keeps the early join; K31_LATE_MANY=0: the old answer
+MANY = r"""
+import sys
+sys.path.insert(0, %r)
+from k31_engine import hook
+class O: pass
+def mk(i8=True):
+    m = O(); m.routed_output_transform = O(); m.routed_output_transform.up_proj = O()
+    m.routed_output_transform.up_proj._k31_i8 = (object(), 7168) if i8 else None
+    m.routed_output_transform.up_proj.bias = None
+    return m
+m = mk()
+print("RESULT", int(hook._late_ok(m, many=True)), int(hook._late_ok(m)), int(hook._late_ok(mk(False), many=True)))
+""" % ENGINE
+
+
+def probe_many(env):
+    e = dict(os.environ)
+    for k in ("K31_LATE", "K31_LATE_MANY", "K31_I8_ACC", "K31_FUSE_UP"):
+        e.pop(k, None)
+    e.update(env)
+    r = subprocess.run([sys.executable, "-c", MANY], capture_output=True, text=True, env=e, timeout=300)
+    m = re.search(r"RESULT (\d) (\d) (\d)", r.stdout)
+    return tuple(int(v) for v in m.groups()) if m else (r.stdout[-300:] + r.stderr[-600:])
+
+
+for env, want, name in (({}, (1, 1, 0), "no late tier: both late"),
+                        ({"K31_LATE": "1"}, (1, 0, 0), "K31_LATE=1: batches of 9-24 rows late, one call early"),
+                        ({"K31_LATE": "1", "K31_LATE_MANY": "0"}, (0, 0, 0), "K31_LATE=1 K31_LATE_MANY=0: both early "
+                         "(windows LTG2 and LTB0)"),
+                        ({"K31_LATE": "1", "K31_FUSE_UP": "1"}, (0, 0, 0), "K31_LATE=1 K31_FUSE_UP=1: both early")):
+    got = probe_many(env)
+    check(f"_late_ok(many) with {name}", got == want, f"({got}, want {want})")
+
 src = open(os.path.join(ENGINE, "k31_engine", "hook.py")).read()
+i = src.index("    def _many_up(self, ls, st, chunks, fronts, routed, h, main):")
+mu = src[i:src.index("\n    def ", i + 10)]
+i = src.index("    def joint_forward(self, st, hidden_states, level=None):")
+jh = src[i:src.index("\n    def ", i + 10)]
+ok = "not _late_ok(self, many=True)" in mu and re.search(r'_JT\["halves"\] = [^\n]*\n?[^\n]*_late_ok\(self, many=True\)',
+                                                           jh) is not None
+check("K31_LS_MANY_UP's and K31_LS_MANY_HALF's tests ask _late_ok(self, many=True); the three K31_SHARED_LATE sites "
+      "ask _late_ok(self)",
+      ok and len(re.findall(r"_late_ok\(self\)", src)) == 3)
 i = src.index("    def moe_shared_side(self, hidden_states):")
 body = src[i:src.index("\n    def ", i + 10)]
 late = re.search(r'if box\["ev"\] is not None and \(\(box\.get\("duo"\) is not None and _DUO\.JOIN == "late"\) or\s*'

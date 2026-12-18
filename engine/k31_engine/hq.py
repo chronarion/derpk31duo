@@ -11,11 +11,24 @@ ON = os.environ.get("K31_HQ", "0") == "1"
 PDL = os.environ.get("K31_PDL", "0") == "1"
 FORM = int(os.environ.get("K31_HQ_FORM", "2"))       # 2: k_hq; 3: k_hq3 (the latent rows first; docs/hq.md)
 RING = int(os.environ.get("K31_HQ_RING", "5" if FORM == 3 else "3"))   # rounds in flight per block (of 16 KB; 32 KB)
+# K31_HQ_RING8=2 (docs/hq-rows.md; 0, the default: off): calls of 8 rows with that many rounds in flight a block. With 3, a
+# block of form 2 takes 213 KB of shared memory at 8 rows and the routing front's block (28 KB, launched first) no longer
+# fits beside it on one SM: one block of the 152 waits for an SM, and the kernel runs in two waves. The same bits
+RING8 = int(os.environ.get("K31_HQ_RING8", "0"))
 # K31_CARVEOUT=1: our kernels ask for all of an SM's memory as shared memory. The driver picks the split between shared
 # memory and L1 per kernel, and a block only joins an SM whose split suits it: without this the routing front's block waits
 # 15 us for one of the merged kernel's SMs (tests/test_hq_gpu.py)
 CARVEOUT = os.environ.get("K31_CARVEOUT", "0") == "1"
 EARLY = ON and os.environ.get("K31_HQ_EARLY", "0") == "1"
+# K31_HQ_PIECES=1 (docs/hq.md, "h in pieces"; 0, the default: as 1.9): the merged kernel takes h in two copies, first the
+# words its blocks' first rounds read, and makes h's f16 pairs as each lane reads them instead of in a pass over h before
+# its first round. The same bits (unit HQSTEP's variant 2 and tests/test_hq_pieces.py); form 2 only
+PIECES_ENV = os.environ.get("K31_HQ_PIECES", "0")
+if PIECES_ENV not in ("0", "1"):
+    raise RuntimeError(f"K31_HQ_PIECES={PIECES_ENV}: 0 or 1")
+PIECES = PIECES_ENV == "1"
+if PIECES and FORM == 3:
+    raise RuntimeError("K31_HQ_PIECES=1 is for the merged kernel's form 2 (K31_HQ_FORM=2), not 3")
 _MARK: dict = {"ev": None, "idx": -1}
 NR, NL, NU, H = 896, 3584, 3072, 7168
 SUPPORTED_NU = (3072, 2048)
@@ -53,12 +66,26 @@ def lib():
                                f"{ctypes.sizeof(HqArgs)} B (rebuild it: duo/build.sh)")
         if l.hq_form(FORM):
             raise RuntimeError(f"K31_HQ_FORM={FORM}: 2 or 3")
+        if hasattr(l, "hq_pieces"):
+            l.hq_pieces.argtypes = [I]
+            l.hq_pieces.restype = I
+            if l.hq_pieces(int(PIECES)):
+                raise RuntimeError(f"K31_HQ_PIECES={int(PIECES)}: libhq.so refused it")
+        elif PIECES:
+            raise RuntimeError("K31_HQ_PIECES=1: libhq.so has no h in pieces (rebuild it: duo/build.sh)")
         if CARVEOUT and l.hq_carveout(100):
             raise RuntimeError("K31_CARVEOUT: libhq.so's kernels did not take it")
         out = (ctypes.c_int * 4)()
         l.hq_layout(out)
         _LIB["l"], _LIB["layout"] = l, tuple(out)
     return _LIB["l"]
+
+
+def set_pieces(on: bool) -> None:
+    """K31_HQ_PIECES at run time, for the launches from now on (tests/test_hq_pieces.py: off and on in one process)."""
+    l = lib()
+    if not hasattr(l, "hq_pieces") or l.hq_pieces(int(bool(on))):
+        raise RuntimeError(f"K31_HQ_PIECES={int(bool(on))}: libhq.so refused it (form 3, or built without it)")
 
 
 def scratch(dev):
@@ -81,6 +108,9 @@ def pack_router(w: torch.Tensor) -> torch.Tensor:
 
 def bind(model, log=_LOG) -> None:
     """Pack every MoE router's weight (the runner's load_model)."""
+    if PIECES:
+        log("K31_HQ_PIECES: h in pieces (the merged kernel copies h in two parts and makes its f16 pairs in the rounds; "
+            "the same bits)")
     n = nb = 0
     for m in model.modules():
         if hasattr(m, "gate") and hasattr(m, "experts") and getattr(m, "use_mega_moe", False):
@@ -92,7 +122,7 @@ def bind(model, log=_LOG) -> None:
                 nb += m.gate._k31_hq.numel() * 2
     lib()
     log(f"K31_HQ: {n} router weights packed ({nb / 1e9:.2f} GB more); lean decode calls of 1-8 rows on duo/hq.cu "
-        f"(ring {RING})")
+        f"(ring {RING}{f', {RING8} at 8 rows (K31_HQ_RING8)' if RING8 else ''})")
 
 
 def layout() -> tuple:
@@ -114,11 +144,13 @@ def launch(x, wr, latent, half, xq, xsf, *, cks=None, nrows=None, row0=0, words=
     act = torch.empty((T, nu), dtype=torch.bfloat16, device=dev)
     ptr = lambda t: t.data_ptr() if t is not None else None   # noqa: E731
     wl_, ctr, tag = words if words is not None else (None, None, 0)
+    r = (RING if ring is None else ring) if FORM == 3 else min(RING if ring is None else ring, 3 if T > 6 else 4)
+    if RING8 and ring is None and FORM != 3 and T >= 8:
+        r = RING8
     a = HqArgs(x.data_ptr(), wr.data_ptr(), latent.q.data_ptr(), half.wg, half.wu, latent.s.data_ptr(), half.sg, half.su,
                acc.data_ptr(), y.data_ptr(), xq.data_ptr(), xsf.data_ptr(), act.data_ptr(), cnt.data_ptr(), ptr(cks),
                ptr(nrows), wl_, ctr, stamps, times, int(row0), xq.stride(0), xsf.stride(0) * 4, int(tag), half.beta,
-               half.lbeta, T, (RING if ring is None else ring) if FORM == 3 else min(RING if ring is None else ring, 3 if T > 6 else 4),
-               int(stamp_mask), int(early))
+               half.lbeta, T, r, int(stamp_mask), int(early))
     l = lib()
     st = torch.cuda.current_stream().cuda_stream
     pdl_i = int(PDL if pdl is None else pdl)

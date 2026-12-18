@@ -22,7 +22,8 @@ import sys
 import types
 
 os.environ.update(K31_PREP_SIDE="1", K31_COMMIT_SIDE="1", K31_DRAFT_CTX_EARLY=os.environ.get("MODE", "2"),
-                  K31_LS_VSPLIT=os.environ.get("HALVES", "0"))       # (HALVES=1: the verify head by halves)
+                  K31_LS_VSPLIT=os.environ.get("HALVES", "0"),        # (HALVES=1: the verify head by halves)
+                  K31_DRAFT_CTX_FORK=os.environ.get("FORK", "head"))  # (FORK=end: the projection before the head)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -542,6 +543,21 @@ check("between the drafter and a plain step's forward, main launches only the tw
 check("forked beside the sampler in every verify step whose graph's size has been seen (all but the first of each "
       "batch size)", ctxearly._S["n"] == sum(k != "prompt" for k, *_ in spans) - 1 and ctxearly._S["inline"] == 2,
       f"({ctxearly._S['n']} forked, {ctxearly._S['inline']} inline)")
+
+# 2b. where the projection forks: before the step's verify head (K31_DRAFT_CTX_FORK=end), or after it
+heads = [i for i, op in enumerate(OPS) if op[2] == "lm head"]
+early = late = 0
+for h in heads:
+    f = max([i for i in range(h) if OPS[i][2] == "forward"], default=-1)          # this step's forward
+    nxt = min([i for i in range(h + 1, len(OPS)) if OPS[i][2] == "forward"], default=len(OPS))
+    early += any(OPS[i][2] == "cat aux" and OPS[i][1] != "main" for i in range(f + 1, h))
+    late += any(OPS[i][2] == "cat aux" and OPS[i][1] != "main" for i in range(h + 1, nxt))
+if ctxearly.FORK == "end":
+    check(f"K31_DRAFT_CTX_FORK=end: every fork before its step's verify head ({early} of {ctxearly._S['n']})",
+          early == ctxearly._S["n"] and late == 0, f"{late} after")
+else:
+    check(f"K31_DRAFT_CTX_FORK=head: every fork after its step's verify head ({late} of {ctxearly._S['n']})",
+          late == ctxearly._S["n"] and early == 0, f"{early} before")
 
 # 3. the context part's results: the unpatched drafter on the same steps
 for kind, so in SEQ:

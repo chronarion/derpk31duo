@@ -501,7 +501,7 @@ static void *proxy_main(void *arg) {
   while (!p->stop.load(std::memory_order_relaxed)) {
     for (size_t i = 0; i < n; i++) {
       duo_chan2 &c = p->chans[i];
-      if (c.part) {                                             // the next ring in parts (K31_FIN_PARTS)
+      if (c.part && !(c.ring & DUO_RING_WORD)) {                // the next ring in parts (K31_FIN_PARTS)
         const uint64_t want = last[i] + 1;
         const duo_desc *dd = (const duo_desc *)(c.bell + 1);
         const uint64_t *flag = (const uint64_t *)(dd + c.ring);
@@ -517,6 +517,41 @@ static void *proxy_main(void *arg) {
             continue;
           }
         }
+      }
+      if (c.ring & DUO_RING_WORD) {                             // word mode: the next ring's own word, nothing else
+        const uint32_t K = DUO_RING_K(c.ring);
+        uint64_t *slots = (uint64_t *)(c.bell + 1), *flag = slots + 2 * K;
+        for (;;) {
+          const uint64_t r = last[i] + 1, tag = r & 0xffull;
+          uint64_t w = __atomic_load_n(&slots[2 * ((r - 1) % K)], __ATOMIC_ACQUIRE);
+          bool hit = (w >> 56) == tag && (w & 0x00ffffff00000000ull) != 0, by_parts = false;
+          if (!hit && c.part) {
+            // by parts (K31_FIN_PARTS): every part stores the ring's word as its flag once its bytes are released, and
+            // the last of them the slot's word after their ticket; the flags are the fast way, the slot the sure one
+            // (a sender ahead of this thread may have set the next ring's flags over this one's)
+            w = __atomic_load_n(&flag[0], __ATOMIC_ACQUIRE);
+            const uint32_t flen = (uint32_t)((w >> 32) & 0xffffffull) << 4;
+            if ((w >> 56) == tag && flen > 32) {
+              const uint32_t parts = (flen - 32) / c.part;
+              uint32_t k = 1;
+              while (k < parts && k < 16 && __atomic_load_n(&flag[k], __ATOMIC_ACQUIRE) == w) k++;
+              hit = by_parts = k >= parts;
+            }
+          }
+          if (!hit) break;
+          const uint32_t len = (uint32_t)((w >> 32) & 0xffffffull) << 4;
+          const uint64_t off = w & 0xffffffffull;
+          // the message to every destination at its offset (the same in both regions); a failed queue pair: from then
+          // on nothing is sent, the rings acknowledged all the same (as the descriptors' path)
+          if (!dead) write_all(c, (uint32_t)off, off, len, by_parts);
+          // this ring's flags must not look like the ring's 256 later: the first is cleared while it still holds this
+          // ring's word (a next ring's flag lost to this store is found by its slot's word)
+          if (c.part && (__atomic_load_n(&flag[0], __ATOMIC_ACQUIRE) >> 56) == tag)
+            __atomic_store_n(&flag[0], 0ull, __ATOMIC_RELEASE);
+          last[i] = r;
+          __atomic_store_n(&c.bell->ack, r, __ATOMIC_RELEASE);   // (its line is the proxy's alone in word mode)
+        }
+        continue;
       }
       uint64_t s = __atomic_load_n(&c.bell->seq, __ATOMIC_ACQUIRE);
       if (s == last[i] || (c.part && s < last[i])) continue;    // (its bell comes after its parts)
@@ -575,6 +610,18 @@ extern "C" duo_proxy *duo_proxy_start_fanout(const duo_chan2 *chans, int nchans,
     const uint64_t s = __atomic_load_n(&chans[i].bell->seq, __ATOMIC_ACQUIRE);
     p->last.push_back(s);
     __atomic_store_n(&chans[i].bell->ack, s, __ATOMIC_RELEASE);
+    if (chans[i].ring & DUO_RING_WORD) {                         // word mode: K slots, offsets of 32 bits
+      const uint32_t K = DUO_RING_K(chans[i].ring);
+      size_t big = 0;
+      for (int j = 0; j < chans[i].ndests; j++)
+        if (chans[i].dests[j].src->len > big) big = chans[i].dests[j].src->len;
+      if (K < 1 || K > 128 || big > (1ull << 32)) {
+        fail("duo_proxy_start: channel %d: word mode needs 1..128 slots and source regions of at most 4 GiB (K %u, "
+             "region %zu bytes)", i, K, big);
+        delete p;
+        return nullptr;
+      }
+    }
   }
   p->core = core;
   if (pthread_create(&p->th, nullptr, proxy_main, p)) {

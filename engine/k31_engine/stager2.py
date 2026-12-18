@@ -287,6 +287,7 @@ __global__ void __launch_bounds__(THREADS) stage_kernel(const uint8_t* __restric
           asm volatile("st.release.gpu.u64 [%%0], %%1;" ::"l"(w.said), "l"(v) : "memory");
         }
       }
+      if (w.word != nullptr) asm volatile("griddepcontrol.wait;" ::: "memory");   // (K31_MM_GO: its end says both are done too)
     } else if (w.word != nullptr) {
       asm volatile("griddepcontrol.wait;" ::: "memory");    // (this one's end says both are done)
     }
@@ -847,13 +848,15 @@ void stage(int64_t bank, int64_t rec_bytes, torch::Tensor stage_idx, torch::Tens
     attr = true;
   }
   Wait w = {};
-  TORCH_CHECK(wait.size() == 0 || wait.size() == 3 || wait.size() == 6);
+  TORCH_CHECK(wait.size() == 0 || wait.size() == 3 || wait.size() == 7);
   if (wait.size() >= 3) {
     w.word = reinterpret_cast<const unsigned long long*>(wait[0]);
     w.ctr = reinterpret_cast<const unsigned long long*>(wait[1]);
     w.tag = (unsigned long long)wait[2];
   }
-  if (wait.size() == 6) {
+  bool pairs = false;
+  if (wait.size() == 7) {
+    pairs = wait[6] != 0 && sms %% 2 == 0;
     w.said = reinterpret_cast<unsigned long long*>(wait[3]);
     w.cnt = reinterpret_cast<unsigned long long*>(wait[4]);
     w.said_tag = (unsigned long long)wait[5];
@@ -861,11 +864,20 @@ void stage(int64_t bank, int64_t rec_bytes, torch::Tensor stage_idx, torch::Tens
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((unsigned)sms); cfg.blockDim = dim3(THREADS); cfg.dynamicSmemBytes = smem;
   cfg.stream = c10::cuda::getCurrentCUDAStream();
-  cudaLaunchAttribute lattr[1];
-  lattr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  lattr[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchAttribute lattr[2];
+  int na = 0;
   static const int pdl = getenv("K31_PDL") != nullptr && getenv("K31_PDL")[0] == '1';
-  cfg.attrs = lattr; cfg.numAttrs = (mode == 0 && pdl) ? 1 : 0;
+  if (mode == 0 && pdl) {
+    lattr[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    lattr[na++].val.programmaticStreamSerializationAllowed = 1;
+  }
+  if (pairs) {
+    lattr[na].id = cudaLaunchAttributeClusterDimension;
+    lattr[na].val.clusterDim.x = 2;
+    lattr[na].val.clusterDim.y = lattr[na].val.clusterDim.z = 1;
+    na++;
+  }
+  cfg.attrs = lattr; cfg.numAttrs = na;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, stage_kernel, reinterpret_cast<const uint8_t*>(bank), (long long)rec_bytes,
       (const int*)stage_idx.data_ptr<int>(), mode == 0 ? (const int*)nullptr : (const int*)ring.data_ptr<int>(), d, d2,
       (int)late, (int)(mode == 0), g, reinterpret_cast<const uint16_t*>(lut.data_ptr()), w));
@@ -1074,9 +1086,9 @@ class Stager2:
     def __call__(self, bank_ptr: int, stage_idx: torch.Tensor, wait: tuple = (), sms: int = None) -> None:
         """wait (K31_HQ_CHAIN): (address of a word, of the forward counter, tag): the list is there once the word holds tag
         + 256 x the counter; the kernel before this one on the stream, which this one then does not follow, is done when
-        this one is. Three more (K31_MM_GO: address of a word, of a count, tag): the last block sets that word to tag + 256
-        x the counter when the records are in their rows (the count goes on from call to call), and this kernel's end says
-        nothing about the one before it. sms: blocks (its own number otherwise)."""
+        this one is. Four more (K31_MM_GO: address of a word, of a count, tag, pairs): the last block sets that word to tag +
+        256 x the counter when the records are in their rows (the count goes on from call to call); pairs: the blocks two to
+        a pair of SMs. sms: blocks (its own number otherwise)."""
         self.m.stage(bank_ptr, self.rec_bytes, stage_idx, self._none, self.bases, self.bases, self.strides, 0, 0,
                      self.geo, self.lut, sms or self.sms, list(wait))
 

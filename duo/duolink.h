@@ -65,10 +65,30 @@ typedef struct duo_chan {
   duo_bell *bell;             // host pointer of the doorbell
   uint32_t ring;              // 0: one descriptor in the bell, acknowledged per ring; K: a ring of K duo_desc after the
                               // bell's line, the r-th ring's at (r - 1) % K: the proxy posts every ring from its last
-                              // to the bell's value, then writes ack (the sender reads ack only when K rings ahead)
+                              // to the bell's value, then writes ack (the sender reads ack only when K rings ahead).
+                              // K | DUO_RING_WORD: word mode (below)
   uint32_t part;              // ring mode: 0, or the payload bytes behind each of the up to 16 part flags (uint64) after the
                               // descriptors: a ring whose flags all hold its number is posted before the bell says so
+                              // (word mode: each part's flag holds the ring's word instead of its number)
 } duo_chan;
+
+// Word mode (K31_LS_WORD; round 12): a ring is ONE 64-bit store, into the first word of descriptor slot (r - 1) % K (r:
+// the channel's rings so far, counted from 1). The word says everything the proxy needs, so nothing else of the ring is
+// in host memory and no system fence orders host stores: the sender releases the message at device scope and stores
+// the word (or stores it with st.async.release.sys). The bell's own seq stays as it was when the proxy started; ack as
+// in ring mode. A message's offset in the source region is its offset in the peer's region (every ring channel's is).
+// With part flags, every part stores the ring's word as its flag when its bytes are released (the proxy posts when all
+// hold it), and the last of them stores the slot's word behind their ticket, for a proxy that fell behind.
+//   bits 63..56  r mod 256           (a slot's older word, K rings back, never matches: K <= 128)
+//   bits 55..32  the message's bytes / 16 (16 B .. 256 MiB - 16 B)
+//   bits 31..0   the message's offset in both regions (bytes)
+#define DUO_RING_WORD 0x80000000u     // duo_chan.ring / a send kernel's ring_k: word mode
+#define DUO_RING_ASYNC 0x40000000u    // a send kernel's ring_k: the word by st.async.release.sys (else fence.release.gpu,
+                                      // then st.relaxed.sys); the proxy does not look at it
+#define DUO_RING_K(x) ((x) & 0xffffu)
+// (a macro: device code builds the word too)
+#define DUO_RING_WORDV(r, len, off) \
+  ((((uint64_t)(r) & 0xffull) << 56) | ((((uint64_t)(len) >> 4) & 0xffffffull) << 32) | ((uint64_t)(off) & 0xffffffffull))
 
 typedef struct duo_desc {     // a descriptor of a ring-mode channel (16 B)
   volatile uint32_t len;
@@ -91,7 +111,7 @@ typedef struct duo_chan2 {
   duo_dest dests[DUO_MAX_PEERS];
   int ndests;                 // 1 .. DUO_MAX_PEERS
   duo_bell *bell;             // host pointer of the doorbell
-  uint32_t ring;              // 0 or K (ring of K duo_desc after the bell's line)
+  uint32_t ring;              // 0 or K (ring of K duo_desc after the bell's line); K | DUO_RING_WORD: word mode (above)
   uint32_t part;              // ring mode: 0, or payload bytes behind each part flag
 } duo_chan2;
 

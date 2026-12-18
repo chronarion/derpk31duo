@@ -9,23 +9,67 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 
 ## How fast and how close
 
-| | one station, `default` | one station, `fast` | two stations |
-|---|---|---|---|
-| answering, one conversation (tokens per second) | 76 | 103 | 134 |
-| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 218 / 278 / 339 / 468 |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 7,017 / 6,970 |
-| GPQA Diamond, of 198 questions | 186.3 | 188 | 188 |
+| | one station, `default` | one station, `fast` | two stations | two stations, quality mode |
+|---|---|---|---|---|
+| answering, one conversation (tokens per second) | 76 | 103 | 137 | 112 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 217 / 285 / 338 / 476 | - |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 7,012 / 6,985 | - |
+| GPQA Diamond, of 198 questions | 186.3 | 188 | 188 | - |
 
 These speeds are one run each, right after a start. How many guessed words a step keeps depends on the text a run
 happens to sample, and a single prompt's speed moves by a few percent from start to start, so compare releases by the
 side-by-side figures below.
 
-| distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations |
-|---|---|---|
-| writing answers (32 fixed texts) | 0.0418 | 0.0264 |
-| six long texts of 32K tokens | 0.0465 | 0.0256 |
-| of these, the rows read as part of a prompt | 0.0599 | 0.0308 |
-| of these, the rows produced one at a time | 0.0356 | 0.0214 |
+| distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations | two stations, quality mode |
+|---|---|---|---|
+| writing answers (32 fixed texts) | 0.0418 | 0.0264 | 0.0203 |
+| six long texts of 32K tokens | 0.0465 | 0.0256 | 0.0204 |
+| of these, the rows read as part of a prompt | 0.0599 | 0.0308 | 0.0261 |
+| of these, the rows produced one at a time | 0.0356 | 0.0214 | 0.0158 |
+
+1.9 answers faster with one conversation, starts a conversation's next turn sooner, and adds an opt-in quality mode
+that writes answers closer to the official model in exchange for speed.
+
+Faster answers. Several changes make each answer step shorter without changing what it computes. First: the messages
+the two stations exchange during a step are now one write each, with no separate notice that they have arrived; the
+experts' kernel runs a leaner build for answer steps; the small model that guesses words ahead starts on its part of
+the step a little earlier; and the RTX's hints travel in the same message that wakes it. Side by side on 2026-12-17,
+these gave 2.7% more answer steps a second with one conversation (17.99 ms a step became 17.52 ms) and agent sessions'
+answers 2.0% faster; with four and eight conversations the steps came within 0.8%. Then, measured on top of them on
+2026-12-18: the update of the linear-attention layers' memory after a step now runs beside the next step instead of
+before it, and the kernel that sends each word to its experts reads its input in two parts, starting on the first
+while the second arrives: 0.3% more with one conversation and 0.6% in agent sessions. Rerun so that timing plays no
+part, both sets give the same tokens with the same probabilities as without them, to the last bit. And in chat and
+reasoning, where 1.8 kept 4 guesses a step, the small model now guesses 7 while the last two steps kept every guess,
+and goes back to 4 at the first miss. Side by side (2026-12-17) that ran about as fast in chat (0.04% slower) and
+0.35% faster in agent sessions, and on fixed texts where whole steps' guesses often come right an estimated 2% faster;
+how often it guesses 7 follows the text: in the release panel's long-form text 2.3% of the answer steps did.
+
+A conversation's next turn starts sooner. When a prompt ends a few dozen tokens past a point where the cache can save
+the conversation, 1.8 read those last tokens in a separate step; 1.9 reads them with the prompt's last piece and saves
+the conversation's state from inside it. In agent sessions, side by side with 1.7.1's settings (2026-12-16), a next
+turn's first token came after 1.24 s on average instead of 1.61 s, and in the slowest tenth after 1.47 s instead of
+2.21 s; answers ran as fast, and the KLD stayed within the spread between runs (0.0270 against 0.0264 while writing
+answers, 0.0257 against 0.0261 over the long texts). With `CONTEXT=1M` or 16,384-token pieces it stays off (not
+measured there); `K31_PROMPT_FOLD=0` turns it off.
+
+Quality mode (opt-in: `PROFILE=duo-quality ./duo.sh up`). In the default mode, an expert that a step needs but neither
+station holds in GPU memory, or on its RTX in time, is replaced by that expert's average output. Quality mode computes
+the strongest of those experts on each station's CPU cores, beside the GPU, from the same 2-bit copies, and adds the
+difference to the layer a layer and a half later. Measured on 2026-12-17: the KLD while writing answers was 25.1% lower
+than without it and over the long prompts 17.5% lower. Quality mode runs without the default mode's 1.9 speed changes
+above for now: it was measured without them, and they join it in a later release once measured together. So with one
+conversation its answers come about 18% slower than the default mode's (the release panel, 2026-12-18: 112 against 137
+tokens per second); against 1.9 without those speed changes (2026-12-17) they came 13.5% slower with one conversation,
+5.6% slower with two and as fast with four. Both stations need the same profile; `./duo.sh up` passes it on.
+
+The RTX PRO 6000 now rests when nothing is being answered: its service kernel parks after 30 seconds without an answer
+step and starts again with the next one, contributed by cclee (pull request
+[#7](https://github.com/chronarion/derpk31duo/pull/7)). On the pull request's own two stations, an idle RTX drew about
+100 to 110 W while its kernel polled at full use, and about 8 to 17 W once parked and settled into its lowest power
+state, about 15 seconds after the park. This release's panel (2026-12-18) read each RTX once, about 45 seconds after the
+last answer: parked and at 0% use, but not in its lowest power state, at 84 to 90 W; it did not measure the saving.
+`K31_BAND_IDLE_S=0` keeps it running as before.
 
 Two stations are closer to the official model than one station's `default`: while writing answers, and since 1.2 also
 over long texts, including the rows read as part of a prompt. 1.2 gets there by moving the experts a long prompt needs
@@ -141,9 +185,12 @@ instead of 10.8, and at least 9.2 GiB instead of 4.8 while eight long prompts ar
 1.8% slower (one to eight conversations, measured side by side with 1.3's layout on 2026-12-12), and each station sets
 aside 9 GiB of CPU memory for those keys and values.
 
-The two-station speeds are 1.8's release panel's, of 2026-12-16, with images on: lil-bench through the service
-(30-second cells at temperature 1, one run; prompts timed to their first token, read right after the start). The
-two-station KLD column is 1.8's default in one start, side by side with 1.7.1's settings on 2026-12-16, with
+The two-station speeds are 1.9's release panel's, of 2026-12-18, with images on: lil-bench through the service
+(30-second cells at temperature 1, one run; prompts timed to their first token, read right after the start); quality
+mode's is the same panel's, one 30-second cell after a start in quality mode. The two-station KLD column is 1.8's: 1.9's
+faster answer steps give the same bits, and its next-turn change kept the KLD within the spread between runs. The
+quality-mode KLD column is from 2026-12-17, with the same harness, texts and prompts. The two-station KLD column is
+1.8's default in one start, side by side with 1.7.1's settings on 2026-12-16, with
 derpk31pro's KLD harness and the same texts and prompts as the one-station column, which is one of the two stations
 alone with derpk31pro 1.9 (2026-12-12); 1.4's and 1.5's readings are their release panels' and 1.6's and 1.7's their
 side-by-side comparisons', with the same harness. Each side-by-side reading (1.8 against 1.7.1's settings, 1.7 against
@@ -229,7 +276,8 @@ stations load the same folder. Without it the engines start as 1.6 did and say h
 The service is then an OpenAI-compatible API on `http://127.0.0.1:8113`, model name `kimi-k3.1-pro`. `./duo.sh status`
 shows how it is doing, `./duo.sh down` stops both stations. [docs/operations.md](docs/operations.md) covers the rest.
 A `reasoning_effort` of `medium`, the default of agent tools such as pi and Hermes Agent, is served as `high`: the
-model takes `low`, `high` and `max`.
+model takes `low`, `high` and `max`. For quality mode (closer to the official model, slower; since 1.9), start with
+`PROFILE=duo-quality ./duo.sh up` instead; `./duo.sh down` stops it as usual.
 
 For three stations, each cabled to the other two (experimental, since 1.8), see [docs/trio.md](docs/trio.md);
 [docs/nway-reduction.md](docs/nway-reduction.md) explains how they keep the same bits.
@@ -401,6 +449,7 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `pair.env` | where the other station is, the cable's addresses, the service's address | the station you run `duo.sh` on |
 | `config.env` | where the model files are | each station |
 | `engine/profiles/duo.env` | how the engines run (nothing to change) | copied to both by `./duo.sh sync` |
+| `engine/profiles/duo-quality.env` | quality mode (since 1.9): `duo.env` and the experts computed on the CPU cores | copied to both by `./duo.sh sync` |
 
 | setting | default | meaning |
 |---|---|---|
@@ -425,6 +474,16 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_INPROJ_DIR` | `inproj/` beside the stripped model, when it is there | the first projection of each linear-attention layer from that folder, made ahead of time from the layer's own statistics: answers closer to the official model at the same speed (KLD 0.0261 against 0.0293 while writing answers, 0.0252 against 0.0273 over the long texts); `0`: 1.6's rounding at the start |
 | `SHELF_GB` | `auto` (off with `CONTEXT=1M` or 16,384-token pieces) | up to 52 GiB of each station's CPU memory hold the exact halves of its 2-bit experts where they matter most, for a prompt's pieces to read. Alone against 1.5's settings it brought long prompts closer (KLD 0.0314 against 0.0358 over the long texts); inside 1.6, beside the new prompt order and `K31_POLICY`, it adds little closeness (0.0272 against 0.0276 with its copies off, within run-to-run noise), and without its copies the 32K prompts' pieces took 3.6% longer; it keeps 2.2 GiB of GPU memory from the first long prompt on; a host with less memory gets a smaller shelf; `0`: off, and that memory back |
 | `K31_POLICY` | `/engine/profiles/policy-duo-open36.json` | in layers 36-92 every pick of an expert in GPU memory reads its row, so answers come out closer to the official model (KLD 0.0292 against 0.0346 while writing answers, measured alone), at 2.7% fewer steps a second with one conversation and 3.6% with eight; `/engine/profiles/policy-joint15.json`: 1.5's |
+| `PROFILE` | `duo` | `duo-quality`: quality mode (since 1.9): the strongest experts that neither station holds in GPU memory or on its RTX in time are computed on the CPU cores and added a layer and a half later (KLD 25.1% lower while writing answers, 17.5% over the long prompts); without the 1.9 speed changes below for now, so with one conversation about 18% slower than the default mode (112 against 137 tokens per second) |
+| `K31_PROMPT_FOLD` | 1 (since 1.9; off with `CONTEXT=1M` or 16,384-token pieces) | a prompt's last 1-64 tokens are read with its last piece and the conversation's state saved from inside it: next turns' first tokens 0.37 s sooner on average in agent sessions; `0`: a separate step, as up to 1.8 |
+| `K31_DRAFTS_HIST`, `K31_DRAFTS_HIST_MIN` | 2, 4 (since 1.9; off in quality mode) | with one conversation in chat or reasoning, 7 guesses a step while the last two steps kept every guess, else 4; `K31_DRAFTS_HIST=0`: 4 a step, as 1.8 |
+| `K31_LS_WORD`, `K31_LS_RECV_NOFENCE` | 2, 1 (since 1.9; off in quality mode) | the stations' messages as one write each, without a separate arrival notice or the receivers' extra wait; the same bits; `K31_LS_WORD=0`: as 1.8 (the second follows it) |
+| `K31_MM_K2D` | 1 (since 1.9; off in quality mode) | the experts' kernel in its leaner build for answer steps; the same bits; `0`: as 1.8 |
+| `K31_DRAFT_CTX_FORK` | `end` (since 1.9; `head` in quality mode) | the small model that guesses words ahead starts its part as the step's own work ends; the same bits; `head`: as 1.8 |
+| `K31_BAND_HINT_DOOR` | 1 (since 1.9; off in quality mode) | the RTX's hints in the message that wakes it; the same bits; `0`: as 1.8 |
+| `K31_COMMIT_SPLIT` | 4 (since 1.9; off in quality mode) | the linear-attention layers' memory, from the fifth such layer on, updated beside the next step instead of before it; the same bits; `0`: as 1.8 |
+| `K31_HQ_PIECES` | 1 (since 1.9; off in quality mode) | the kernel that sends each word to its experts reads its input in two parts; the same bits; `0`: as 1.8 |
+| `K31_BAND_IDLE_S` | 30 (since 1.9) | seconds without an answer step before the RTX's service kernel rests (it starts again with the next step); `0`: never |
 
 A setting given in the environment of `./duo.sh up` reaches both stations, so each of 1.5's and 1.6's settings turns
 off with one line, for example `K31_PROMPT_JOIN=0 ./duo.sh up` or `SHELF_GB=0 ./duo.sh up`.
@@ -480,7 +539,8 @@ Built on top of:
 
 Contributions: [ebfio](https://github.com/ebfio) found and fixed a bug that made the two stations part again and again,
 until a restart, after one of them had gone on alone (1.4.1), and contributed the experimental three-station mode (1.8:
-pull requests #1, #3, #4 and #6) and the reference runner's new 2-bit formats and streaming (issue #5).
+pull requests #1, #3, #4 and #6) and the reference runner's new 2-bit formats and streaming (issue #5). cclee
+contributed the RTX's rest when nothing is being answered (1.9: pull request #7).
 
 Papers and articles behind what is here:
 
@@ -492,7 +552,10 @@ Papers and articles behind what is here:
   Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192); Chen et al., [Accelerating Large Language
   Model Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318). Fewer guesses for each answer when more
   answers run at once: Liu et al., [TurboSpec: Closed-loop Speculation Control System for Optimizing LLM Serving
-  Goodput](https://arxiv.org/abs/2406.14066). Guesses copied from earlier text of the conversation (1.8): Yang et al.,
+  Goodput](https://arxiv.org/abs/2406.14066). More guesses while the guesses keep being right (1.9): Mamou et al.,
+  [Dynamic Speculation Lookahead Accelerates Speculative Decoding of Large Language
+  Models](https://arxiv.org/abs/2405.04304); Huang, Guo and Wang, [SpecDec++: Boosting Speculative Decoding via Adaptive
+  Candidate Lengths](https://arxiv.org/abs/2405.19715). Guesses copied from earlier text of the conversation (1.8): Yang et al.,
   [Inference with Reference: Lossless Acceleration of Large Language Models](https://arxiv.org/abs/2304.04487); copied
   from earlier prompts and answers, for agent sessions: Oliaro et al., [SuffixDecoding: Extreme Speculative Decoding for
   Emerging AI Applications](https://arxiv.org/abs/2411.04975).
@@ -524,6 +587,8 @@ Papers and articles behind what is here:
 - Keeping each expert as a high and a low half of its bits, the low half added only where it matters (1.6's exact
   experts from CPU memory): Choi et al., [SliceMoE: Bit-Sliced Expert Caching under Miss-Rate Constraints for Efficient
   MoE Inference](https://arxiv.org/abs/2512.12990).
+- Computing some of the experts on the CPU cores beside the GPU (1.9's quality mode): Kamahori et al., [Fiddler: CPU-GPU
+  Orchestration for Fast Inference of Mixture-of-Experts Models](https://arxiv.org/abs/2402.07033).
 - Passing a linear-attention layer's state between machines, so that each reads part of a sequence (1.7's split of
   those layers): Sun et al., [Linear Attention Sequence Parallelism](https://arxiv.org/abs/2404.02882).
 - Rounding weights with the error of those before them carried forward, from the layer's own inputs (1.7's projections

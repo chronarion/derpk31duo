@@ -231,7 +231,7 @@ def run_duo(st, *args, env=None, timeout=120):
 def test_trio_profile():
     keys = ("K31_LS_RANKS", "K31_LS_SPLIT", "K31_HBM_MAP", "K31_BAND_MAP", "K31_BANK_MAP", "K31_BANK",
             "K31_BANK_OWN", "K31_RANK", "K31_PROMPT_ROWS_SPLIT", "K31_LS_DEV2", "K31_LS_GID2",
-            "KV_BYTES", "KV_DRAFT", "K31_RES_PROMPT_NB", "K31_PROMPT_JOIN")
+            "KV_BYTES", "KV_DRAFT", "K31_RES_PROMPT_NB", "K31_PROMPT_JOIN", "K31_PROMPT_FOLD")
 
     def source_trio(extra=None):
         env = {k: v for k, v in os.environ.items()
@@ -275,6 +275,14 @@ def test_trio_profile():
         rc, _, out = source_trio({"K31_PROMPT_ROWS_SPLIT": bad})
         check(rc != 0 and "unsupported for N > 2" in out,
               f"trio.env rejects K31_PROMPT_ROWS_SPLIT={bad} (fail-closed)", out)
+
+    rc, v, out = source_trio()                           # 1.9's prompt fold: duo.env's default, not trio.env's
+    check(rc == 0 and v.get("K31_PROMPT_FOLD", "") in ("", "0"), "trio.env leaves 1.9's prompt fold off by default", out)
+    rc, _, out = source_trio({"K31_PROMPT_FOLD": "1"})
+    check(rc != 0 and "K31_PROMPT_FOLD=1" in out and "two stations only" in out,
+          "trio.env rejects K31_PROMPT_FOLD=1 (fail-closed: measured with two stations only)", out)
+    rc, v, out = source_trio({"K31_PROMPT_FOLD": "0"})
+    check(rc == 0, "trio.env takes K31_PROMPT_FOLD=0", out)
 
 
 # -------------------------------------------------------------------------------------- 2. 3-station duo.sh

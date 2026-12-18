@@ -72,7 +72,7 @@ def synth_records(n, seed):
 
 seg = latetier.Segment(lib)
 lo = seg.lo
-check("1 segment pinned and mapped, cpustage_seg2.h layout", seg.dev is not None and lo["bytes"] == 655360 and
+check("1 segment pinned and mapped, cpustage_seg2.h layout", seg.dev is not None and lo["bytes"] == 1638400 and
       lo["nslot"] == 4 and lo["job_size"] == 328, f"(host {seg.host:#x}, device {seg.dev:#x})")
 st = torch.zeros(16, dtype=torch.int64, device=dev)
 LAYER, T = 9, 5
