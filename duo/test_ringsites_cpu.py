@@ -76,7 +76,10 @@ bad = [c.split("\n")[0][:90] for c in chans2 if "RING_ARG" not in c]
 check(f"lockstep.py: every duolink.make_chan2 ({len(chans2)}) takes RING_ARG (N-way: word mode refused, RING_ARG = RING_K)",
       not bad, "; ".join(bad))
 check("lockstep.py: word mode refused with more than two stations (a word holds one offset for source and landing)",
-      re.search(r"if WORD and self\.n_ranks > 2:", ls) is not None)
+      re.search(r"if WORD and n > 2:", ls) is not None and re.search(r"config_guard\(self\.n_ranks\)", ls) is not None)
+check("lockstep.py: the RDMA write ordering check runs on two stations as well as on more (K31_LS_REQUIRE_ORDER)",
+      re.search(r"self\.qs, self\.rems = \[self\.q\], \[self\.rem\]\n\s+_order_check\(lnk, self\.qs, ", ls) is not None
+      and len(re.findall(r"^\s+_order_check\(lnk, self\.qs, ", ls, re.M)) == 2)
 check("lockstep.py: the late tier (K31_LATE) refused with word mode (validated without it: its channel's RING_ARG is RING_K)",
       re.search(r"if LATE and WORD:\n\s+raise RuntimeError", ls) is not None)
 

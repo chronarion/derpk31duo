@@ -264,6 +264,8 @@ accepted.
 |---|---|---|
 | a station stops, or the cable is pulled | after about a second the other station goes on alone: it reads the conversations under way again, which takes as long as reading prompts of their length, and their answers continue | `./duo.sh restart` when both are back (10 to 15 minutes) |
 | the two stations' inputs differ once | the same on one station; new requests wait up to a minute for those answers to end, then both start together again | nothing, if it is rare; if it repeats, see the next section |
+| an engine cannot finish the broken step's GPU work, or cannot empty its cache of saved prompts, after the stations part (since 1.9.1; its log says `K31_DUO_MODES: ... could not be drained` or `could not be reset`) | that engine stops rather than serve on; the other station goes on alone, as when a station stops | `./duo.sh restart`; if it repeats, report it with the logs |
+| quality mode: a station's CPU workers stop or stall (since 1.9.1 its log says `WARNING late tier: the Grace pool is down` or `stuck` at once, again each minute while it lasts, and when they serve again) | until they serve again, that station's corrections are left out on both stations alike: the answers stay in step, less close to the official model | look for other work on the station's CPU cores from 24 on; `./duo.sh restart` if it does not end |
 | the service (not an engine) stops | it starts again by itself; requests under way at that moment are lost | nothing |
 | an engine does not start | `./duo.sh up` shows the last lines of its log and stops the other one | fix what they say |
 
@@ -284,7 +286,10 @@ A station goes on alone only if its own record store holds every expert. If one 
 | after one station went on alone and the two joined again, `left the lockstep` keeps growing and the service's log says `the sampling head's exchange failed` | before 1.4.1: the stations' message slots for the sampling head out of step after joining again | upgrade to 1.4.1; until then `./duo.sh restart` |
 | slow answers | another program uses a GPU or the model drive; the drive is slow (the engine's log says so) | stop it; see [derpk31pro](https://github.com/chronarion/derpk31pro#if-the-log-warns-about-the-model-drive) about drives |
 | `./duo.sh up` stops at once, and the lines it shows name a setting that "needs" something or "is not offered" | a combination this release does not run: the rows split (`K31_PROMPT_ROWS_SPLIT=1` or `dsa`) on one cable, or `kda` alone; with `CONTEXT=1M` a joined last piece, 16,384-token pieces, more promotions or a `SHELF_GB`; 16,384-token pieces with more promotions, with `K31_RES_PROMPT_NOW=0` or with a `SHELF_GB` | leave the setting out, or do as the line says ([the settings](configuration.md#engineprofilesduoenv-how-the-engines-run)) |
-| an engine stops at its start: `K31_LS: the peer's configuration ... is not this station's`, or `the peer's rows region ... is not this station's` | the two engines run different settings or versions: a `K31_...` line in one station's `config.local.env`, or one station not yet updated | `./duo.sh sync`; give engine settings in the environment of `./duo.sh up`, which passes them to both |
+| an engine stops at its start: `K31_LS: the peer's configuration ... is not this station's`, `K31_LS_VSPLIT: the peer's configuration ... is not this station's`, or `the peer's rows region ... is not this station's` | the two engines run different settings or versions: a `K31_...` line in one station's `config.local.env`, or one station not yet updated (a 1.9.1 station does not pair with one of an earlier release) | `./duo.sh sync`; give engine settings in the environment of `./duo.sh up`, which passes them to both |
+| quality mode stops at its start: `K31_LATE=1 with K31_LS_WORD=...`, or `K31_LATE with the lockstep needs K31_DUO_MODES=1 and K31_LS_ADMIT=1` | since 1.9.1: quality mode with the one-write messages, which it was not checked with, or without the two settings that part the stations after a fault | leave `K31_LS_WORD`, `K31_DUO_MODES` and `K31_LS_ADMIT` to the profiles |
+| each engine's log says `K31_LS: RDMA writes to A placed in order: no guarantee (caps 0)` (or `to B`) and `NOT ESTABLISHED on this queue pair` | since 1.9.1 each station logs at start whether its network card promises to write each message in order; on these stations the RDMA library always answers no, without asking the card | nothing: it is expected ([what it means](release-architecture.md#leaving-the-lockstep)) |
+| an engine stops at its start: `K31_LS_REQUIRE_ORDER=1: the queue pair to ... does not place RDMA writes in order as whole messages` | `K31_LS_REQUIRE_ORDER=1` asks for that promise, which the RDMA library never gives on these stations | leave `K31_LS_REQUIRE_ORDER` unset: here it always refuses |
 | an engine stops while reading a long prompt, its log says `CUDA out of memory` | another program holds GPU memory: since 1.5 a prompt takes 1 to 3 GiB more while it is read and 1.6 another 3 to 3.6 (about 2 of them the shelf's), and with `CONTEXT=1M` only about 2 GiB stay free at a million tokens | stop the other program; `SHELF_GB=0 K31_PROMPT_JOIN=0 K31_INDEXER_LOGITS_MB=512 ./duo.sh up` gives back most of the difference |
 | prompts read slower than the README says | one cable: the rows split of 1.5 needs a second one | [a second cable](#a-second-cable) |
 | the engine's log says `lo2 shelf: ... GiB of 52` or `none of 52 GiB fits` | too little CPU memory was available at the start for the whole shelf: another program, or a host under 512 GB | free CPU memory and start again, or `SHELF_GB=0` ([CPU memory](#cpu-memory-and-the-shelf)) |
@@ -307,8 +312,10 @@ git pull
 ./duo.sh up        # copies the new code to the other station and builds it on both
 ```
 
-From 1.7 or 1.7.1 to 1.8 that is all. From 1.6, also fetch the model data's `inproj/` folder (13 GB, new in 1.7) into
-the model data's folder on one station, then copy it to the other:
+From 1.7 or later to 1.9.1 that is all. Both stations must run the same release: since 1.9.1 a station does not pair
+with one of an earlier release, and `./duo.sh up` copies the new code to the other station. From 1.6, also fetch the
+model data's `inproj/` folder (13 GB, new in 1.7) into the model data's folder on one station, then copy it to the
+other:
 
 ```bash
 hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include "inproj/*" --local-dir /models/k31-derpk31pro

@@ -1092,6 +1092,251 @@ check("S21 the forward's end joins both late streams it forked (the last job's s
       "and forgets them; a forward without late work waits for neither; a new forward forgets an aborted one's fork",
       ok21, f"({'; '.join(notes21)})" if notes21 else "")
 latetier.LAND_AT = "recv"
+
+# ---- S22 F1 (12-17): the anytime tier keeps noprep's path, and under K31_HQ the routing front runs on the merged
+# kernel's aux stream, which main does not wait for by an event (K31_HQ_CHAIN: the stager waits for the front's word).
+# So the anytime post waits for the front's event on the late stream before its kernel, at both post points (at the
+# call, K31_LATE_POST=unitk, and behind MegaMoE's launch, =moe); a post given no such event waits for main only; the
+# single station's form (HOME, warm-up) waits for it too.
+ok22, notes22, log22 = True, [], {w_: [] for w_ in "AB"}
+torch.cuda.Event = lambda *a, **k: _LogEv()
+ANY0, POST0 = latetier.ANY, latetier.POST_AT
+latetier.ANY = True
+lag2_reset(last_moe=91)
+for w_ in "AB":
+    t_ = S[w_].tier
+    t_.stream, t_.stream2 = _LogSt("take", log22[w_]), _LogSt("land", log22[w_])
+    t_.used, t_.cur, t_.post_pend = [], -1, None
+    t_.lib.post = (lambda lg_: (lambda *a, **k: lg_.append(("take", "post", None))))(log22[w_])
+fev22 = _LogEv()
+fev22.record(_LogSt("front", []))                 # (its src: "front")
+for L_, pa_, fe_ in ((10, "unitk", fev22), (11, "moe", fev22), (12, "unitk", None)):
+    latetier.POST_AT = pa_
+    for w_ in "AB":
+        s_, t_ = S[w_], S[w_].tier
+        s_.tier.cfg[L_] = (4, 0, 16, 1e6)
+        m0 = len(log22[w_])
+        s_.lay.idx = L_
+        t_.post(s_.lay, x, ids, w, rows_u, _LogSt("main", log22[w_]), front_ev=fe_)
+        if pa_ == "moe":
+            t_.post_launch(_LogSt("main", log22[w_]))
+        seg_ = log22[w_][m0:]
+        i_ev = next((i for i, e in enumerate(seg_) if e == ("take", "event", "front")), None)
+        i_post = next((i for i, e in enumerate(seg_) if e == ("take", "post", None)), None)
+        i_main = next((i for i, e in enumerate(seg_) if e == ("take", "stream", "main")), None)
+        good = (i_post is not None and i_main is not None and i_main < i_post and
+                ((fe_ is not None and i_ev is not None and i_ev < i_post) or (fe_ is None and i_ev is None)))
+        if not good:
+            ok22 = False
+            notes22.append(f"{w_} layer {L_} post {pa_} front_ev {'given' if fe_ is not None else 'none'}: {seg_}")
+        t_.posted.pop(L_, None)
+for w_ in "AB":
+    del S[w_].tier.lib.post                       # (the instance's stand-in: _Serial's own lookup again)
+# the single station's form (Tier.post, through LsTier.post when the lockstep is not live): the front's event first
+latetier.ANY = False
+t_ = S["A"].tier
+lg_ = []
+t_.stream = _LogSt("take", lg_)
+t_.ls_now = lambda: None                          # (HOME: no lockstep this forward)
+t_.lib.send = lambda *a, **k: lg_.append(("take", "send", None))
+S["A"].lay.idx = 13
+S["A"].tier.cfg[13] = (4, 0, 16, 1e6)
+t_.post(S["A"].lay, x, ids, w, rows_u, _LogSt("main", lg_), front_ev=fev22)
+i_ev = next((i for i, e in enumerate(lg_) if e == ("take", "event", "front")), None)
+i_snd = next((i for i, e in enumerate(lg_) if e == ("take", "send", None)), None)
+if i_ev is None or i_snd is None or i_ev > i_snd:
+    ok22 = False
+    notes22.append(f"the single station's post: {lg_}")
+del t_.lib.send
+t_.sent = None
+t_.ls_now = (lambda ls_: (lambda: ls_))(S["A"].ls)
+latetier.ANY, latetier.POST_AT = ANY0, POST0
+torch.cuda.Event = ev0
+check("S22 F1: the anytime post waits for the routing front's event on the late stream before its kernel, at the "
+      "call and behind MegaMoE's launch; without the event it waits for main only; the single station's post too",
+      ok22, f"({'; '.join(notes22)})" if notes22 else "")
+
+# ---- S23 F1's switch at noprep's bind (CPU: the clash decision only, on a model with no MoE layer): K31_LATE_NOPREP=1
+# with the anytime tier keeps noprep's path (no clash line; the bind goes on to the MoE layers); without the switch, or
+# with the classic late job, the clash turns it off as before.
+from k31_engine import noprep as _np  # noqa: E402
+ok23, notes23 = True, []
+env0 = {k: os.environ.get(k) for k in ("K31_LATE", "K31_LATE_ANY", "K31_LATE_NOPREP", "K31_CPU_STAGE")}
+st0 = (_np.ACTIVE[0], _np.STAGE_ALL, _np.UNITK)
+for late_, any_, nop_, kept in (("1", "1", "1", True), ("1", "1", "0", False), ("1", "0", "1", False),
+                                ("0", "0", "0", True)):
+    os.environ.update({"K31_LATE": late_, "K31_LATE_ANY": any_, "K31_LATE_NOPREP": nop_, "K31_CPU_STAGE": "0"})
+    _np.ACTIVE[0], _np.STAGE_ALL, _np.UNITK = True, False, False
+    lg23 = []
+    _np.bind(torch.nn.Module(), torch.device("cpu"), log=lg23.append)
+    clashed = any("extends unitk's plan" in m for m in lg23)
+    went_on = any("no MoE layer can take the path" in m for m in lg23)
+    said_keep = any("K31_LATE_NOPREP=1: the anytime late tier keeps the path" in m for m in lg23)
+    want_keep_line = late_ == "1" and kept
+    if clashed == kept or went_on != kept or said_keep != want_keep_line:
+        ok23 = False
+        notes23.append(f"K31_LATE={late_} ANY={any_} NOPREP={nop_}: clash {clashed}, went on {went_on}, "
+                       f"keep line {said_keep} ({lg23})")
+for k, v in env0.items():
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
+_np.ACTIVE[0], _np.STAGE_ALL, _np.UNITK = st0
+check("S23 F1's switch: K31_LATE_NOPREP=1 with the anytime tier keeps noprep's path at its bind; without it, or with "
+      "the classic late job, the clash turns it off as before", ok23, f"({'; '.join(notes23)})" if notes23 else "")
+
+# ---- S24 K31_LATE_STAGER (12-18, the late tier's speed plan #1; window JOINU3: 5.1 us a delta join): a delta join's add
+# as a stager on the main stream (late.stage_add) instead of main's wait for the landing's event and late.add. S_land
+# releases the job's flag with the forward's number (late.release: the lockstep's seq) right after the landing GEMV; the
+# join launches the stager with that flag and seq and does not wait for the event; a block's end keeps the event wait,
+# the in-place add and the fence; the job's tensors stay kept until the forward's last layer. First the stager's add
+# alone (Triton's interpreter: sync=False) against late.add bit for bit; then both forms over the same jobs: the joins'
+# bits equal, A == B, and the order of the calls on main and S_land.
+ok24, notes24 = True, []
+g24 = torch.Generator().manual_seed(24)
+for T_ in (1, 5, 8):                              # (a) the add: rows with and without a share
+    d_ = (torch.randn(T_, 7168, generator=g24) * 0.4).bfloat16()
+    z_ = (torch.randn(T_, 7168, generator=g24) * 0.2).bfloat16()
+    y_ = (torch.randn(T_, 7168, generator=g24) * 0.3).bfloat16()
+    c_ = torch.zeros(late.MAXT, 4)
+    c_[:T_, 1] = 0.37
+    c_[:(T_ + 1) // 2, 0] = 1.0
+    want_ = late.add(d_, z_, y_, c_, out=torch.empty_like(d_))         # (late.add is _ladd_one here: it takes KLOCK)
+    got_ = [late.stage_add(d_, z_, y_, c_, torch.empty_like(d_), torch.zeros(1, dtype=torch.int64),
+                           torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int32), rows=r_, sync=False)
+            for r_ in (False, True)]                                     # (one thread here: no lock needed)
+    for r_, a_ in zip(("56 programs", "a program a row"), got_):
+        if not torch.equal(a_.view(torch.int16), want_.view(torch.int16)):
+            ok24 = False
+            notes24.append(f"the stager's add ({r_}) at {T_} rows differs from late.add")
+calls24 = {w_: [] for w_ in "AB"}
+rel0, stg0 = late.release, late.stage_add
+
+
+def _who24(flag):
+    for w_ in "AB":
+        b_ = S[w_].tier.jflag
+        if b_.data_ptr() <= flag.data_ptr() < b_.data_ptr() + 8 * b_.numel():
+            return w_, (flag.data_ptr() - b_.data_ptr()) // 8
+    return "?", -1
+
+
+def _rel24(flag, seq):                            # (S_land's release: logged, then the flag written as the kernel does)
+    w_, j_ = _who24(flag)
+    with KLOCK:
+        calls24[w_].append(("land", "release", j_, int(seq[0])))
+        flag.copy_(seq)
+
+
+def _stg24(dst, z, y, coef, out, flag, seq, err, tmo_us=1e5, rows=False, sync=True, carve=False, pst=None):
+    w_, j_ = _who24(flag)
+    with KLOCK:
+        calls24[w_].append(("main", "stage", j_, int(seq[0]), int(flag[0])))
+        return stg0(dst, z, y, coef, out, flag, seq, err, tmo_us=tmo_us, rows=rows, sync=False, pst=pst)
+
+
+def join24(w_, at, a_, r_):
+    cs0 = torch.cuda.current_stream
+    torch.cuda.current_stream = lambda *a, **k: _LogSt("main", calls24[w_])
+    try:
+        return S[w_].tier.join(at, a_, r_)
+    finally:
+        torch.cuda.current_stream = cs0
+
+
+def run24(form, seq):
+    """jobs 4 and 5 (delta joins at 6 and 7, 7 the forward's last layer), then jobs 10 and 11 (job 10 into the stored
+    block at 12): the joins' outputs, the stored block after 12's join, the fences, the kept jobs before and after"""
+    latetier.STAGER = form
+    for w_ in "AB":
+        calls24[w_].clear()
+    lag2_reset(last_moe=7)
+    for w_ in "AB":
+        t_ = S[w_].tier
+        t_.stream2 = _LogSt("land", calls24[w_])
+        t_.land_pend.clear()
+        t_.kept = []
+        S[w_].ls.seq = torch.tensor([seq], dtype=torch.int64)
+    post2(4)
+    receive2(4)
+    for w_ in "AB":
+        join24(w_, 5, attn.clone(), res.clone())
+    post2(5)
+    receive2(5)                                   # job 4's chain and landing (on S_land)
+    o6_ = {w_: join24(w_, 6, attn.clone(), res.clone()) for w_ in "AB"}           # job 4: a delta join
+    kept6 = {w_: len(S[w_].tier.kept) for w_ in "AB"}
+    post2(6)
+    receive2(6)                                   # job 5's chain and landing
+    o7_ = {w_: join24(w_, 7, attn.clone(), res.clone()) for w_ in "AB"}           # job 5, the forward's last layer
+    kept7 = {w_: len(S[w_].tier.kept) for w_ in "AB"}
+    lag2_reset(last_moe=13)
+    for w_ in "AB":
+        S[w_].tier.stream2 = _LogSt("land", calls24[w_])
+        S[w_].tier.land_pend.clear()
+    post2(10)
+    receive2(10)
+    for w_ in "AB":
+        join24(w_, 11, attn.clone(), res.clone())
+    post2(11)
+    receive2(11)                                  # job 10's chain and landing
+    r12 = {w_: (torch.randn(T, 8, 7168, generator=torch.Generator().manual_seed(64)) * 0.3).bfloat16() for w_ in "AB"}
+    f12 = {w_: int(S[w_].tier.fence[0]) for w_ in "AB"}
+    o12_ = {w_: join24(w_, 12, attn.clone(), r12[w_]) for w_ in "AB"}           # job 10: into the stored block
+    fen = {w_: int(S[w_].tier.fence[0]) - f12[w_] for w_ in "AB"}
+    lag2_reset()
+    return o6_, o7_, o12_, r12, fen, kept6, kept7, {w_: list(calls24[w_]) for w_ in "AB"}
+
+
+ev24 = torch.cuda.Event
+torch.cuda.Event = lambda *a, **k: _LogEv()
+STR24, LAND24, OP24 = latetier.STREAMS, latetier.LAND_AT, latetier.OPERAND
+latetier.STREAMS, latetier.LAND_AT, latetier.OPERAND = 2, "recv", "0"
+late.release, late.stage_add = _rel24, _stg24
+try:
+    E_ = run24("0", 7)                            # today's form: main waits for the landing's event, late.add
+    G_ = run24("1", 8)                            # the stager
+finally:
+    late.release, late.stage_add = rel0, stg0
+    latetier.STAGER, latetier.STREAMS, latetier.LAND_AT, latetier.OPERAND = "0", STR24, LAND24, OP24
+    torch.cuda.Event = ev24
+for i_, nm_ in ((0, "job 4 at 6"), (1, "job 5 at 7"), (2, "job 10 at 12 (its output)"), (3, "job 10 at 12 (the block)")):
+    for w_ in "AB":
+        if not torch.equal(E_[i_][w_].view(torch.int16), G_[i_][w_].view(torch.int16)):
+            ok24 = False
+            notes24.append(f"{w_} {nm_}: the stager's form differs from the event's")
+    if not torch.equal(G_[i_]["A"].view(torch.int16), G_[i_]["B"].view(torch.int16)):
+        ok24 = False
+        notes24.append(f"{nm_}: A and B differ under the stager")
+if not torch.equal(G_[0]["A"].view(torch.int16), E_[0]["A"].view(torch.int16)) or \
+        torch.equal(G_[0]["A"].view(torch.int16), attn.view(torch.int16)):
+    ok24 = False
+    notes24.append("job 4's delta join added nothing")
+for w_ in "AB":
+    ce, cg = E_[7][w_], G_[7][w_]
+    rel_g = [c for c in cg if c[1] == "release"]
+    stg_g = [c for c in cg if c[1] == "stage"]
+    i_rel4 = next((i for i, c in enumerate(cg) if c[:3] == ("land", "release", 4)), None)
+    i_stg4 = next((i for i, c in enumerate(cg) if c[:3] == ("main", "stage", 4)), None)
+    i_rel5 = next((i for i, c in enumerate(cg) if c[:3] == ("land", "release", 5)), None)
+    i_w5 = next((i for i, c in enumerate(cg) if i_stg4 is not None and i > i_stg4 and c == ("land", "event", "main")),
+                None)                         # (a review, late-7: the next landing waits for the stager by an event)
+    c_ = (not any(c[1] in ("release", "stage") for c in ce),                    # the event form: neither
+          sum(1 for c in ce if c == ("main", "event", "land")) >= 3,             # ... and main waits for each landing
+          [c[2] for c in rel_g] == [4, 5, 10] and all(c[3] == 8 for c in rel_g),  # releases after each landing's GEMV
+          [c[2] for c in stg_g] == [4, 5] and all(c[3] == 8 and c[4] == 8 for c in stg_g),   # stagers: delta joins only
+          i_rel4 is not None and i_stg4 is not None and i_rel4 < i_stg4,
+          i_w5 is not None and i_rel5 is not None and i_w5 < i_rel5,             # job 5's landing after 4's stager event
+          sum(1 for c in cg if c == ("main", "event", "land")) == 1,             # the block end's wait alone
+          E_[4][w_] == 1 and G_[4][w_] == 1,                                     # the block end's fence, both forms
+          E_[5][w_] == 0 and E_[6][w_] == 0 and G_[5][w_] == 1 and G_[6][w_] == 0)   # kept: job 4, then cleared at 7
+    if not all(c_):
+        ok24 = False
+        notes24.append(f"{w_}: {c_} {cg[:12]}")
+check("S24 K31_LATE_STAGER: S_land releases each job's flag with the forward's number after its landing GEMV; a delta "
+      "join is the stager (no wait for the landing's event), the same bits as late.add's (alone, and both forms over "
+      "the same jobs), A == B; a block's end keeps the wait, the in-place add and the fence; the stager's jobs are kept "
+      "until the forward's last layer", ok24, f"({'; '.join(notes24)})" if notes24 else "")
 for p_ in pools2.values():
     p_.stop()
 

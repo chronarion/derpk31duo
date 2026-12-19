@@ -176,14 +176,15 @@ BELL = 64 + 16 * RK + 64
 mbuf = torch.zeros((2, 2, 4096), dtype=torch.uint8, device=dev)      # [station][message]: its send slot, the other's landing slot
 bells = torch.zeros((2, 2, BELL), dtype=torch.uint8, device=dev)
 rings = torch.zeros((2, 2, 2), dtype=torch.int64, device=dev)
-stat3 = torch.zeros((2, 8), dtype=torch.int32, device=dev)
+stat3 = torch.zeros((2, 16), dtype=torch.int32, device=dev)   # (1.9.1: the wire's 16 status words, verify1.cu WS_*)
+EXTRA = [{}, {}]                                                     # (1.9.1, H6: a station's cks, ls_status, fault)
 
 
 def half_args(s, me, h, seq, timeout_ns, wide=True):
     msg = [dict(slot=mbuf[me, i].data_ptr(), land=mbuf[1 - me, i].data_ptr(), bell=bells[me, i].data_ptr(),
                 ringst=rings[me, i].data_ptr(), dst=0, src=0, tag=251 + i) for i in range(2)]
     return dict(half=(h[me].data_ptr(),) * 2, me=me, msg=msg, ring_k=RK, seq_ptr=seq.data_ptr(), status=stat3[me].data_ptr(),
-                timeout_ns=timeout_ns, wide=wide)
+                timeout_ns=timeout_ns, wide=wide, **EXTRA[me])
 
 
 def station(state, s, me, h, seq, timeout_ns, wide=True):
@@ -215,6 +216,57 @@ check("by halves: both stations the same outputs", n_other == 0 and n_late == 0,
 check("by halves: vLLM's outputs", n_bad <= 1, f"{n_all} requests, {n_bad} differ")
 check("by halves: no block's wait given up, the counters back", int(st.err) == 0 and st.ctr.tolist() == [0, 0, 0],
       f"{int(st.err)}, {st.ctr.tolist()}")
+
+# ---- 1.9.1 (H6), the forced faults: the two stations' kernels with the tail's checks (verify1.cu tail_post / tail_check), a
+# fault made on one station, read from the last of the three passes (the first two time out by design): who counts what
+WS_HEAD, WS_PAYLOAD, WS_PEER = 7, 8, 9
+cks = [torch.tensor([0x1234, 0x5678], dtype=torch.int64, device=dev) for _ in range(2)]
+lss = [torch.zeros(16, dtype=torch.int32, device=dev) for _ in range(2)]
+
+
+def faulted(case, who, n):
+    """one step by halves with `case` on station `who`: the last pass's counts [station][7, 8, 9] and both outputs."""
+    for me in (0, 1):
+        cks[me].copy_(torch.tensor([0x1234, 0x5678], dtype=torch.int64))
+        lss[me].zero_()
+        EXTRA[me] = dict(cks=cks[me].data_ptr(), ls_status=lss[me].data_ptr(), fault=(0, -1))
+    if case == "head":                                               # the stations' head inputs differ
+        cks[who][0] += 1
+    elif case == "giveup":                                           # its lockstep gave up a receive in this forward
+        lss[who][9] = n & 0x7fffffff
+    elif case in ("flip0", "flip1"):
+        EXTRA[who]["fault"] = (1 if case == "flip0" else 2, -1)
+    s = step(3, np.array([False, True, False]), "whole")
+    h = [s["logits"][:, :H2].contiguous(), s["logits"][:, H2:].contiguous()]
+    ctr.fill_(n)
+    for p in range(3):
+        if p == 2:
+            torch.cuda.synchronize()
+            before = stat3.clone()
+        out = [station(st, s, me, h, ctr, 1_500_000 if p < 2 else 20_000_000) for me in (0, 1)]
+    torch.cuda.synchronize()
+    d = (stat3 - before)[:, [WS_HEAD, WS_PAYLOAD, WS_PEER]].tolist()
+    for me in (0, 1):
+        EXTRA[me] = {}
+    return d, out
+
+
+d, out = faulted("none", 0, 5000)
+check("tail checks, no fault: nothing counted, both stations the same outputs", d == [[0, 0, 0], [0, 0, 0]]
+      and all(torch.equal(p, q) for p, q in zip(*out)), d)
+for who in (0, 1):
+    o = 1 - who
+    d, _ = faulted("flip0", who, 5100 + who)
+    check(f"message 0's payload changed after its digest on station {who}: the other counts it, and station {who} learns of "
+          f"it from message 1's invalid flag", d[o][1] >= 1 and d[who][2] >= 1, d)
+    d, _ = faulted("flip1", who, 5200 + who)
+    check(f"message 1's payload changed on station {who}: the other counts it (no message after it: station {who} "
+          f"cannot know without a verdict)", d[o][1] >= 1 and d[who] == [0, 0, 0], d)
+    d, _ = faulted("head", who, 5300 + who)
+    check(f"the head inputs differ (station {who}'s): both stations count it", d[0][0] >= 1 and d[1][0] >= 1, d)
+    d, _ = faulted("giveup", who, 5400 + who)
+    check(f"station {who}'s lockstep gave up a receive in this forward: the other counts its invalid flag, and station {who} "
+          f"the other's message 1 marked in turn", d[o][2] >= 1 and d[who][2] >= 1, d)
 
 # ---- the time: one request, five rows
 while True:

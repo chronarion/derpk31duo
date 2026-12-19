@@ -4,6 +4,7 @@
 #   k31.sh up [PROFILE]     start (PROFILE = profiles/PROFILE.env, default: default)
 #   k31.sh down | status | logs [N]
 #   k31.sh port [PROFILE]   print HOST:PORT, where `up` with the same settings would listen (starts nothing)
+#   k31.sh env [PROFILE]    print the engine's K31 settings as `up` would pass them (starts nothing)
 # Paths and GPUs come from ../config.env (copy config.example.env and edit it) or the environment. The served model is
 # a stripped checkpoint (MODEL, no routed experts); the engine reads the resident experts from the official checkpoint
 # (NATIVE) and the 2-bit records from the record store (HI2_DIR, store/build_store.py).
@@ -753,5 +754,16 @@ case "${1:-}" in
   status) docker ps -a --filter name=$NAME --format '{{.Names}} {{.Status}}'; curl -s http://$HERE:$PORT/v1/models | head -c 300; echo ;;
   logs) docker logs --tail "${2:-60}" $NAME 2>&1 ;;
   port) echo "${HOST:-127.0.0.1}:$PORT" ;;
+  env)  # the engine's K31 settings as `up` passes them (-e), for checks without a GPU (duo/win/binddry.sh): after
+        # config.env, the profile, the caller's and the derivations above; up()'s own later ones (the KV store in host
+        # memory, the lo2 shelf, the input projections' folder, the prompt path's landing) are not run
+    _x="K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)"
+    env | grep -E '^K31_[A-Z0-9_]+=' | grep -vE "^$_x=" | sort
+    echo "K31_ENGINE=1"; echo "K31_MODE=${K31_MODE:-hbm}"; [ -n "$NATIVE" ] && echo "K31_NATIVE=/native"
+    echo "K31_RANK=${K31_RANK:-/rank/rank-native.json}"; echo "K31_HBM=${K31_HBM:-115}"
+    [ -n "${K31_ROWMAP:-}" ] && echo "K31_ROWMAP=$K31_ROWMAP"
+    echo "K31_HI2=/hi2"; echo "K31_BANK=${K31_BANK:-300}"; echo "K31_STRONG=${K31_STRONG:-3}"
+    echo "K31_PROMOTE=${K31_PROMOTE:-0}"; echo "K31_HALFLIFE=${K31_HALFLIFE:-32}"; echo "K31_DG_SMS=${K31_DG_SMS:-0}"
+    echo "K31_MERGE_BLOCKS=${K31_MERGE_BLOCKS:-152}"; echo "K31_TIMING=${K31_TIMING:-1}" ;;
   *) sed -n 2,7p "$0"; exit 1 ;;
 esac

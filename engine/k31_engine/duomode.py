@@ -52,6 +52,25 @@ GONE = ("the other station's part of a step did not come in time", "the other st
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 
 
+def drop_inflight(sched) -> int:
+    """1.9.1 (H8, read in the image's vLLM 0.1.dev24216+g266e88c05): reset_prefix_cache(reset_running_requests=True)
+    preempts the running requests in drop mode (drop_stale_output, num_stale_output_tokens = every in-flight token, so
+    update_from_output skips forward n's and n + 1's outputs whole, before the spec-decode counts, the stop checks and
+    cache_blocks). A request that vLLM itself preempted for KV room in the batch after the broken forward sits in waiting
+    with a share that is stale but not dropped: update_from_output would append that forward's tokens and stream them.
+    Every unfinished request with tokens in flight gets vLLM's drop mode here. -> the requests newly marked."""
+    n = 0
+    for r in list(getattr(sched, "requests", {}).values()):
+        k = int(getattr(r, "num_in_flight_tokens", 0) or 0)
+        if k <= 0 or r.is_finished():
+            continue
+        if not (getattr(r, "drop_stale_output", False) and int(getattr(r, "num_stale_output_tokens", 0) or 0) == k):
+            n += 1
+        r.num_stale_output_tokens = k
+        r.drop_stale_output = True
+    return n
+
+
 def keep_tail(sched, tail: int) -> tuple:
     """Preempt every running request (as reset_prefix_cache(reset_running_requests=True) does) but keep the prefix
     cache, less the hashes of each running request's last `tail` blocks in every group. -> (requests, blocks dropped)"""
@@ -121,6 +140,8 @@ class Duo:
         self.force = None                      # capture: the mode being captured
         self.cur = LOCK if not ON else HOME    # the mode of the forward now running (or last run)
         self.ends = collections.deque()        # (seq, end event) of LOCK forwards not yet known complete
+        self.dead = None                       # (1.9.1, H7) why this engine cannot go on: every watch raises it
+        self.drained = 0                       # (1.9.1, H7) failovers that drained the device before the reset
         self.last_t = 0.0
         self.base0 = (0, 0, 0)                 # the status words' counts at the epoch's start
         # the status words [0]-[4] (receives that gave up, inputs and owner tables unlike, sends that gave up, sends that
@@ -302,6 +323,8 @@ class Duo:
     def watch(self, sched) -> None:
         """vLLM's scheduler `sched` is about to make a batch, or to take one's output: if the lockstep has broken (or
         its other station is gone, or the front starts a new epoch), HOME, and every running request read again."""
+        if getattr(self, "dead", None) is not None:          # (1.9.1, H7: fail closed for good)
+            raise RuntimeError(self.dead)
         m = self.m
         if m.mode != LOCK and m.want_epoch is not None and self.ls is not None and m.want_epoch != self.cache_reset:
             # a lockstep epoch begins at the next forward: both stations start it with an empty prefix cache, since what
@@ -328,23 +351,53 @@ class Duo:
         n = len(getattr(sched, "running", ()))
         m.leave(why)
         self._roll("after_leaving")
-        self.ends.clear()
         self._set(HOME)
+        # 1.9.1 (H7, the reset's step 4): every forward launched in the broken epoch (n + 1 included, and the work beside it
+        # on other streams) has finished before any request or cache block is released, so no old forward writes recycled
+        # KV blocks or registers a block after the reset. A receive that waits for a gone station ends at its bound.
+        try:
+            import torch
+            if torch.cuda.is_available() and torch.cuda.is_initialized():   # (the CPU tests' engine has no device)
+                torch.cuda.synchronize()
+                self.drained += 1
+        except Exception as ex:                              # noqa: BLE001
+            self._die(f"the broken epoch's forwards could not be drained after lockstep forward {m.seq} ({why}): "
+                      f"{type(ex).__name__}: {ex}", ex)
+        self.ends.clear()
         if n and KEEP > 0 and why in GONE:
             try:
                 k, d = keep_tail(sched, KEEP)
                 _LOG(f"K31_DUO_MODES: HOME after lockstep forward {m.seq}: {why}; {k} running requests are read again "
                      f"from the prefix cache (K31_DUO_FAILOVER_KEEP={KEEP}: {d} blocks of their tails dropped)")
+                drop_inflight(sched)                         # (1.9.1, H8: as after the full reset)
                 return
             except Exception as ex:                          # noqa: BLE001  (anything odd: the full reset below)
                 _LOG(f"K31_DUO_MODES: K31_DUO_FAILOVER_KEEP failed ({type(ex).__name__}: {ex}): the whole prefix cache "
                      "is reset instead")
         _LOG(f"K31_DUO_MODES: HOME after lockstep forward {m.seq}: {why}; {n} running requests are read again")
-        if n:
-            try:
-                sched.reset_prefix_cache(reset_running_requests=True)
-            except RuntimeError as ex:                       # (they were preempted all the same)
-                _LOG(f"K31_DUO_MODES: the prefix cache was not reset: {ex}")
+        # 1.9.1 (H7): always, idle or not. A prompt chunk of the broken epoch may have registered its blocks in the prefix
+        # cache for a request that has ended since (aborted, or ended in the batch after); kept, a later request with the
+        # same prefix would read the lockstep's rows from a forward that broke. A cache that cannot be emptied is fatal:
+        # this station would serve such rows; stopping it is what the front already handles (a lost station).
+        try:
+            ok = sched.reset_prefix_cache(reset_running_requests=True)
+        except Exception as ex:                              # noqa: BLE001
+            self._die(f"the prefix cache could not be reset after lockstep forward {m.seq} ({why}): {type(ex).__name__}: "
+                      f"{ex}; the engine stops rather than serve its blocks", ex)
+        if ok is False:
+            self._die(f"the prefix cache could not be reset after lockstep forward {m.seq} ({why}): blocks still held; the "
+                      "engine stops rather than serve them")
+        k = drop_inflight(sched)
+        if k:
+            _LOG(f"K31_DUO_MODES: {k} more requests' in-flight outputs of the broken epoch dropped (requests vLLM had "
+                 "preempted itself, waiting)")
+
+    def _die(self, what: str, cause=None):
+        """1.9.1 (H7): this engine cannot go on (fail closed); every later watch raises the same, so a caller that caught it
+        and went on would stop at the next batch."""
+        self.dead = f"K31_DUO_MODES: {what}"
+        _LOG(self.dead)
+        raise RuntimeError(self.dead) from cause
 
     # -------------------------------------------------------------------------------------------- switches
     def _begin(self, start: int) -> None:

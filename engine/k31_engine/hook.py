@@ -1455,8 +1455,11 @@ def _forward(self, hidden_states, topk_weights, topk_ids, shared_experts=None):
             if nop is not None:
                 _nop().index_done(nop)
         if _LT[0] is not None:                           # K31_LATE: this call's late job, on the late stream
+            # (K31_HQ: the routing front ran beside the merged kernel on its aux stream, which main does not wait for by
+            # an event: the post waits for the front's own, F1)
             _LT[0].post(st, hidden_states, topk_ids, topk_weights, ids, main, _LD["ev"], _breakable_capture(),
-                        call=_SPLIT["call"] if sub else 0, sub=bool(sub))
+                        call=_SPLIT["call"] if sub else 0, sub=bool(sub),
+                        front_ev=hqc["ev"] if hqc is not None else None)
         tail = TAIL1 and BAND_FIN_SIDE and band_on and not DEFER and _BAND.get("fused") is not None and T <= 8 \
             and getattr(st, "msum", None) is not None
         if wing is not None and not tail:
@@ -2748,6 +2751,30 @@ def _bind_vstub(runner) -> None:
          f"layers {_VS._IN['n']}, o_proj layers {_VS._IN['o']}" if _VS.WRONG else ": outputs as without it"))
 
 
+def config_guard() -> None:
+    """The lockstep's and the modes' refusals the settings alone decide (_patch_runner's step before it connects to the
+    peer; k31_engine/startguard.py runs it without a GPU)."""
+    if _DMODE.ON and not _LSK.on():
+        raise RuntimeError("K31_DUO_MODES=1 needs K31_LS (the two modes are the lockstep and one station alone)")
+    from . import lsadmit as _lsa
+    if _lsa.ON != _DMODE.ON:
+        raise RuntimeError("K31_DUO_MODES=1 and K31_LS_ADMIT=1 go together (the modes' watch is in the scheduler's "
+                           "hooks, the admission's forward counter in the modes)")
+    if _LSK.on():
+        _VS.guard_duo()
+        if not SHARED_SIDE:
+            raise RuntimeError("K31_LS needs K31_SHARED_SIDE (moe_shared_side is where the exchange runs)")
+        if _DUO.SHARED:
+            raise RuntimeError("K31_LS and K31_DUO_SHARED are two different duos: one of them")
+        if DECODE_JOINT and not _DMODE.ON and not LS_JOINT:   # (K31_DUO_MODES: HOME runs it; LOCK one request)
+            raise RuntimeError("K31_LS: the joint decode path needs K31_LS_JOINT=1 (its exchange), or "
+                               "K31_DECODE_JOINT=0 (several requests' blocks then go one by one, each exchanged)")
+        if _VS.ANY:
+            raise RuntimeError("K31_LS with timing-only switches (vstub.py): one of them")
+    elif _VSP.ON:
+        raise RuntimeError("K31_LS_VSPLIT needs K31_LS (the lockstep's step counter tags its messages)")
+
+
 def _patch_runner(module) -> None:
     cls = module.GPUModelRunner
     if getattr(cls, "_k31", False):
@@ -2903,23 +2930,13 @@ def _patch_runner(module) -> None:
                 _LOG(f"K31_DUO_WING: {len(d.pmap)} layers with B's experts; {staged} of them stage their other missing "
                      f"experts from the bank in wing calls (B's experts never); residency promotion {PROMOTE:g}, "
                      f"bank refill {BANK_PROMOTE:g} (request 2 leaves B the map's experts A does not hold)")
-        if _DMODE.ON and not _LSK.on():
-            raise RuntimeError("K31_DUO_MODES=1 needs K31_LS (the two modes are the lockstep and one station alone)")
-        from . import lsadmit as _lsa
-        if _lsa.ON != _DMODE.ON:
-            raise RuntimeError("K31_DUO_MODES=1 and K31_LS_ADMIT=1 go together (the modes' watch is in the scheduler's "
-                               "hooks, the admission's forward counter in the modes)")
+        config_guard()                           # (the settings' refusals; k31_engine/startguard.py runs them too)
+        if _LSK.on() and not _DMODE.ON and os.environ.get("K31_LS_HARNESS", "0") != "1":   # (1.9.1 hardening, the
+            # failover audit: the watch is every give-up's net; K31_LS_HARNESS=1: a measurement window's harness is)
+            _LOG("WARNING K31_LS without K31_DUO_MODES=1 and K31_LS_ADMIT=1 (duo.env sets both): a station that gives "
+                 "up waiting for its peer goes on alone with its own part, and nothing stops the two stations from "
+                 "serving results that differ (the late tier refuses to start this way)")
         if _LSK.on():                            # K31_LS: connect to the peer before any graph captures
-            _VS.guard_duo()
-            if not SHARED_SIDE:
-                raise RuntimeError("K31_LS needs K31_SHARED_SIDE (moe_shared_side is where the exchange runs)")
-            if _DUO.SHARED:
-                raise RuntimeError("K31_LS and K31_DUO_SHARED are two different duos: one of them")
-            if DECODE_JOINT and not _DMODE.ON and not LS_JOINT:   # (K31_DUO_MODES: HOME runs it; LOCK one request)
-                raise RuntimeError("K31_LS: the joint decode path needs K31_LS_JOINT=1 (its exchange), or "
-                                   "K31_DECODE_JOINT=0 (several requests' blocks then go one by one, each exchanged)")
-            if _VS.ANY:
-                raise RuntimeError("K31_LS with timing-only switches (vstub.py): one of them")
             _LS[0] = _LSK.LockStep(sorted(LAYERS), torch.device("cuda", torch.cuda.current_device()))
             if _LT[0] is not None and hasattr(_LT[0], "attach"):   # K31_LATE: the lockstep's form (latetier.LsTier)
                 _LT[0].attach(_LS[0], _ls)
@@ -2973,8 +2990,6 @@ def _patch_runner(module) -> None:
                 if _VSP.DRAFT_MLP:                   # K31_LS_DRAFT_MLP: the drafter's MLPs likewise
                     from . import mlp0
                     mlp0.bind_draft(spec.model, _VSPL[0])
-        elif _VSP.ON:
-            raise RuntimeError("K31_LS_VSPLIT needs K31_LS (the lockstep's step counter tags its messages)")
         if os.environ.get("K31_LEAN_ENDS", "0") == "1":      # docs/lean-ends.md (after vsplit wraps runner.sample)
             from . import leanends
             leanends.bind(self)

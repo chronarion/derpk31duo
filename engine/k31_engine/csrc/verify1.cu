@@ -55,7 +55,31 @@ struct Args {                                          // verify1.py _Args
   int greedy, cols, R, N;                              // bit r: request r at temperature 0 (else 1); rows in all
   int me, ring_k;                                      // K31_VERIFY1=3: this station's half (else -1); descriptors a channel
   int wide;                                            // ... 0: 64 blocks for 20 rows too (tests: two stations on one GPU)
+  // 1.9.1 (H6, the unchecked tail): K31_VERIFY1=3's two messages carry the checks of the MoE trailers and more (TR_BYTES
+  // below). cks: this forward's head input checksum (duok_cksum_rows over x_head, the BF16 rows the half head reads; 2 x
+  // u64; null: not compared); ls_status: the lockstep's status words ([9]: the last forward one of whose receives gave up;
+  // null: not read); fault (tests only, K31_TAIL_FAULT): 0 none, 1 / 2 a word of message 0's / 1's payload flipped after
+  // its trailer is final, 3 the head checksum sent off by one, 4 the invalid flag set; at the forward fault_fwd (-1: all)
+  int fault;
+  const unsigned long long *cks;
+  const unsigned *ls_status;
+  long long fault_fwd;
 };
+
+// ---- 1.9.1 (H6): the sampling messages' trailer, 48 bytes at slot + len (len is padded to 16 by both messages' rule):
+//   +0 cks0, +8 cks1   the sender's head input checksum (0, 0 without one)
+//   +16 dig0, +24 dig1 the payload's digest over its 32-bit words w_i (i from 0): sum w_i, sum (i + 1) w_i (mod 2^64; raw
+//                      bits, not floats), then the meta word added in: dig0 += meta, dig1 += (n + 1) meta
+//   +32 meta           len | tag << 32 | flags << 48 (TF_INVALID: the sender knows this forward is invalid)
+//   +40 seq            the forward counter x 256 + tag, written last; the receiver polls it
+// The wire's status words this kernel counts into (vsplit.py WS_*, 16 words): [0] receive timeouts, [1] rings that waited,
+// [2] rings that gave up, [3] sent, [4] received, [5] / [6] the last timeout's expected / found seq, [7] head input
+// mismatches, [8] payload or meta mismatches, [9] messages that came marked invalid, [12] the first failure's seq (low 32),
+// [13] its kind (7, 8, 9 or 0 for a timeout)
+constexpr uint32_t TR_BYTES = 48;
+constexpr unsigned long long TF_INVALID = 1ull;
+enum { WS_TIMEOUT = 0, WS_HEAD = 7, WS_PAYLOAD = 8, WS_PEER = 9, WS_FIRST_SEQ = 12, WS_FIRST_KIND = 13 };
+enum { TFAULT_NONE = 0, TFAULT_FLIP0 = 1, TFAULT_FLIP1 = 2, TFAULT_CKS = 3, TFAULT_INVALID = 4 };
 
 DEV float bf(uint32_t b) { return __uint_as_float(b << 16); }
 DEV float lo(uint32_t w) { return bf(w & 0xFFFF); }
@@ -174,8 +198,7 @@ DEV Ready ready(const Args &a, const Args::Msg &m) {
 // one thread, behind a barrier behind every writer of m.slot[0 .. len): the trailer, the descriptor, the ring (vsx.cu's
 // k_vsx_ring_fast)
 DEV void post(const Args &a, const Args::Msg &m, const Ready &r, uint32_t len) {
-  st_sys(m.slot + len + 8, (unsigned long long)len | (unsigned long long)m.tag << 32);
-  st_sys(m.slot + len, r.seq);
+  st_sys(m.slot + len + 40, r.seq);                    // (1.9.1: the rest of the trailer is tail_post's, written before)
   const unsigned k = (unsigned)a.ring_k;
   if (r.prev + 1 - r.ack > k) {                        // (descriptor prev % k may be unread)
     const unsigned long long *pa = (const unsigned long long *)(m.bell + 24);
@@ -192,16 +215,17 @@ DEV void post(const Args &a, const Args::Msg &m, const Ready &r, uint32_t len) {
     m.ringst[1] = ack;
   }
   uint8_t *dd = m.bell + 64 + (size_t)(r.prev % k) * 16;
-  st_sys(dd, (unsigned long long)(len + 16u) | (unsigned long long)m.src << 32);
+  st_sys(dd, (unsigned long long)(len + TR_BYTES) | (unsigned long long)m.src << 32);
   st_sys(dd + 8, m.dst);
   __threadfence_system();                              // (all of the message, by whichever thread, before the ring)
   st_sys(m.bell, r.prev + 1);
   m.ringst[0] = r.prev + 1;
   atomicAdd(a.status + 3, 1u);
 }
-// one thread: until the other station's message of len bytes is there (the block reads it behind its next barrier)
-DEV void await_msg(const Args &a, const Args::Msg &m, unsigned long long seq, uint32_t len) {
-  const unsigned long long *p = (const unsigned long long *)(m.land + len);
+// one thread: until the other station's message of len bytes is there (the block reads it behind its next barrier); 1 when
+// it came, 0 after the bound (counted; its landing slot is then not read: tail_check)
+DEV int await_msg(const Args &a, const Args::Msg &m, unsigned long long seq, uint32_t len) {
+  const unsigned long long *p = (const unsigned long long *)(m.land + len + 40);
   const unsigned long long t0 = now_ns();
   unsigned long long v;
   while ((v = ld_acq(p)) != seq)
@@ -209,9 +233,105 @@ DEV void await_msg(const Args &a, const Args::Msg &m, unsigned long long seq, ui
       atomicAdd(a.status, 1u);
       atomicExch(a.status + 5, (unsigned)seq);
       atomicExch(a.status + 6, (unsigned)v);
-      return;
+      if (atomicCAS(a.status + WS_FIRST_SEQ, 0u, (unsigned)seq) == 0u) atomicExch(a.status + WS_FIRST_KIND, 0u);
+      return 0;
     }
   atomicAdd(a.status + 4, 1u);
+  return 1;
+}
+
+// ---- 1.9.1 (H6): the sending and checking sides of the trailer (TR_BYTES above)
+DEV bool tail_fault(const Args &a, int kind) {
+  return a.fault == kind && (a.fault_fwd < 0 || a.fault_fwd == *(const volatile long long *)a.seq_ctr);
+}
+// the sender's flags: invalid when the caller knows (bad: this kernel's first message failed its checks), or this station's
+// lockstep gave up a receive in this forward (status [9] = this forward's number, as duok.cu's x_give_up writes it)
+DEV unsigned long long tail_flags(const Args &a, bool bad) {
+  unsigned long long f = bad ? TF_INVALID : 0ull;
+  if (a.ls_status != nullptr) {
+    const unsigned F = (unsigned)(*(const volatile long long *)a.seq_ctr & 0x7fffffffll);
+    if (F != 0u && *(const volatile unsigned *)(a.ls_status + 9) == F) f |= TF_INVALID;
+  }
+  if (tail_fault(a, TFAULT_INVALID)) f |= TF_INVALID;
+  return f;
+}
+// one warp: the digest of n32 32-bit words at p (lanes stride the words; the sums are associative mod 2^64)
+DEV void tail_digest(const uint8_t *p, uint32_t len, int lane, unsigned long long &d0, unsigned long long &d1) {
+  const uint32_t n = len / 4;
+  unsigned long long s0 = 0ull, s1 = 0ull;
+  for (uint32_t i = (uint32_t)lane; i < n; i += 32) {
+    const unsigned long long w = ((const volatile uint32_t *)p)[i];
+    s0 += w;
+    s1 += (unsigned long long)(i + 1u) * w;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+    s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+  }
+  d0 = s0;
+  d1 = s1;
+}
+DEV void tail_mix(unsigned long long &d0, unsigned long long &d1, unsigned long long meta, uint32_t len) {
+  d0 += meta;
+  d1 += (unsigned long long)(len / 4u + 1u) * meta;
+}
+// warp 0, behind a barrier behind every writer of the payload: the digest, then lane 0 the trailer (all but seq) and post()
+DEV void tail_post(const Args &a, const Args::Msg &m, const Ready &r, uint32_t len, unsigned long long flags, int lane,
+                   int flip) {
+  unsigned long long d0, d1;
+  tail_digest(m.slot, len, lane, d0, d1);
+  if (lane == 0) {
+    const unsigned long long meta = (unsigned long long)len | (unsigned long long)m.tag << 32 | flags << 48;
+    tail_mix(d0, d1, meta, len);
+    uint8_t *tr = m.slot + len;
+    unsigned long long c0 = a.cks != nullptr ? a.cks[0] : 0ull, c1 = a.cks != nullptr ? a.cks[1] : 0ull;
+    if (tail_fault(a, TFAULT_CKS)) c0 += 1ull;
+    st_sys(tr, c0);
+    st_sys(tr + 8, c1);
+    st_sys(tr + 16, d0);
+    st_sys(tr + 24, d1);
+    st_sys(tr + 32, meta);
+    if (flip) {                                        // (tests: the payload changed after its digest, before the ring)
+      __threadfence_system();
+      ((volatile uint32_t *)m.slot)[0] ^= 0x00010000u;
+    }
+    post(a, m, r, len);
+  }
+}
+// the whole block, after tid 0's await_msg (got: s_got): a snapshot of the payload in snap (shared memory), then warp 0
+// checks the snapshot and the trailer (the meta's len and tag, the digest, the head input checksum against this station's,
+// the sender's flags); the rows are read from snap only. 1: the message is good. On a timeout or a failed check, counted
+// (the first failure's seq and kind kept), and 0: the caller uses this station's own values in the peer's place.
+DEV int tail_check(const Args &a, const Args::Msg &m, unsigned long long seq, uint32_t len, int got, uint8_t *snap,
+                   int *s_ok, int tid) {
+  if (got) {
+    for (uint32_t i = (uint32_t)tid * 16u; i < len; i += (uint32_t)blockDim.x * 16u)
+      *(uint4 *)(snap + i) = __ldcv((const uint4 *)(m.land + i));
+  }
+  __syncthreads();
+  if (got && tid < 32) {
+    unsigned long long d0, d1;
+    tail_digest(snap, len, tid, d0, d1);
+    if (tid == 0) {
+      const volatile unsigned long long *tr = (const volatile unsigned long long *)(m.land + len);
+      const unsigned long long c0 = tr[0], c1 = tr[1], g0 = tr[2], g1 = tr[3], meta = tr[4];
+      tail_mix(d0, d1, meta, len);
+      int kind = 0;
+      if ((meta & 0xffffffffull) != len || (meta >> 32 & 0xffffull) != m.tag || g0 != d0 || g1 != d1) kind = WS_PAYLOAD;
+      else if (a.cks != nullptr && c0 != 0ull && (c0 != a.cks[0] || c1 != a.cks[1])) kind = WS_HEAD;
+      else if (meta >> 48 & TF_INVALID) kind = WS_PEER;
+      if (kind) {
+        atomicAdd(a.status + kind, 1u);
+        if (atomicCAS(a.status + WS_FIRST_SEQ, 0u, (unsigned)seq) == 0u) atomicExch(a.status + WS_FIRST_KIND, (unsigned)kind);
+      }
+      *s_ok = kind == 0;
+    }
+  } else if (!got && tid == 0) {
+    *s_ok = 0;
+  }
+  __syncthreads();
+  return *s_ok;
 }
 
 // KT: rows per group in a block; P: parts of the rows (a block takes one of them); HALF: over this station's half of the vocabulary;
@@ -226,8 +346,12 @@ __global__ void __launch_bounds__(NT, 1) k_verify(const Args a) {
   __shared__ uint32_t hs[TN];                          // the hash of its seed and position
   __shared__ long long ps[TN];                         // its token's position
   __shared__ int last;
+  // 1.9.1 (H6): a message's snapshot (its rows are read from here only), whether it came, whether each passed its checks
+  __shared__ __align__(16) uint8_t snap[16 * MAXN + (4 * MAXN + 15) / 16 * 16];
+  __shared__ int s_got, s_ok0, s_ok1;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = wid / WR, w = wid % WR, b = blockIdx.x;
   const int sl = b % S, first = b / S * GR * KT;       // the block's slice, its first row
+  if (tid == 0) s_got = 0, s_ok0 = 1, s_ok1 = 1;       // (read only behind later barriers)
   const int at = (HALF ? a.me * (V / 2) : 0) + sl * SLC + (w * 32 + lane) * TOK;   // the thread's first token
   const bool lead = w == 0 && lane == 0;               // the group's thread that puts its warps' parts together
   auto req = [&](int t) {
@@ -382,13 +506,12 @@ __global__ void __launch_bounds__(NT, 1) k_verify(const Args a) {
       }
     }
     __syncthreads();
-    if (HALF) {
-      if (tid == 0) {
-        const uint32_t len = 16 * a.N + (4 * a.N + 15) / 16 * 16;
-        post(a, a.msg[0], rd[0], len);
-        await_msg(a, a.msg[0], rd[0].seq, len);
-      }
+    if (HALF) {                                        // (1.9.1, H6: tail_post, tail_check)
+      const uint32_t len = 16 * a.N + (4 * a.N + 15) / 16 * 16;
+      if (tid < 32) tail_post(a, a.msg[0], rd[0], len, tail_flags(a, false), tid, tail_fault(a, TFAULT_FLIP0));
+      if (tid == 0) s_got = await_msg(a, a.msg[0], rd[0].seq, len);
       __syncthreads();
+      tail_check(a, a.msg[0], rd[0].seq, len, s_got, snap, &s_ok0, tid);
     }
     if (lead) {
 #pragma unroll 1
@@ -396,10 +519,10 @@ __global__ void __launch_bounds__(NT, 1) k_verify(const Args a) {
         const int t = g + GR * k;
         if (!drafted(t)) continue;
         float4 v = sh[t][0];
-        if (HALF) {
-          const float4 o = vload((const float4 *)a.msg[0].land + t);
+        if (HALF) {                                    // (a message that failed: this station's own values in its place)
+          const float4 o = s_ok0 ? ((const float4 *)snap)[t] : v;
           v = a.me == 0 ? both(v, o) : both(o, v);
-          if (dr[t] / (V / 2) != a.me) st[t][0] = ((const volatile float *)(a.msg[0].land + 16 * a.N))[t];
+          if (s_ok0 && dr[t] / (V / 2) != a.me) st[t][0] = ((const float *)(snap + 16 * a.N))[t];
         }
         const float lx = v.x + logf(v.y), ly = v.z + logf(v.w);
         st[t][2] = (st[t][0] - lx) - (st[t][1] - ly);
@@ -419,7 +542,9 @@ __global__ void __launch_bounds__(NT, 1) k_verify(const Args a) {
         }
       }
       __threadfence();
-      atomicExch(&a.ctr[1], 1u);
+      // (1.9.1, H6: this block checked message 0; the block that sends message 1 is the second meeting's last, often
+      // another: bit 1 of the word every block waits for says message 0 failed here, so message 1 says so in turn)
+      atomicExch(&a.ctr[1], s_ok0 ? 1u : 3u);
     }
   }
   if (tid == 0) {
@@ -520,12 +645,15 @@ __global__ void __launch_bounds__(NT, 1) k_verify(const Args a) {
     }
   }
   __syncthreads();
-  if (HALF) {
-    if (tid == 0) {
-      post(a, a.msg[1], rd[1], 16 * a.N);
-      await_msg(a, a.msg[1], rd[1].seq, 16 * a.N);
-    }
+  if (HALF) {                                          // (message 1 says whether message 0 passed its checks here)
+    // (message 0's verdict from the block that checked it: bit 1 of ctr[1]; 0 there means this block's wait for it gave up,
+    // counted in err: then message 0 is not known good either)
+    const unsigned m0 = *(volatile unsigned *)&a.ctr[1];
+    if (tid < 32) tail_post(a, a.msg[1], rd[1], 16 * a.N, tail_flags(a, m0 == 0u || (m0 & 2u) != 0u), tid,
+                            tail_fault(a, TFAULT_FLIP1));
+    if (tid == 0) s_got = await_msg(a, a.msg[1], rd[1].seq, 16 * a.N);
     __syncthreads();
+    tail_check(a, a.msg[1], rd[1].seq, 16 * a.N, s_got, snap, &s_ok1, tid);
   }
   if (lead) {
 #pragma unroll 1
@@ -534,7 +662,7 @@ __global__ void __launch_bounds__(NT, 1) k_verify(const Args a) {
       if (t >= a.N) continue;
       float4 v = sh[t][0];
       if (HALF) {
-        const float4 o = vload((const float4 *)a.msg[1].land + t);
+        const float4 o = s_ok1 ? ((const float4 *)snap)[t] : v;
         const bool theirs = better(o.x, __float_as_int(o.y), v.x, __float_as_int(v.y));
         v = make_float4(0.f, theirs ? o.y : v.y, a.me == 0 ? v.z + o.z : o.z + v.z, 0.f);
       }

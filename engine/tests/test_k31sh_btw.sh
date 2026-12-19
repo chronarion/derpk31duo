@@ -1,7 +1,7 @@
 #!/bin/bash
 # engine/k31.sh with docker, curl and nvidia-smi stubbed: the between-forwards switches of 1.6 (engine/profiles/duo.env).
-# K31_COMMIT_SPLIT (a layer number) and K31_DRAFT_CTX_FORK (head or end): 4 and end by default since 1.9, unset in quality
-# mode (K31_DUO_MODE=quality, duo-quality.env); K31_DRAFT_KV8 (0 or 1): unset by default; their values reach the engine,
+# K31_COMMIT_SPLIT (a layer number) and K31_DRAFT_CTX_FORK (head or end): 4 and end by default since 1.9, in quality
+# mode too since 1.9.1 (K31_DUO_MODE=quality, duo-quality.env); K31_DRAFT_KV8 (0 or 1): unset by default; their values reach the engine,
 # other values are refused before anything starts.
 #   engine/tests/test_k31sh_btw.sh [WORKDIR]
 set -u
@@ -71,7 +71,7 @@ word() {      # word NAME CS [FORK KV8]: started, the engine's K31_COMMIT_SPLIT,
 }
 run c0;                          word "the default (1.9): K31_COMMIT_SPLIT=4, K31_DRAFT_CTX_FORK=end" 4 end
 two c0b;                         word "the default with two cables: the same" 4 end
-run cq K31_DUO_MODE=quality;     word "quality mode: neither given (as the late tier was measured)" unset unset
+run cq K31_DUO_MODE=quality;     word "quality mode (1.9.1): the default's too" 4 end
 run cz K31_COMMIT_SPLIT=0;       word "K31_COMMIT_SPLIT=0: taken (off)" 0 end
 run c4 K31_COMMIT_SPLIT=4;       word "K31_COMMIT_SPLIT=4 reaches the engine" 4 end
 two c4c CONTEXT=1M K31_COMMIT_SPLIT=4; word "K31_COMMIT_SPLIT=4 with CONTEXT=1M and two cables" 4 end

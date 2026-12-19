@@ -832,7 +832,16 @@ def bind(model, dev, log=_LOG) -> None:
         log("noprep: K31_STAGE_ALL=1 but this tree's unitk has no ALLROWS mode to check the plan kernel against: "
             "the prep kernel stays")
         return
-    clash = [f for f in ("K31_LATE", "K31_CPU_STAGE") if os.environ.get(f, "0") == "1" and not UNITK]
+    # K31_LATE_NOPREP=1 (F1; off by default): the anytime late tier (K31_LATE_ANY=1) reads only a call's picks, weights
+    # and row ids (and the latent rows), which the front's plan gives bit-equal to unitk's (check_layer), so it keeps
+    # this path: its post waits for the front's event when the front runs beside the merged kernel (hook._forward). The
+    # classic late job and K31_CPU_STAGE still clash.
+    any_late = os.environ.get("K31_LATE_ANY", "0") == "1" and os.environ.get("K31_LATE_NOPREP", "0") == "1"
+    clash = [f for f in ("K31_LATE", "K31_CPU_STAGE") if os.environ.get(f, "0") == "1" and not UNITK
+             and not (f == "K31_LATE" and any_late)]
+    if any_late and os.environ.get("K31_LATE", "0") == "1" and not clash:
+        log("noprep: K31_LATE_NOPREP=1: the anytime late tier keeps the path (its post reads picks, weights and row ids, "
+            "which the plan kernel gives bit-equal to unitk's)")
     if clash:                                    # the Grace pool tiers extend unitk's plan of these calls (cpu_n, ...)
         ACTIVE[0] = False
         log(f"noprep: {', '.join(clash)}=1 extends unitk's plan of decode calls, which the plan kernel does not do: "

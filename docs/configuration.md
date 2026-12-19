@@ -7,6 +7,9 @@ Three files hold every setting. Most people change only the first two.
 - [`engine/profiles/duo.env`](#engineprofilesduoenv-how-the-engines-run): how the engines run. `./duo.sh sync` copies it
   to both.
 
+Quality mode (since 1.9) runs a fourth, [`engine/profiles/duo-quality.env`](#engineprofilesduo-qualityenv-quality-mode),
+which reads `duo.env` and adds its own settings: `PROFILE=duo-quality ./duo.sh up`.
+
 A variable set in the environment of `./duo.sh` wins over the files. Engine settings (`K31_...`) set that way go to
 both engines, which must run with the same ones:
 
@@ -72,7 +75,7 @@ It starts from derpk31pro's `fast` profile and adds what follows.
 | `K31_LS_SPLIT` | 0.5 | the first station's share of the experts (needs matching expert lists: `tools/own_rank.py`) |
 | `K31_LS_CORE`, `K31_LS_VSPLIT_CORE` | 52, 53 | the CPU cores that do nothing but send messages. They must be in `CPUS` |
 | `CPUS` | 0-47,52,53 | the engine's CPU cores |
-| `K31_DUO_MODES`, `K31_LS_ADMIT`, `K31_LS_JOINT` | 1 | needed for several conversations, and for going on alone |
+| `K31_DUO_MODES`, `K31_LS_ADMIT`, `K31_LS_JOINT` | 1 | needed for several conversations, and for going on alone: the first two part the stations after a fault before a broken step's words are taken. Since 1.9.1 quality mode refuses to start without them, and the default mode warns |
 | `K31_DSA_UPSTREAM` | 1 | choose which tokens attention looks at in a way that repeats exactly |
 | `K31_RES_PLAN`, `K31_SCORE_INT`, `K31_RES_DET`, `K31_RES_PLAN_FLIGHT` | 1, 1, 3,3, 42 | which experts move into GPU memory, and at which step, worked out alike on both stations: every third step, at most 42 at a time |
 | `K31_LS_WIRE`, `K31_LS_NCH`, `K31_LS_TBIG` | 0, 4, 8192 | the messages: full precision, in four pieces, prompts of up to 8,192 tokens at a time |
@@ -105,6 +108,30 @@ Each was kept because it made a step of one conversation faster without moving t
 | `K31_HEAD_W8`, `K31_LS_VSPLIT_DRAFT`, `K31_MARKOV_I8` | the output layers in 8-bit; each station scores half of the draft model's vocabulary too |
 | `K31_DRAFT_CTX_EARLY`, `K31_DRAFT_CAND`, `K31_DRAFT_ACT`, `K31_VERIFY1`, `K31_SCORE_SIDE`, `K31_MERGE_FAST`, `K31_LEAN_ENDS`, `K31_PREP_SIDE` | what happens between two steps (checking the guesses, guessing again, preparing the next step), shortened or moved beside other work |
 | `K31_ROUTER_V2`, `K31_AR_MX8`, `K31_SIDE_PRIO`, `K31_H2D_KERNEL`, `K31_LAND_MAX`, `K31_BANK_OWN` | a faster router; small programs get the GPU ahead of large ones; a station's CPU memory holds its own experts only |
+
+</details>
+
+<details>
+<summary>Answer steps, since 1.9</summary>
+
+The rows down to `K31_HQ_RING8` change how fast a step runs, not what it computes: each gives the same bits as without
+it. Each setting can be turned off from the environment of `./duo.sh up`, alike on both stations. Quality mode takes
+them too since 1.9.1, all but the first row.
+
+| variable | value | meaning |
+|---|---|---|
+| `K31_LS_WORD`, `K31_LS_RECV_NOFENCE` | 2, 1 (since 1.9; 0, 0 in quality mode) | a message between the stations is announced by one 64-bit write after a release within the GPU (`2`: an asynchronous release write), instead of a descriptor and a fence across the whole system, and the programs that receive the other station's rows leave out that fence after reading the marker; the channels of the vocabulary split and of the prompt rows keep descriptors. Quality mode keeps the earlier form: its own messages were checked only with it, and the engine refuses `K31_LATE` with `K31_LS_WORD`. `K31_LS_WORD=0`: as 1.8 (the second follows it) |
+| `K31_MM_K2D` | 1 (since 1.9) | the experts' program in its trimmed build for answer steps; `0`: as 1.8 |
+| `K31_DRAFT_CTX_FORK` | `end` (since 1.9) | the small model that guesses words ahead starts reading the step's rows as the step's sampling starts, beside the large model's output layer; `head`: as 1.8 |
+| `K31_BAND_HINT_DOOR` | 1 (since 1.9) | the RTX's hints travel in the message that wakes it; `0`: as 1.8 |
+| `K31_COMMIT_SPLIT` | 4 (since 1.9) | after a step, the linear attention's states from its fifth layer on are brought up to date beside the next step, which waits for them before that layer; `0`: as 1.8 |
+| `K31_HQ_PIECES` | 1 (since 1.9) | the program that reads a layer's input for the router (`K31_HQ`) takes it in two parts, starting on the first while the second arrives; `0`: as 1.8 |
+| `K31_HQ_RING8` | 2 (since 1.9.1) | at steps of 8 rows (two conversations, or one with 7 guesses) that program keeps two of its weight reads under way instead of three. With three, each of its blocks takes so much of a multiprocessor's shared memory that the block of the program that plans the layer's work no longer fits beside it: one block waits for a multiprocessor, and the program runs in two rounds. Measured on 2026-12-18 against 1.9, in alternating starts (two of each): two conversations' answer steps 3.0% more a second, agent sessions 1.7%, one conversation's chat +0.04%, four conversations -0.29%. `0`: three, as 1.9 |
+| `K31_DRAFTS_HIST`, `K31_DRAFTS_HIST_MIN` | 2, 4 (since 1.9, with copy drafts: off with `K31_COPY=0` or `CONTEXT=1M`; in quality mode since 1.9.1) | with one conversation in chat or reasoning, 7 guesses a step while the last two steps kept every guess, else 4; `K31_DRAFTS_HIST=0`: 4 a step, as 1.8 |
+| `K31_BAND_IDLE_S` | 30 (since 1.9) | seconds without an answer step before the RTX's service kernel rests; the next step starts it again; `0`: never |
+
+The first four rows measured together on 2026-12-17: 2.7% more answer steps a second with one conversation, agent
+sessions' answers 2.0% faster; the next two on top of them (2026-12-18): 0.3% and 0.6%.
 
 </details>
 
@@ -170,6 +197,33 @@ Each was kept because it made a step of one conversation faster without moving t
 
 </details>
 
+## `engine/profiles/duo-quality.env`: quality mode
+
+Quality mode (opt-in, since 1.9) is `duo.env` and the late tier. An expert that a step needs but neither station holds
+in GPU memory, or on its RTX in time, is replaced by its average output, as in the default mode; meanwhile each
+station's CPU cores compute the strongest of its own such experts from their 2-bit copies, and the difference from the
+average lands a layer and a half later. Start both stations with it, `PROFILE=duo-quality ./duo.sh up`: a station in
+quality mode refuses to pair with one that is not. The [README](../README.md) gives what it costs and what it gains.
+
+| variable | value | meaning |
+|---|---|---|
+| `K31_DUO_MODE` | `quality` | the mode's name, for the logs and checks |
+| `K31_LS_WORD`, `K31_LS_RECV_NOFENCE` | 0, 0 | the earlier form of the messages between the stations ([above](#engineprofilesduoenv-how-the-engines-run)); the profile refuses the late tier with `K31_LS_WORD` before the engine loads |
+| `K31_LATE`, `K31_LATE_ANY` | 1, 1 | the late tier, whose jobs publish their experts one at a time, the most valuable first: the step takes whatever is done when it looks |
+| `K31_LATE_LAG`, `K31_LATE_LAND`, `K31_LATE_OPERAND` | 2, `attn`, `block` | a layer's job is taken at the next layer's exchange and lands behind the first projection of the layer after, in the operand it belongs to |
+| `K31_LATE_CAP`, `K31_LATE_SLOTS` | 4, 4 | at most 4 experts a job (a layer's call on one station); with one conversation the step finds about two done |
+| `K31_LATE_POST` | `unitk` | a step's job is posted as soon as its experts are chosen, beside the GPU's own expert work |
+| `K31_LATE_STREAMS`, `K31_LATE_PRIO` | 2, -1 | the landing's work runs on GPU streams of its own, at high priority |
+| `K31_POOL_THREADS` | 32 | the CPU threads that compute the experts, on cores 24 and up; the engine's own threads move to cores 0-21 |
+| `K31_LATE_NOPREP` | 1 (since 1.9.1) | quality mode keeps the default mode's single program that chooses each token's experts and plans the layer's work, and the late tier reads the choices from it; `0`: separate steps, as in 1.9 |
+| `K31_LATE_POOL_WARN_S` | 2 (since 1.9.1) | when jobs were posted and the CPU threads took none for this many seconds, or they stopped, the log says `WARNING late tier: the Grace pool is ...` at once, again each minute while it lasts, and says when they serve again. Meanwhile that station's corrections are left out on both stations alike: the answers stay in step, less close |
+
+Since 1.9.1 quality mode takes the default mode's answer-step settings too (above), all but the messages' one-write
+form, and it refuses to start without `K31_DUO_MODES=1` and `K31_LS_ADMIT=1` (`duo.env` sets both): every wait that can
+give up relies on them to part the stations before a broken step's words are taken. Two dials stay unset and were not
+measured for serving: `K31_LATE_TAKE=full:N` (each step waits for N experts: closer, slower) and `K31_LATE_MAP` (jobs
+in some layers only: cheaper, less close).
+
 ## Long conversations: `CONTEXT` (262,144 by default)
 
 `CONTEXT=1M` in `pair.env` (or the environment of `./duo.sh up`) lets conversations reach 1,048,576 tokens, the model's
@@ -226,18 +280,18 @@ only write diagnostics. Leave them off for serving.
 | `K31_I8_T`, `K31_I8_TC`, `K31_I8_ROWS_XA` | other forms of the 8-bit products for a few rows | not the shipped forms; not measured in serving |
 | `K31_PROMPT_SHARED_LATE` | the shared experts of a prompt piece later in the layer | slower, and 4.5 GiB less GPU memory free |
 | `K31_WARM_SIZES` | prompt piece sizes, read once each at the start so that the first prompts of those sizes do not wait for their GPU programs to load | not measured in serving: its one run, beside another change that 1.5 leaves out, stopped an engine at its start. Leave it unset |
-| `K31_COMMIT_SPLIT` | k: after a step, the linear attention's states of layers k and on are brought up to date beside the next step, which waits for them before layer k (`4` was measured); the same results | measured once on one station: 0.29 ms less between steps with eight conversations, nothing with one; not yet measured on two (12-17: there it turned itself off until duo-19csplit, docs/between-many.md) |
-| `K31_DRAFT_CTX_FORK` | `end`: the small model that guesses words ahead starts reading the step's rows when the step's sampling starts, beside the large model's output layer, instead of once that layer is under way; the same results | not yet measured |
 | `K31_DRAFT_KV8` | `1`: that small model's keys and values for those rows come from an 8-bit copy of its projection (73 MB) instead of a 16-bit one (147 MB); its guesses round differently, the answers keep their distribution | not yet measured in serving |
 | `K31_LS_MLP0` | the first layer's dense MLP computed by halves, one on each station, in 8-bit rows (calls of up to 8 rows) | measured once with one conversation: from the first layer to the first expert call 0.04-0.05 ms shorter; its closeness not yet measured |
 | `K31_DRAFT_QKFUSE` | the small model's norms, rotation and cache writes in fewer GPU programs | not used: it refuses the 8-bit keys and values that small model keeps since 1.4 |
 | `K31_RES_BAND_INDEX` | `1`: the residency's tick finds the RTX's acknowledged entries through an index instead of a search; the same entries at the same times, less host work | not yet measured |
-| `K31_LS_WORD` | `1` or `2`: a message between the stations is announced by one 64-bit store after a release within the GPU, instead of a descriptor and a fence across the whole system (`2`: by an asynchronous release store); the channels of the vocabulary split and of the prompt rows keep descriptors | measured once, on an earlier tree: a step about 0.2 ms shorter with one conversation, the same answers; not yet measured on this one |
-| `K31_LS_RECV_NOFENCE` | `1`: the programs that receive the other station's rows leave out the fence across the whole system after reading its marker (the acquiring read alone orders what follows) | not measured in serving |
 | `K31_LS_EAGER` | every GPU program loaded at the engine's start | starts take many minutes longer |
 | `K31_DUO_SHARED`, `K31_DUO_WING` | an earlier design: one station's service computes part of the other's layers | test servers only (refused on port 8113); the lockstep replaced it |
 | `K31_MM_D`, `K31_MM_ALLT`, `K31_MM_FEW_COMBINE` | other builds of the expert program | `K31_MM_D` is unfinished and refused; the others are derpk31pro's, not used here (`duo.env` runs `K31_MM_K2`) |
-| `K31_LATE`, `K31_POOL` | experts computed by the Grace cores (derpk31pro's late tier) | not used in the duo profile |
+| `K31_LATE`, `K31_POOL` | experts computed by the CPU cores (the late tier) | on in quality mode only (its own profile, above) |
+| `K31_LATE_STAGER` (`K31_LATE_STAGER_CARVE` and `K31_CARVEOUT_KDA=0` were measured beside it) | quality mode: a landing's add into the layer waits on the GPU by polling a flag, instead of an event | measured slower (2026-12-19: one conversation 0.6% to 1.9% slower), and a wait that gives up is only counted: not for serving |
+| `K31_LS_HARNESS` | lets the late tier start without `K31_DUO_MODES` and `K31_LS_ADMIT`, for measurement runs whose own watch ends the run at the first fault | never for serving: without the modes' watch, a station whose wait for the other gave up would go on with results that differ |
+| `K31_TAIL_FAULT` | tests only: makes this station's last messages of a step faulty on purpose, to check that the other one notices | never set it |
+| `K31_LS_REQUIRE_ORDER` | `1`: an engine refuses to start unless the RDMA library reports that the network card places each RDMA write's bytes in order as a whole message. Unset, each station logs the answer at every start (since 1.9.1) and goes on | the library asks the card only on x86 hosts and on any other says no, so on these stations `1` always refuses ([what it means](release-architecture.md#leaving-the-lockstep)) |
 | `K31_PROMPT_SPEC_EARLY`, `K31_PROMPT_CELANE_BUFS=4` | a fourth buffer for a prompt layer's expert copies, and the copies put into the places used longest ago, so the next layer's copies can start before this layer's last ones are used | measured on 2026-12-16 against 1.7.1: the fourth buffer alone, prompt pieces 1.7% slower and as fast (32K, 108K prompts); with the early copies, the first expert round of a layer waited 0.06-0.11 ms for its copies instead of 0.28-0.40, but the rounds took 9-11% longer (the next layer's copies cross the link during them), pieces 0.4% and 2.3% slower; either takes 1.9-2.7 GiB more GPU memory at a piece's peak. Not offered: the copy lane keeps three buffers (`K31_PROMPT_CELANE_BUFS=3`) |
 | `K31_LS_STAMPS`, `K31_LS_DUMPS`, `K31_LS_STAMP_DUMP_S` | diagnostics: the times of every message, and the inputs of the first steps whose fingerprints differ (`K31_LS_DUMPS`, 3 by default) | they only write files |
 | `K31_V_...` | timing stand-ins whose outputs are wrong | refused on port 8113 and on any address but 127.0.0.1 |

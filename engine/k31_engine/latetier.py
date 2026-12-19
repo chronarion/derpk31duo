@@ -58,6 +58,11 @@ TIMEOUT_US = [float(v) for v in os.environ.get("K31_LATE_TIMEOUT_US", "50,105").
 LIB = os.environ.get("K31_LATE_LIB", "/engine/band/liblate.so")
 SELFCHECK = os.environ.get("K31_LATE_SELFCHECK", "1") == "1"
 LOG_S = float(os.environ.get("K31_LATE_LOG_S", "60"))
+# K31_LATE_POOL_WARN_S (1.9.1 hardening, the failover audit): the pool is warned about at once, not only in the
+# counters' minute line, when it is down, or when jobs were posted and it has taken none for this many seconds. Its
+# station's late shares are zeros meanwhile (both stations land the same message, so they stay in step; the answers
+# lose the tier's accuracy).
+POOL_WARN_S = float(os.environ.get("K31_LATE_POOL_WARN_S", "2") or 2)
 EMPTY = os.environ.get("K31_LATE_EMPTY", "0") == "1"
 # K31_LATE_LAG (K31_LATE with K31_LS, LsTier): 1 (the default) = a layer L's late share lands half a layer late, at
 # L + 1's MoE input: its take waits after L's receiver, and L + 1's join waits for the chain; 2 = a layer and a half late,
@@ -130,6 +135,24 @@ if LAND_AT not in ("recv", "attn"):
 OPERAND = (os.environ.get("K31_LATE_OPERAND", "0").strip() or "0").replace("1", "all")
 if OPERAND not in ("0", "block", "all"):
     raise RuntimeError(f"K31_LATE_OPERAND={OPERAND!r}: 0, block or all")
+# K31_LATE_STAGER (with the lockstep and K31_LATE_LAG=2; the late tier's speed plan #1, window JOINU3 12-18: 5.1 us
+# a delta join under main's event wait and late.add): a delta join (a landing added into the attention output, 10 of
+# 12) runs as a stager on the main stream (late.stage_add) instead of main's wait for the landing's event and late.add.
+# S_land releases the job's flag with the forward's number (the lockstep's seq) once the landing GEMV has written z
+# (late.release); the stager, a programmatic launch between o_proj and the AttnRes, acquires it and adds the same bits,
+# so the AttnRes keeps one predecessor (a launch with two has full edges only: docs/hq.md). "1": late.add's grid (56
+# programs at 8 rows, JOINU3's better form; window BUNIT 12-18: from 28 spinning programs up, the landing's cluster
+# GEMV did not run until the stager gave up); "row": one program a row. A block's end (the stored block, a plain fence
+# after) and K31_LATE_OPERAND's joins keep the event wait. Main no longer waits for S_land at a delta join, so the
+# tensors the job keeps stay referenced until the forward's end (its late streams joined). "0": off. Experimental, not
+# for serving: a wait that gives up is only counted and logged (no rollback: one station alone giving up fails both
+# over to HOME at the next input checksum, both alike drop the share silently), and a spinning wait has no guarantee
+# that the landing it waits for gets the SMs to run (a review late-11).
+STAGER = os.environ.get("K31_LATE_STAGER", "0").strip() or "0"
+if STAGER not in ("0", "1", "row"):
+    raise RuntimeError(f"K31_LATE_STAGER={STAGER!r}: 0, 1 or row")
+STAGER_TMO_US = float(os.environ.get("K31_LATE_STAGER_TMO_US", "100000") or 100000)   # (in polls of ~0.25 us: late.stage_add)
+STAGER_CARVE = os.environ.get("K31_LATE_STAGER_CARVE", "0") == "1"   # (the stager asks for the full shared-memory split: late._carve)
 RECV_BLOCKS = int(os.environ.get("K31_LATE_RECV_BLOCKS", "0") or 0)
 if not 0 <= RECV_BLOCKS <= 8:
     raise RuntimeError(f"K31_LATE_RECV_BLOCKS={RECV_BLOCKS}: 0 (the transport's rule) or 1..8")
@@ -508,6 +531,49 @@ class Tier:
         self.host_st = torch.zeros(16, dtype=torch.int64).pin_memory()
         self.host_cnt = torch.zeros(1, dtype=torch.int64).pin_memory()
         self.log_ev = None
+        # the pool's watch (_pool_watch): the last look, the door and the pool's progress then, since when the pool has
+        # taken no job, whether it is down or stuck now, when that was last said; steps seen with it down or stuck
+        self.pw = {"t": 0.0, "door": -1, "prog": -1, "moved": time.time(), "bad": "", "since": 0.0, "said": 0.0}
+        self.n_pool_down = 0
+
+    def _pool_watch(self) -> None:
+        """Twice a second at most (host reads of the pool's counters and the door): a WARNING at once when the pool is
+        down (stopped) or stuck (jobs posted and none taken for POOL_WARN_S), again each minute while it lasts, and a
+        line when it serves again; self.n_pool_down counts the engine steps seen meanwhile (tick). The engine looks only
+        while it steps, so the first look after it stood idle is a new baseline (unless the pool was down or stuck
+        before): otherwise the idle time would read as time without a job taken when that look meets a job just posted."""
+        now = time.time()
+        gap = now - self.pw["t"]
+        if gap < 0.5:
+            return
+        self.pw["t"] = now
+        try:
+            ps = self.pool.stats() if hasattr(self.pool, "stats") else self.seg.pool_state()
+            door = self._door_seq()
+        except Exception:  # noqa: BLE001  (a reporting path: never in the forward's way)
+            return
+        prog = sum(int(ps.get(k, 0)) for k in ("done", "abandoned", "stale", "refused", "any_jobs"))
+        if self.pw["door"] < 0 or (gap > 2.0 and not self.pw["bad"]):   # (the first look, or the first after an idle
+            self.pw.update(door=door, prog=prog, moved=now)             #  engine: the baseline)
+            return
+        if prog != self.pw["prog"] or door == self.pw["door"]:   # (it took a job, or nothing new was posted)
+            self.pw["moved"] = now
+        posted = door != self.pw["door"]
+        self.pw["door"], self.pw["prog"] = door, prog
+        bad = ("down (stopped)" if not ps.get("running", 1) and posted else
+               f"stuck (jobs posted, none taken for {now - self.pw['moved']:.0f} s)"
+               if now - self.pw["moved"] > POOL_WARN_S else "")
+        if bad and (not self.pw["bad"] or now - self.pw["said"] > 60.0):
+            _LOG(f"WARNING late tier: the Grace pool is {bad}: this station's late shares are zeros until it serves "
+                 f"again (both stations land the same message, so they stay in step; the answers lose the late tier's "
+                 f"accuracy); {self.n_pool_down} engine steps so far")
+            self.pw["said"] = now
+            if not self.pw["bad"]:
+                self.pw["since"] = now
+        elif not bad and self.pw["bad"]:
+            _LOG(f"late tier: the Grace pool serves again after {now - self.pw['since']:.0f} s ({self.n_pool_down} "
+                 f"engine steps in all with it down or stuck)")
+        self.pw["bad"] = bad
 
     def _door_seq(self) -> int:
         return self.seg.get(self.seg.lo["door"]) >> 16
@@ -524,9 +590,10 @@ class Tier:
                 self.n_drop += 1
 
     def post(self, st, x, topk_ids, topk_weights, rows, main, ld_ev=None, breakable: bool = False, call: int = 0,
-             sub: bool = False) -> None:
+             sub: bool = False, front_ev=None) -> None:
         """After unitk (rows = its row ids): this call's late job, on the late stream. (call, sub: the call's index
-        and whether it is a split batch's; LsTier posts for a layer's whole call only)"""
+        and whether it is a split batch's; LsTier posts for a layer's whole call only. front_ev: the routing front's
+        event when it ran on another stream than main (K31_HQ's aux): the picks, weights and row ids are its)"""
         self.flush(main)
         cfg = self.cfg.get(st.idx)
         T = topk_ids.shape[0]
@@ -536,6 +603,8 @@ class Tier:
         n, lfrom, lto, _ = cfg
         ls = self.stream
         ls.wait_stream(main)                              # the router's picks and unitk's rows
+        if front_ev is not None:                          # (the front beside the merged kernel wrote them)
+            ls.wait_event(front_ev)
         with torch.cuda.stream(ls):
             late.plan(topk_ids, topk_weights, st.row_map, st.bank_map, rows, lfrom, lto, n, self.lslot, self.lw,
                       self.lmask, self.count, band_map=getattr(st, "band_map", None), roww=self.roww)
@@ -628,7 +697,11 @@ class Tier:
         return {k: int(v[i]) for i, k in enumerate(STATE_WORDS)}
 
     def tick(self) -> None:
-        """Once per engine step (host only, no GPU wait): every LOG_S seconds one line of counters."""
+        """Once per engine step (host only, no GPU wait): the pool's watch (a WARNING at once when it is down or stuck),
+        and every LOG_S seconds one line of counters."""
+        self._pool_watch()
+        if self.pw["bad"]:
+            self.n_pool_down += 1
         if self.log_ev is not None and self.log_ev.query():
             v = self.host_st.tolist()
             c = {k: int(v[i]) for i, k in enumerate(STATE_WORDS)}
@@ -642,7 +715,7 @@ class Tier:
                  f"{ps.get('max_job_ns', ps.get('max_ns', 0)) / 1e3:.1f})"
                  + (f"; anytime: first record {float(ps['any_first_us']):.1f} us, a record {float(ps['any_record_us']):.1f} us"
                     if ANY and "any_first_us" in ps and "any_record_us" in ps else "")
-                 + f"; dropped calls {self.n_drop}")
+                 + f"; dropped calls {self.n_drop}; steps with the pool down or stuck {self.n_pool_down}")
             self.log_ev = None
         if self.log_ev is None and time.time() - self.t_log > LOG_S:
             self.t_log = time.time()
@@ -718,10 +791,38 @@ class LsTier(Tier):
         self.lhist = torch.zeros((128, 8), dtype=torch.int64, device=dev)
         self.host_lh = torch.zeros((128, 8), dtype=torch.int64).pin_memory()
         self.lh_ev, self.t_lh = None, time.time()
+        # K31_LATE_STAGER: per layer, the forward's number its job's z was released with (-1: never; the lockstep's seq
+        # starts at 0 and advances before a forward's first exchange), the stager's give-ups, the jobs kept to the end
+        self.jflag = torch.full((128,), -1, dtype=torch.int64, device=dev)
+        self.stg_err = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.host_stg = torch.zeros(1, dtype=torch.int32).pin_memory()
+        self.stg_pst = torch.zeros(4, dtype=torch.int32, device=dev)     # (the wait's statistics: late._lstage's pst)
+        self.host_pst = torch.zeros(4, dtype=torch.int32).pin_memory()
+        self.n_stage = 0
+        self.kept: list = []
+        # (a review, late-7: z, xl and the coefficients are single buffers; the next landing must wait for the last stager's
+        # reads to finish, by a real graph edge, not by the main stream's chain of programmatic launches)
+        self.stg_ev = None
         if CHECK:
             self.ck = torch.zeros((4, 2), dtype=torch.int64, device=dev)
             self.chk = torch.zeros((CHECK_N, 5), dtype=torch.int64, device=dev)
             self.chk_n = torch.zeros(1, dtype=torch.int64, device=dev)
+
+    def on_serving(self) -> None:
+        """The lockstep's start_serving (quiescent: start-up is over and no forward is in flight), before it restarts
+        its counter: K31_LATE_STAGER's flags invalid again (a review, late-7: a release that ran before the counter
+        restarts must never match a serving forward's number), and the landing buffers zeroed (start-up's
+        single-station warm-up wrote each station's own values there; every landing overwrites them before its join
+        reads them, so no bits change, but K31_LATE_CHECK's first record now compares like the others)."""
+        self.jflag.fill_(-1)
+        for b in (self.z, self.xl, self.coef, self.vsum, self.ub, self.yr, self.ub2, self.yr2):
+            b.zero_()
+        if STAGER != "0":            # (start-up's waits logged, then the counts restart with serving)
+            e, p = int(self.stg_err[0]), self.stg_pst.tolist()
+            _LOG(f"late tier stager ({STAGER}) before serving: {e} waits gave up; the wait of program 0: {p[2]} joins, "
+                 f"the most polls {p[0]}, {p[1]} joins of at least {late.STAGE_LONG} polls (~1 ms)")
+            self.stg_err.zero_()
+            self.stg_pst.zero_()
 
     def attach(self, ls, ls_now) -> None:
         """hook, once the lockstep is connected (it is made after the bind, and its handshake compared digest())."""
@@ -764,16 +865,17 @@ class LsTier(Tier):
         self.used = []
 
     def post(self, st, x, topk_ids, topk_weights, rows, main, ld_ev=None, breakable: bool = False, call: int = 0,
-             sub: bool = False) -> None:
+             sub: bool = False, front_ev=None) -> None:
         if st.idx < self.cur:        # (a new forward: a fork an aborted forward left is not this capture's to join)
             self.used = []
+            self.stg_ev = None       # (K31_LATE_STAGER: an event of another capture is not this one's to wait on)
         self.cur = st.idx            # (K31_LATE_LAG=2's transform path: the layer of this call)
         if sub or call != 0:         # (a split batch's call: no job; its layer's earlier send or landing is dropped)
             self.flush(main)
             self._flush2(main)
             return
         if self.lag == 1 or not self._lock():      # (HOME and start-up's warm-up: the single station's form, at L + 1)
-            super().post(st, x, topk_ids, topk_weights, rows, main, ld_ev, breakable)
+            super().post(st, x, topk_ids, topk_weights, rows, main, ld_ev, breakable, front_ev=front_ev)
             return
         L = st.idx
         if self.post_pend is not None:              # (K31_LATE_POST=moe and no MegaMoE launch came: launched here)
@@ -792,7 +894,7 @@ class LsTier(Tier):
         if ANY:                                           # K31_LATE_ANY: every candidate to the pool, which orders them
             self.posted[L] = {"T": T, "ev": None, "mfix": None, "cm": None, "keep": (x, topk_ids, topk_weights, rows),
                               "slot": slot, "ready": False}
-            args = (L, st, x, topk_ids, topk_weights, rows, ld_ev, T, slot, min(CAP, n), lfrom, lto)
+            args = (L, st, x, topk_ids, topk_weights, rows, ld_ev, T, slot, min(CAP, n), lfrom, lto, front_ev)
             if POST_AT == "moe":
                 self.post_pend = args                     # hook: launched right after MegaMoE's launch (post_launch)
             else:
@@ -800,6 +902,8 @@ class LsTier(Tier):
             return
         ls = self.stream
         ls.wait_stream(main)                              # the router's picks and unitk's rows
+        if front_ev is not None:                          # (K31_HQ: the front beside the merged kernel wrote them)
+            ls.wait_event(front_ev)
         self._fork(ls)
         with torch.cuda.stream(ls):
             # the plan writes its late mask and the call's picks and weights into the job's slot: the take computes
@@ -827,11 +931,14 @@ class LsTier(Tier):
             self._post_any(main, args)
 
     def _post_any(self, main, args) -> None:
-        L, st, x, topk_ids, topk_weights, rows, ld_ev, T, slot, cap, lfrom, lto = args
+        L, st, x, topk_ids, topk_weights, rows, ld_ev, T, slot, cap, lfrom, lto, front_ev = args
         ls = self.stream
         ls.wait_stream(main)                              # the router's picks, unitk's rows (and with "moe", MegaMoE)
         self._fork(ls)
         with torch.cuda.stream(ls):
+            if front_ev is not None:                      # F1: under K31_HQ the routing front runs on the merged
+                ls.wait_event(front_ev)                   # kernel's aux stream, which main does not wait for by an
+            #                                               event (K31_HQ_CHAIN: the stager waits for its word)
             if ld_ev is not None:                         # the latent rows (K31_SHARED_SIDE=3's pending down-proj)
                 ls.wait_event(ld_ev)
             self.lib.post(self.seg.dev, self.st, topk_ids, topk_weights, rows, st.row_map, st.bank_map,
@@ -855,10 +962,20 @@ class LsTier(Tier):
                 _LOG(f"late tier layers ({len(on)}; the lowest landed shares " + ", ".join(f"{j}: {100 * x:.0f}%"
                                                                                        for x, j in sh[:5])
                      + "): " + " ".join(f"{j}:{t}/{a}" for j, t, a in on))
+            if STAGER != "0":        # (K31_LATE_STAGER: the joins launched as stagers, and the waits that gave up)
+                p = self.host_pst.tolist()
+                _LOG(f"late tier stager ({STAGER}{', the full split' if STAGER_CARVE else ''}): {self.n_stage} delta "
+                     f"joins built as stagers (a captured graph's once), {int(self.host_stg[0])} waits gave up "
+                     f"(programs whose columns stayed unchanged; logged only: no rollback, the windows stop at any); "
+                     f"the wait of program 0: {p[2]} joins, the most polls {p[0]}, {p[1]} joins of at least "
+                     f"{late.STAGE_LONG} polls (~1 ms)")
             self.lc_ev = None
         if self.lc_ev is None and time.time() - self.t_lc > LOG_S:
             self.t_lc = time.time()
             self.host_lc.copy_(self.lcount, non_blocking=True)
+            if STAGER != "0":
+                self.host_stg.copy_(self.stg_err, non_blocking=True)
+                self.host_pst.copy_(self.stg_pst, non_blocking=True)
             self.lc_ev = torch.cuda.Event()
             self.lc_ev.record()
         if ANY:                      # "late tier k: L:jobs/k0/k1/k2/k3/k4 ...": how many records each take found
@@ -1043,6 +1160,8 @@ class LsTier(Tier):
         """J's receive (the peer's rows: vsum = bf16(v_own + v_peer)), its landing from its u, z = up_J(xl), on the late
         stream s (K31_LATE_STREAMS=2: S_land); J + 2's join waits for the event."""
         ls = self.ls
+        if self.stg_ev is not None:       # (K31_LATE_STAGER: the last stager's reads of z, xl and the coefficients done)
+            s.wait_event(self.stg_ev)
         vo = self.vout2[e["slot"]] if self.two else self.vout
         self._ks(J, "recv", 0, s)
         if RECV_BLOCKS:
@@ -1061,6 +1180,8 @@ class LsTier(Tier):
         self._ks(J, "gemv", 0, s)
         e["i8"][0](self.xl[:T], self.z[:T])
         self._ks(J, "gemv", 1, s)
+        if STAGER != "0":                                 # (z and the coefficients written: J + 2's stager may add)
+            late.release(self.jflag[J:J + 1], self.ls.seq)
         ev = torch.cuda.Event()
         ev.record(s)
         self.pend2[J] = (T, ev, yr, e["keep"])
@@ -1245,21 +1366,46 @@ class LsTier(Tier):
         p = self.pend2.pop(layer_idx - 2, None)
         if p is not None:
             T, ev, y, _keep = p[:4]
-            main.wait_event(ev)
-            if len(p) > 4 and p[4]:                  # (K31_LATE_OPERAND: its share is in the operand already; the
-                self.fence.add_(1)                   #  mix right after reads it before its griddepcontrol.wait: a
-                self.n_join += 1                     #  plain kernel between them, as Tier._add's)
-                self.n_fence_op += 1
-            elif hidden_states.dim() == 2 and hidden_states.shape[0] == T:
+            J = layer_idx - 2
+            operand = len(p) > 4 and p[4]
+            delta = not operand and hidden_states.dim() == 2 and hidden_states.shape[0] == T \
+                and not self._block_end(J, layer_idx, residual)
+            if STAGER != "0" and delta:              # K31_LATE_STAGER: no wait here; the stager acquires J's flag
                 self.n_join += 1
-                hidden_states = self._add(layer_idx - 2, layer_idx, hidden_states, residual, self.z[:T], y)
+                self.n_stage += 1
+                self.kept.append(p)                  # (its tensors until the forward's end: main joins S_land there)
+                out = torch.empty_like(hidden_states)
+                late.stage_add(hidden_states, self.z[:T], y, self.coef, out, self.jflag[J:J + 1], self.ls.seq,
+                               self.stg_err, tmo_us=STAGER_TMO_US, rows=STAGER == "row", carve=STAGER_CARVE,
+                               pst=self.stg_pst)
+                self.stg_ev = torch.cuda.Event()     # (the next landing waits for it: a full edge from this stager;
+                self.stg_ev.record(main)             #  an event record adds no node, so the AttnRes keeps one predecessor)
+                hidden_states = out
             else:
-                self.n_drop += 1
+                main.wait_event(ev)
+                if operand:                          # (K31_LATE_OPERAND: its share is in the operand already; the
+                    self.fence.add_(1)               #  mix right after reads it before its griddepcontrol.wait: a
+                    self.n_join += 1                 #  plain kernel between them, as Tier._add's)
+                    self.n_fence_op += 1
+                elif hidden_states.dim() == 2 and hidden_states.shape[0] == T:
+                    self.n_join += 1
+                    hidden_states = self._add(J, layer_idx, hidden_states, residual, self.z[:T], y)
+                else:
+                    self.n_drop += 1
         if self.last_moe is not None and layer_idx >= self.last_moe:
             if self.posted or self.pend2 or self.land_pend:
                 self._flush2(main)
             self._join_used(main)                    # (the forward's end: every late stream it forked, joined)
+            self.kept = []                           # (K31_LATE_STAGER: main has joined S_land, so the kept jobs' tensors
+            #                                          may go)
+            self.stg_ev = None
         return hidden_states
+
+    @staticmethod
+    def _block_end(L: int, at: int, residual) -> bool:
+        """Tier._add's first case: layer L's AttnRes block is stored by layer `at`, so the share goes into it in place
+        (a plain fence after: K31_LATE_STAGER leaves this join to the event wait)"""
+        return at >= ATTN_RES_BLOCK * (L // ATTN_RES_BLOCK + 1) and residual is not None and residual.dim() == 3
 
 
 def digest() -> int:
@@ -1279,6 +1425,10 @@ def digest() -> int:
         d["operand"] = OPERAND
     if os.environ.get("K31_LATE_MANY", "1") != "1":   # (hook's K31_LATE_MANY=0: the 9-24-row batches' MoE end; the
         d["many"] = 0                                 # default leaves the digest as before)
+    if ANY and os.environ.get("K31_LATE_NOPREP", "0") == "1":   # (F1: the MoE front and the merged kernel kept: both
+        d["noprep"] = 1                                          #  stations on the same path; off leaves it as before)
+    if STAGER != "0":                # (K31_LATE_STAGER: the same join form on both stations; off leaves it as before)
+        d["stager"] = STAGER
     txt = json.dumps(d, sort_keys=True)
     return int.from_bytes(hashlib.sha256(txt.encode()).digest()[:8], "little")
 
@@ -1297,10 +1447,10 @@ def _moe_modules(model) -> dict:
     return out
 
 
-def bind(layers: dict, dev, cfg, model, last_moe: int, defer: bool, fuse_up: bool, mode: str) -> Tier:
-    """At the end of hook._bind (after the band and the residency, whose pooled maps the plan reads, and after
-    cpupool.from_env started the Grace pool): each layer's records per call, the pool's segment mapped for the GB300,
-    the self-check. Refuses what the tier cannot run."""
+def config_guard(mode: str, defer: bool, fuse_up: bool) -> None:
+    """The refusals the settings alone decide (bind's first step; k31_engine/startguard.py runs it without a GPU, with
+    hook's K31_MODE, K31_DEFER and K31_FUSE_UP). The tier's form follows the lockstep: LsTier with K31_LS, else Tier."""
+    from . import duomode, lockstep, lsadmit
     if MODE == "gpu":
         raise RuntimeError("K31_LATE=gpu (late shares as MegaMoE pseudo rows) is not built; use K31_LATE=1")
     if not ON:
@@ -1310,11 +1460,41 @@ def bind(layers: dict, dev, cfg, model, last_moe: int, defer: bool, fuse_up: boo
                            "K31_FUSE_UP=0 (the fused up leaves no y)")
     if not 1 <= len(TIMEOUT_US) <= 2:
         raise RuntimeError(f"K31_LATE_TIMEOUT_US={TIMEOUT_US}: one or two bounds (next layer KDA, MLA)")
-    from . import cpupool
+    ls = lockstep.on()
+    # (1.9.1 hardening, the failover audit of 12-18: every give-up's net is the modes' watch.) K31_LS_HARNESS=1: a
+    # measurement window's harness is the net instead (duo/win/lc.sh sets it on the mirror path with LS_STOP_INPUT=1:
+    # lc-a.sh's watch ends the run on what the modes' broken() reads, a lockstep timeout, give-up or input mismatch and
+    # a fault of the sampling head's exchange, and on an owner table mismatch; a give-up on the other station shows on
+    # this one as input mismatches at its next layer, or in the head's exchange as a half marked invalid, H6)
+    if ls and not (duomode.ON and lsadmit.ON) and os.environ.get("K31_LS_HARNESS", "0") != "1":
+        raise RuntimeError("K31_LATE with the lockstep needs K31_DUO_MODES=1 and K31_LS_ADMIT=1 (duo.env sets both): "
+                           "without the modes' watch, a station that gives up waiting for its peer would go on "
+                           "serving with a state that differs from the other station's (a measurement window "
+                           "whose harness ends the run on any give-up or mismatch sets K31_LS_HARNESS=1)")
+    if OPERAND != "0" and not (ls and LAG == 2 and LAND_AT == "attn"):
+        raise RuntimeError("K31_LATE_OPERAND needs the lockstep, K31_LATE_LAG=2 and K31_LATE_LAND=attn (the share is "
+                           "added where the landing runs, behind L + 2's in_proj)")
+    if STAGER != "0" and not (ls and LAG == 2):
+        raise RuntimeError("K31_LATE_STAGER needs the lockstep (its seq numbers the forwards) and K31_LATE_LAG=2")
+    if ANY and not (ls and LAG == 2):
+        raise RuntimeError("K31_LATE_ANY needs the lockstep (K31_LS) and K31_LATE_LAG=2 (its prefixes land at L + 2)")
+
+
+def bind(layers: dict, dev, cfg, model, last_moe: int, defer: bool, fuse_up: bool, mode: str) -> Tier:
+    """At the end of hook._bind (after the band and the residency, whose pooled maps the plan reads, and after
+    cpupool.from_env started the Grace pool): each layer's records per call, the pool's segment mapped for the GB300,
+    the self-check. Refuses what the tier cannot run."""
+    config_guard(mode, defer, fuse_up)
+    from . import cpupool, lockstep
     pool = cpupool.POOL
     if pool is None:
         raise RuntimeError("K31_LATE=1 needs the Grace pool started at bind: K31_POOL=1 (engine/k31.sh sets it, with "
                            "the pool's core layout, whenever K31_LATE=1)")
+    if lockstep.on() and os.environ.get("K31_LS_HARNESS", "0") == "1":
+        from . import duomode, lsadmit
+        if not (duomode.ON and lsadmit.ON):
+            _LOG("late tier: K31_LS_HARNESS=1: without the modes' watch; the window's harness ends the run on any "
+                 "lockstep timeout, give-up or mismatch, or a fault of the sampling head's exchange (not for serving)")
     t0 = time.time()
     moes = _moe_modules(model)
     lmap = _late_map(MAP) if MAP else {}
@@ -1361,13 +1541,8 @@ def bind(layers: dict, dev, cfg, model, last_moe: int, defer: bool, fuse_up: boo
     if isinstance(tier, LsTier) and LAND_AT == "attn":
         from . import kdaheads               # (its decode send calls the hook right after in_proj's launch)
         kdaheads.LATE_HOOK[0] = tier.attn_hook
-    if OPERAND != "0" and not (isinstance(tier, LsTier) and LAG == 2 and LAND_AT == "attn"):
-        raise RuntimeError("K31_LATE_OPERAND needs the lockstep, K31_LATE_LAG=2 and K31_LATE_LAND=attn (the share is "
-                           "added where the landing runs, behind L + 2's in_proj)")
     nmean = 0
     if ANY:                                  # the anytime job: the lockstep's L + 2 form, both libraries' new entry points
-        if not isinstance(tier, LsTier) or LAG != 2:
-            raise RuntimeError("K31_LATE_ANY needs the lockstep (K31_LS) and K31_LATE_LAG=2 (its prefixes land at L + 2)")
         if not lib.any:
             raise RuntimeError("K31_LATE_ANY: liblate.so has no late_post / late_takep (rebuild it: build.sh)")
         if not getattr(pool, "any", False):

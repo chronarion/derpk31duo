@@ -934,5 +934,51 @@ check("G  anytime jobs end to end on the emulated post and take with the real po
       "each prefix bit-equal to run_single's first k records less the mean share, the take's copy and taken word", okG,
       f"({'; '.join(notesG)})" if notesG else "")
 
+# ---------------------------------------------------------------------------------------------------------- P1
+# The pool's watch (1.9.1 hardening, the failover audit): on a made-up clock, with the pool's counters and the door as
+# given, a WARNING at once when jobs are posted and the pool takes none for K31_LATE_POOL_WARN_S (stuck), none again
+# while it lasts within the minute, a line when it serves again, a WARNING when it is stopped with jobs posted, and
+# nothing on the baseline look, while no job is posted, or at the first look after the engine stood idle (a new
+# baseline: that look can meet a job just posted, and the idle time is not time without a job taken).
+tP = object.__new__(latetier.Tier)              # (only the fields the watch reads)
+tP.pw = {"t": 0.0, "door": -1, "prog": -1, "moved": 0.0, "bad": "", "since": 0.0, "said": 0.0}
+tP.n_pool_down = 0
+stP = {"running": 1, "done": 0, "abandoned": 0, "stale": 0, "refused": 0, "any_jobs": 0}
+doorP, clockP, logsP = [5], [1000.0], []
+tP.pool = type("P", (), {"stats": staticmethod(lambda: dict(stP))})()
+tP._door_seq = lambda: doorP[0]
+real_time, real_log = latetier.time.time, latetier._LOG
+latetier.time.time, latetier._LOG = (lambda: clockP[0]), logsP.append
+seqP = []
+try:
+    def lookP(dt, door=None, prog=None, running=None):
+        clockP[0] += dt
+        if door is not None:
+            doorP[0] = door
+        if prog is not None:
+            stP["any_jobs"] = prog
+        if running is not None:
+            stP["running"] = running
+        n0 = len(logsP)
+        tP._pool_watch()
+        seqP.append((tP.pw["bad"][:5], len(logsP) - n0))
+    lookP(0.0)                                  # the baseline
+    lookP(1.0, door=7)                          # posted, none taken for 1 s: not yet
+    lookP(1.6, door=9)                          # 2.6 s: stuck, warned
+    lookP(0.6, door=11)                         # still stuck: no second line within the minute
+    lookP(0.6, prog=3)                          # it took jobs, nothing new posted: serves again, one line
+    lookP(5.0)                                  # idle (nothing posted): nothing
+    lookP(45.0, door=13)                        # the first look after 45 s idle meets a job just posted: a new baseline
+    lookP(0.6, door=15, prog=5)                 # jobs taken: nothing
+    lookP(0.6, door=17, running=0)              # stopped with a job posted: warned
+finally:
+    latetier.time.time, latetier._LOG = real_time, real_log
+wantP = [("", 0), ("", 0), ("stuck", 1), ("stuck", 0), ("", 1), ("", 0), ("", 0), ("", 0), ("down ", 1)]
+okP1 = seqP == wantP and sum("WARNING" in m for m in logsP) == 2
+check("P1 the pool's watch: a WARNING at once when the pool is stuck (jobs posted, none taken) or stopped, not again "
+      "within the minute, a line when it serves again, nothing at the baseline, while idle or at the first look after an "
+      "idle engine", okP1,
+      f"(looks {seqP}; lines {[m[:60] for m in logsP]})")
+
 print("LATE CPU TEST " + ("PASS" if not fails else f"FAIL ({len(fails)}: {fails})"), flush=True)
 sys.exit(0 if not fails else 1)

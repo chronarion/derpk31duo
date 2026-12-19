@@ -241,6 +241,148 @@ def add(dst, z, y, coef, out=None, pdl: bool = None):
     return out
 
 
+# K31_LATE_STAGER (latetier.py; the late tier's speed plan #1, window JOINU3 12-18: 5.1 us a delta join under main's
+# event wait and late.add): S_land releases a job's flag with the forward's number once the landing GEMV has written z,
+# and a stager on the main stream acquires it and adds. The stager is a programmatic launch between o_proj and the
+# AttnRes, so the AttnRes keeps one predecessor (a launch with two has full edges only: docs/hq.md).
+@triton.jit
+def _lrel(flag_ptr, seq_ptr):
+    """S_land, a plain launch after the landing GEMV (it starts once the GEMV has ended): the job's flag gets the
+    forward's number (the lockstep's seq) with release semantics; z and the coefficients are written before it."""
+    s = tl.load(seq_ptr)
+    tl.atomic_xchg(flag_ptr, s, sem="release", scope="gpu")
+
+
+@triton.jit
+def _lstage(dst_ptr, out_ptr, z_ptr, y_ptr, coef_ptr, flag_ptr, seq_ptr, err_ptr, pst_ptr, HC, RSD, RSO, polls,
+            BH: tl.constexpr, SYNC: tl.constexpr, CARVE: tl.constexpr = False):
+    """The stager: out = dst + z + cb y on rows with a share, the same expression as _ladd (the same bits). SYNC: it
+    waits for its predecessor (o_proj's output, dst), then one lane a program acquires the job's flag until it holds
+    this forward's number; only then does it let its dependents start (the AttnRes mix, whose blocks would otherwise sit
+    resident beside a waiting stager) and read z, y and the coefficients. A program whose wait passes `polls` polls (a
+    fault detector, ~100 ms by default) stores dst unchanged, reads nothing else and counts itself in err. The engine
+    only logs that count (no rollback, no replay): the windows stop at any, and a give-up is not safe in serving.
+    pst (int32 [4], program (0, 0)'s wait, one lane, relaxed): [0] the most polls a join took, [1] joins of at least
+    STAGE_LONG polls (~1 ms: a stall, against a normal wait of tens of us), [2] joins.
+    SYNC=False (the CPU tests, Triton's interpreter): the add alone."""
+    t = tl.program_id(0)
+    c = tl.program_id(1)
+    h = c * BH + tl.arange(0, BH)
+    m = h < HC
+    if SYNC:
+        tl.extra.cuda.gdc_wait()
+        s = tl.load(seq_ptr)
+        v = tl.atomic_add(flag_ptr, 0, sem="acquire", scope="gpu")
+        n = 0
+        # (The bound counts polls, not time, so every warp of the program leaves the loop at the same poll: v reaches
+        # all lanes from the one that acquired, through shared memory and a barrier, and n is the same in every lane.
+        # A clock is read by each lane and differs between warps: with a time bound, one warp could give up while
+        # another polled once more and acquired, a row partly corrected and, when the lane that counts was in the
+        # second warp, uncounted)
+        while (v != s) & (n < polls):
+            v = tl.atomic_add(flag_ptr, 0, sem="acquire", scope="gpu")
+            n += 1
+        # (a review, late-11 section 3: the trigger after the wait, so the dependent mix's clusters are not admitted while
+        # this grid waits for another grid, the landing GEMV, to run; a give-up triggers too)
+        tl.extra.cuda.gdc_launch_dependents()
+        if (t == 0) & (c == 0):
+            tl.atomic_max(pst_ptr, n, sem="relaxed")
+            tl.atomic_add(pst_ptr + 1, (n >= 4000).to(tl.int32), sem="relaxed")     # (STAGE_LONG)
+            tl.atomic_add(pst_ptr + 2, 1, sem="relaxed")
+        # (a review, late-7 section 1: the outcome is one branch for the whole program. Acquired: z, y and the
+        # coefficients are read only here, after the acquire. Given up: dst alone is read and stored unchanged, and
+        # every program that gave up counts it, so a row a program corrected and another did not is always reported)
+        if v == s:
+            has = tl.load(coef_ptr + 4 * t) > 0.0
+            cb = tl.load(coef_ptr + 4 * t + 1)
+            o = tl.load(dst_ptr + t * RSD + h, mask=m, other=0.0).to(tl.float32)
+            z = tl.load(z_ptr + t * HC + h, mask=m, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + t * HC + h, mask=m, other=0.0).to(tl.float32)
+            r = tl.where(has, o + (z + cb * y), o)    # (_ladd's expression: a row without a share, its own value back)
+            tl.store(out_ptr + t * RSO + h, r.to(out_ptr.dtype.element_ty), mask=m)
+        else:
+            tl.atomic_add(err_ptr, 1, sem="relaxed")
+            d = tl.load(dst_ptr + t * RSD + h, mask=m, other=0.0)
+            tl.store(out_ptr + t * RSO + h, d.to(out_ptr.dtype.element_ty), mask=m)
+    else:
+        has = tl.load(coef_ptr + 4 * t) > 0.0
+        cb = tl.load(coef_ptr + 4 * t + 1)
+        o = tl.load(dst_ptr + t * RSD + h, mask=m, other=0.0).to(tl.float32)
+        z = tl.load(z_ptr + t * HC + h, mask=m, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + t * HC + h, mask=m, other=0.0).to(tl.float32)
+        r = tl.where(has, o + (z + cb * y), o)
+        tl.store(out_ptr + t * RSO + h, r.to(out_ptr.dtype.element_ty), mask=m)
+
+
+def release(flag, seq) -> None:
+    """K31_LATE_STAGER, on S_land right after the landing GEMV: flag (int64 [1], the job's) = seq (int64 [1], the
+    forward's number), released"""
+    _lrel[(1,)](flag, seq, num_warps=1)
+
+
+STAGE_POLL_US = 0.25      # (a poll of the stager's wait: one lane's acquire from L2 and two barriers of the program,
+#                           ~0.25 us [est, not measured]; the wait's bound is counted in polls, tmo_us / this)
+_CUDA: list = []
+_CARVED: set = set()
+
+
+def _carve(k) -> None:
+    """K31_LATE_STAGER_CARVE: the stager's compiled kernel asks for all of an SM's shared memory as its split (a preferred
+    carveout of 100, what K31_CARVEOUT's kernels ask: a block joins only an SM whose split between shared memory and L1
+    suits it, and a spinning stager program holds its SM at the split it came with). Once per compiled kernel, after its
+    first launch (the eager forwards come before any capture)."""
+    f = getattr(k, "function", None)
+    if not f:
+        raise RuntimeError("K31_LATE_STAGER_CARVE: the launch returned no compiled function to set the carveout on")
+    if f in _CARVED:
+        return
+    if not _CUDA:
+        import ctypes
+        lib = ctypes.CDLL("libcuda.so.1")
+        lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.cuFuncSetAttribute.restype = ctypes.c_int
+        _CUDA.append(lib)
+    rc = _CUDA[0].cuFuncSetAttribute(f, 9, 100)       # (CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, percent)
+    if rc:
+        raise RuntimeError(f"K31_LATE_STAGER_CARVE: cuFuncSetAttribute answered {rc}")
+    _CARVED.add(f)
+
+
+STAGE_LONG = 4000         # (polls, ~1 ms: _lstage's pst[1] counts the joins whose wait took at least this many)
+_PST: dict = {}
+
+
+def stage_add(dst, z, y, coef, out, flag, seq, err, tmo_us: float = 1e5, rows: bool = False, sync: bool = True,
+              carve: bool = False, pst=None):
+    """K31_LATE_STAGER's join on the main stream: out [T, Hd] = dst + z + coef[:, 1] * y on rows with coef[:, 0] > 0,
+    as add() (the same bits), once flag holds seq (S_land's release after z). rows: one program a row (8 at 8 rows)
+    instead of add()'s grid (56). err (int32 [1]) counts the programs whose wait gave up (their columns unchanged).
+    tmo_us: the wait's bound, as a number of polls (tmo_us / STAGE_POLL_US), so about tmo_us. carve
+    (K31_LATE_STAGER_CARVE): the kernel asks for the full shared-memory split (_carve). pst (int32 [4]): the wait's
+    statistics (_lstage); None: a scratch of this module's."""
+    T, Hd = z.shape
+    assert dst.shape == (T, Hd) and out.shape == (T, Hd) and y.shape == (T, Hd)
+    assert dst.stride(1) == 1 and out.stride(1) == 1 and z.is_contiguous() and y.is_contiguous()
+    assert coef.dtype == torch.float32 and coef.is_contiguous() and coef.shape[0] >= T and coef.shape[1] == 4
+    assert flag.dtype == torch.int64 and seq.dtype == torch.int64 and err.dtype == torch.int32
+    if pst is None:
+        pst = _PST.get(err.device)
+        if pst is None:
+            pst = _PST[err.device] = torch.zeros(4, dtype=torch.int32, device=err.device)
+    assert pst.dtype == torch.int32 and pst.numel() >= 4
+    BH = triton.next_power_of_2(Hd) if rows else 1024
+    # (CARVE: a kernel of its own, so its carveout never reaches the other forms)
+    kw = dict(BH=BH, SYNC=bool(sync), CARVE=bool(carve and sync), num_warps=8 if BH > 1024 else 4)
+    if sync:
+        kw["launch_pdl"] = True                       # (a programmatic dependent of o_proj; the CPU tests' interpreter: none)
+    rs = (dst.stride(0) if T > 1 else Hd, out.stride(0) if T > 1 else Hd)
+    k = _lstage[(T, triton.cdiv(Hd, BH))](dst, out, z, y, coef, flag, seq, err, pst, Hd, rs[0], rs[1],
+                                          max(0, min(2 ** 31 - 1, int(tmo_us / STAGE_POLL_US))), **kw)
+    if carve and sync:
+        _carve(k)
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ references
 def quant_rows_reference(x):
     """The send's rows (cpustage_seg2.h's rule) with torch: x [T, 3584] (bf16 or float) -> (xq uint8 [T, 3584] in

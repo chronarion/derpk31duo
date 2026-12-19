@@ -19,6 +19,16 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor  # noqa:
 fails = 0
 
 
+class Sched0:
+    """vLLM's scheduler as the watch needs it, nothing running: since 1.9.1 (H7) every failover resets the prefix cache
+    (idle or not, and a reset that fails stops the engine); nothing is in flight (drop_inflight reads `requests`)."""
+    running: list = []
+    requests: dict = {}
+
+    def reset_prefix_cache(self, reset_running_requests=False):
+        return True
+
+
 def check(name, cond, info=""):
     global fails
     fails += not cond
@@ -95,7 +105,7 @@ duomode.DUO.before_forward(None)
 check("after an epoch: LOCK's graphs", duomode.DUO.key() == duomode.LOCK and set(mgr.graphs.values()) == {duomode.LOCK}
       and duomode.DUO.m.seq == 11)
 ls.status[0] += 1
-duomode.DUO.watch(type("S", (), {"running": []})())
+duomode.DUO.watch(Sched0())
 check("the lockstep broken: HOME's graphs", duomode.DUO.key() == duomode.HOME and set(mgr.graphs.values()) ==
       {duomode.HOME})
 
@@ -131,7 +141,7 @@ duomode.DUO.epoch(2, 10)
 duomode.DUO.before_forward(None)
 check("in the lockstep its graphs are the lockstep's", one() == ({duomode.LOCK}, {duomode.LOCK}) and len(dm.graphs) == 3)
 ls.status[0] += 1
-duomode.DUO.watch(type("S", (), {"running": []})())
+duomode.DUO.watch(Sched0())
 check("alone they are HOME's", one() == ({duomode.HOME}, {duomode.HOME}))
 print("GRAPHSETS: ALL PASS" if not fails else f"GRAPHSETS: {fails} FAILED")
 sys.exit(1 if fails else 0)

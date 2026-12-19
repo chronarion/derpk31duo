@@ -11,9 +11,9 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 
 | | one station, `default` | one station, `fast` | two stations | two stations, quality mode |
 |---|---|---|---|---|
-| answering, one conversation (tokens per second) | 76 | 103 | 137 | 112 |
-| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 217 / 285 / 338 / 476 | - |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 7,012 / 6,985 | - |
+| answering, one conversation (tokens per second) | 76 | 103 | 140 | 114 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 233 / 271 / 337 / 474 | 191 / - / 329 / - |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 6,999 / 6,956 | - |
 | GPQA Diamond, of 198 questions | 186.3 | 188 | 188 | - |
 
 These speeds are one run each, right after a start. How many guessed words a step keeps depends on the text a run
@@ -22,10 +22,64 @@ side-by-side figures below.
 
 | distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations | two stations, quality mode |
 |---|---|---|---|
-| writing answers (32 fixed texts) | 0.0418 | 0.0264 | 0.0203 |
-| six long texts of 32K tokens | 0.0465 | 0.0256 | 0.0204 |
-| of these, the rows read as part of a prompt | 0.0599 | 0.0308 | 0.0261 |
-| of these, the rows produced one at a time | 0.0356 | 0.0214 | 0.0158 |
+| writing answers (32 fixed texts) | 0.0418 | 0.0264 | 0.0204 |
+| six long texts of 32K tokens | 0.0465 | 0.0256 | 0.0212 |
+| of these, the rows read as part of a prompt | 0.0599 | 0.0308 | 0.0264 |
+| of these, the rows produced one at a time | 0.0356 | 0.0214 | 0.0169 |
+
+1.9.1 answers two conversations at once faster, parts the two stations safely after more kinds of faults, and runs
+quality mode with the default mode's speed changes.
+
+Two conversations faster. At steps of 8 rows (two conversations, or one whose small model guesses 7 words ahead), the
+kernel that sends each word to its experts now reads its weights two pieces ahead instead of three. Each of its pieces
+of work then needs less of the GPU's on-chip memory and fits beside the program that plans the layer's work, so the
+kernel runs in one round instead of two. It computes the same bits. Side by side on 2026-12-18, in alternating starts
+(two of each): answer steps came 3.0% more a second with two conversations and agent sessions' answers 1.7% faster;
+one conversation's chat and four conversations ran as before (+0.04% and -0.29%). In the release panel (2026-12-19),
+against 1.9's: answer steps a second 0.3% more with one conversation, 3.3% with two, 0.7% with three and 0.8% with
+four, 0.9% fewer with eight; prompts within 0.4%. Tokens a second also follow how many guesses a run keeps: with three
+conversations this run kept fewer (271 tokens a second against 285).
+
+Parting safely. A review of the code that parts the stations after a fault found three gaps. First, the last messages
+of a step, which carry the halves of the output layer that picks the next words, had no fingerprint: if a station's
+wait for the other's last layer gave up, or such a message arrived damaged, the step's words could come from half-wrong
+results with nothing counted, and go out before the next step's check. 1.9.1 closes this for the steps that one GPU
+program samples, those whose answers are all sampled plainly (temperature 0 or 1 and no other sampling setting,
+logprobs or grammar): their messages now carry a fingerprint of what their sender computed from, a check of their own
+bytes, and a flag the sender raises when it knows its step is broken; if a check fails or the flag is up, the
+stations part before a word of that step is taken. A step that vLLM's own sampler takes is not covered yet: its halves
+still cross with only the step's number. That includes every step with a request that leaves top-p unset (as the
+release panel's requests did): the service then samples it at top-p 0.95, the model card's setting. Second, after
+a fault a station emptied its cache of saved prompts only while answers were running, so a prompt piece read in the
+broken step could be used again later; now it first waits until the GPU has finished every step already launched, then
+always empties the cache, and stops its engine rather than go on if either fails (the other station then serves alone,
+as when a station stops). Third, a request that vLLM had paused by itself, for room in the cache, during the broken
+step could still receive that step's words; those are now dropped too. These two hold in both modes, however a step is
+sampled. In quality mode the log also warns at once when a station's CPU workers stop or stall (until they serve again,
+that station's corrections are left out on both stations alike: the answers stay in step, less close), and quality mode
+refuses to start without the two settings that part the stations after a fault (`K31_DUO_MODES=1` and `K31_LS_ADMIT=1`,
+which the profiles set). And each station now logs at start whether its network card promises to write each message in
+order. On these stations the answer is always no, given by the RDMA library without asking the card ([how it
+works](#how-it-works) says what that means), so `K31_LS_REQUIRE_ORDER=1`, which refuses to start without the promise,
+always refuses here.
+
+Quality mode now runs with the default mode's speed changes, 1.9's and the one above, except the one-write messages (it
+keeps the earlier form, the only one its own messages were checked with), and with the default mode's single program
+that chooses each token's experts and plans the layer's work, where 1.9's quality mode fell back to separate, slower
+steps. Measured, it answers about as fast as 1.9's quality mode and is as close to the official model. In the release
+panel (2026-12-19) it ran 46.3 answer steps a second with one conversation, against 1.9's 46.6, and 114 tokens a second
+against 112 (this run kept more guesses); side by side on 2026-12-19, 0.8% fewer steps a second than 1.9's quality mode
+with one conversation, 2.3% fewer with two and 1.3% more with four. Against the default mode in the same panel its
+answers come 18% slower with one conversation (114 against 140 tokens a second), 18% with two (191 against 233) and
+2.5% with four (329 against 337). Its KLD (2026-12-19, the table's texts): 0.0206 and 0.0203 while writing answers in
+two starts, and 0.0211 and 0.0213 over the long texts; 1.9's quality mode, in one start beside them, 0.0200 and 0.0210;
+the default mode 0.0272 and 0.0280, and 0.0248 twice. So both forms' KLD is about 26% lower than the default mode's
+while writing answers and about 15% lower over the long texts. The two forms differ by about as much as two starts of
+the same settings do, and compared text by text neither was reliably closer. (1.9's own figures, 25.1% and 17.5%, came
+from another day's starts.)
+
+Both stations must run 1.9.1: the last messages of a step changed, and a 1.9.1 station does not pair with one of an
+earlier release. `./duo.sh down`, `git pull`, `./duo.sh up` updates both (no new model data).
 
 1.9 answers faster with one conversation, starts a conversation's next turn sooner, and adds an opt-in quality mode
 that writes answers closer to the official model in exchange for speed.
@@ -57,11 +111,11 @@ Quality mode (opt-in: `PROFILE=duo-quality ./duo.sh up`). In the default mode, a
 station holds in GPU memory, or on its RTX in time, is replaced by that expert's average output. Quality mode computes
 the strongest of those experts on each station's CPU cores, beside the GPU, from the same 2-bit copies, and adds the
 difference to the layer a layer and a half later. Measured on 2026-12-17: the KLD while writing answers was 25.1% lower
-than without it and over the long prompts 17.5% lower. Quality mode runs without the default mode's 1.9 speed changes
-above for now: it was measured without them, and they join it in a later release once measured together. So with one
-conversation its answers come about 18% slower than the default mode's (the release panel, 2026-12-18: 112 against 137
-tokens per second); against 1.9 without those speed changes (2026-12-17) they came 13.5% slower with one conversation,
-5.6% slower with two and as fast with four. Both stations need the same profile; `./duo.sh up` passes it on.
+than without it and over the long prompts 17.5% lower. In 1.9 quality mode ran without the default mode's 1.9 speed
+changes above (it had been measured without them; 1.9.1 adds them). So with one conversation its answers came about 18%
+slower than the default mode's (the release panel, 2026-12-18: 112 against 137 tokens per second); against 1.9 without
+those speed changes (2026-12-17) they came 13.5% slower with one conversation, 5.6% slower with two and as fast with
+four. Both stations need the same profile; `./duo.sh up` passes it on.
 
 The RTX PRO 6000 now rests when nothing is being answered: its service kernel parks after 30 seconds without an answer
 step and starts again with the next one, contributed by cclee (pull request
@@ -185,13 +239,13 @@ instead of 10.8, and at least 9.2 GiB instead of 4.8 while eight long prompts ar
 1.8% slower (one to eight conversations, measured side by side with 1.3's layout on 2026-12-12), and each station sets
 aside 9 GiB of CPU memory for those keys and values.
 
-The two-station speeds are 1.9's release panel's, of 2026-12-18, with images on: lil-bench through the service
+The two-station speeds are 1.9.1's release panel's, of 2026-12-19, with images on: lil-bench through the service
 (30-second cells at temperature 1, one run; prompts timed to their first token, read right after the start); quality
-mode's is the same panel's, one 30-second cell after a start in quality mode. The two-station KLD column is 1.8's: 1.9's
-faster answer steps give the same bits, and its next-turn change kept the KLD within the spread between runs. The
-quality-mode KLD column is from 2026-12-17, with the same harness, texts and prompts. The two-station KLD column is
-1.8's default in one start, side by side with 1.7.1's settings on 2026-12-16, with
-derpk31pro's KLD harness and the same texts and prompts as the one-station column, which is one of the two stations
+mode's are the same panel's, 30-second cells after a start in quality mode. The two-station KLD column is 1.8's: 1.9's
+and 1.9.1's faster answer steps give the same bits, and 1.9's next-turn change kept the KLD within the spread between
+runs. The quality-mode KLD column is 1.9.1's, from 2026-12-19, two starts averaged, with the same harness, texts and
+prompts. The two-station KLD column is 1.8's default in one start, side by side with 1.7.1's settings on 2026-12-16,
+with derpk31pro's KLD harness and the same texts and prompts as the one-station column, which is one of the two stations
 alone with derpk31pro 1.9 (2026-12-12); 1.4's and 1.5's readings are their release panels' and 1.6's and 1.7's their
 side-by-side comparisons', with the same harness. Each side-by-side reading (1.8 against 1.7.1's settings, 1.7 against
 1.6's, 1.6 against 1.5's, 1.5 against 1.4.1's: each new setting off) started both stations afresh. The one-station
@@ -352,14 +406,31 @@ there.
 
 **Staying in step.** The two must never do different things: they would add halves of different answers. So every
 request gets a number, and both stations start it, and end it, at the same step; random choices come from the same
-seed; experts move into GPU memory by a rule that both work out alike. And every message across the cable carries a
-fingerprint of what its sender computed from, which the receiver compares with its own. Strategy games have kept
-players' computers in step this way since the 1990s.
+seed; experts move into GPU memory by a rule that both work out alike. And the message with each expert layer's sum
+also carries a fingerprint of what its sender computed from, which the receiver compares with its own. The messages of
+an answer step carry no check of their own bytes (since 1.9.1 its last two do, where one GPU program samples the step):
+one that arrived wrong is caught when a later layer's fingerprints differ, with the exceptions below. Strategy games
+have kept players' computers in step this way since the 1990s.
 
 **When something fails.** A station that hears nothing from the other for a second goes on alone, at one station's
 speed: it reads the conversations under way again, and their answers continue where they were. If the fingerprints ever
-differ, the same happens on one station, and the two start together again once those answers are done. No word computed
-from a broken step is ever sent.
+differ, the same happens on one station, and the two start together again once those answers are done. Since 1.9.1 the
+last messages of a step that one GPU program samples (temperature 0 or 1 and no other sampling setting), the halves of
+the output layer that picks the next words, are checked too: each carries a fingerprint, a check of its own bytes and a
+flag its sender raises when it knows its step is broken, and the stations part before a word of a step that fails
+them is taken. Where vLLM's own sampler takes a step, as for a request at the service's default top-p of 0.95, those
+halves still carry only the step's number (1.9.1, above).
+
+At start each station's log also says whether its network card promises to write each message in order (`K31_LS: RDMA
+writes to ... placed in order`). On these stations it reads "no guarantee". That answer does not come from the card:
+the RDMA library answers this question only on x86 processors, and on any other says no without asking the card. The
+exchange does rely on that order, since a station watches for a message's last word and then reads the rest, and no
+fingerprint has differed in millions of exchanges. A message read before all of it had arrived would make the next
+fingerprints differ, so the stations would part before that step's words go out, with one exception: the messages of a
+step's last layer, and the output layer's halves, when vLLM's own sampler takes the step (as at the service's default
+top-p of 0.95) or when the step writes a prompt's first word. There a damaged message could change one word before the
+stations notice, or without their noticing at all. `K31_LS_REQUIRE_ORDER=1` refuses to start without the promise, so on
+these stations it always refuses.
 
 **Several conversations.** Up to eight run at once, each on both stations, sharing room for 691,106 tokens of context in
 GPU memory (12% more with images off). A step guesses a few words ahead of each answer and checks the guesses; the more
@@ -414,9 +485,9 @@ batches better than sending tokens to their experts. Running the same computatio
 numbering the turns and comparing a checksum of the state, comes from networked games (Age of Empires, Glenn Fiedler's
 deterministic lockstep, GGPO) and from deterministic databases (Calvin).
 
-Here both machines also work out, step by step, the same plan of which experts sit in GPU memory, and every message
-between them carries a check that they still agree; we have not found another system that keeps such a plan in step
-without messages.
+Here both machines also work out, step by step, the same plan of which experts sit in GPU memory, and each layer's
+messages between them carry a check that they still agree; we have not found another system that keeps such a plan in
+step without messages.
 
 Sharing out a long prompt's attention between machines by its tokens, exactly, is context parallelism (Yang et al.);
 here both stations compute every token's keys anyway, so neither queries nor keys cross, only finished rows. Reading a
@@ -474,15 +545,16 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_INPROJ_DIR` | `inproj/` beside the stripped model, when it is there | the first projection of each linear-attention layer from that folder, made ahead of time from the layer's own statistics: answers closer to the official model at the same speed (KLD 0.0261 against 0.0293 while writing answers, 0.0252 against 0.0273 over the long texts); `0`: 1.6's rounding at the start |
 | `SHELF_GB` | `auto` (off with `CONTEXT=1M` or 16,384-token pieces) | up to 52 GiB of each station's CPU memory hold the exact halves of its 2-bit experts where they matter most, for a prompt's pieces to read. Alone against 1.5's settings it brought long prompts closer (KLD 0.0314 against 0.0358 over the long texts); inside 1.6, beside the new prompt order and `K31_POLICY`, it adds little closeness (0.0272 against 0.0276 with its copies off, within run-to-run noise), and without its copies the 32K prompts' pieces took 3.6% longer; it keeps 2.2 GiB of GPU memory from the first long prompt on; a host with less memory gets a smaller shelf; `0`: off, and that memory back |
 | `K31_POLICY` | `/engine/profiles/policy-duo-open36.json` | in layers 36-92 every pick of an expert in GPU memory reads its row, so answers come out closer to the official model (KLD 0.0292 against 0.0346 while writing answers, measured alone), at 2.7% fewer steps a second with one conversation and 3.6% with eight; `/engine/profiles/policy-joint15.json`: 1.5's |
-| `PROFILE` | `duo` | `duo-quality`: quality mode (since 1.9): the strongest experts that neither station holds in GPU memory or on its RTX in time are computed on the CPU cores and added a layer and a half later (KLD 25.1% lower while writing answers, 17.5% over the long prompts); without the 1.9 speed changes below for now, so with one conversation about 18% slower than the default mode (112 against 137 tokens per second) |
+| `PROFILE` | `duo` | `duo-quality`: quality mode (since 1.9): the strongest experts that neither station holds in GPU memory or on its RTX in time are computed on the CPU cores and added a layer and a half later (1.9.1: KLD about 26% lower while writing answers and 15% over the long prompts); since 1.9.1 with the default mode's speed changes below but the one-write messages, and with one conversation about 18% slower than the default mode (114 against 140 tokens per second) |
 | `K31_PROMPT_FOLD` | 1 (since 1.9; off with `CONTEXT=1M` or 16,384-token pieces) | a prompt's last 1-64 tokens are read with its last piece and the conversation's state saved from inside it: next turns' first tokens 0.37 s sooner on average in agent sessions; `0`: a separate step, as up to 1.8 |
-| `K31_DRAFTS_HIST`, `K31_DRAFTS_HIST_MIN` | 2, 4 (since 1.9; off in quality mode) | with one conversation in chat or reasoning, 7 guesses a step while the last two steps kept every guess, else 4; `K31_DRAFTS_HIST=0`: 4 a step, as 1.8 |
-| `K31_LS_WORD`, `K31_LS_RECV_NOFENCE` | 2, 1 (since 1.9; off in quality mode) | the stations' messages as one write each, without a separate arrival notice or the receivers' extra wait; the same bits; `K31_LS_WORD=0`: as 1.8 (the second follows it) |
-| `K31_MM_K2D` | 1 (since 1.9; off in quality mode) | the experts' kernel in its leaner build for answer steps; the same bits; `0`: as 1.8 |
-| `K31_DRAFT_CTX_FORK` | `end` (since 1.9; `head` in quality mode) | the small model that guesses words ahead starts its part as the step's own work ends; the same bits; `head`: as 1.8 |
-| `K31_BAND_HINT_DOOR` | 1 (since 1.9; off in quality mode) | the RTX's hints in the message that wakes it; the same bits; `0`: as 1.8 |
-| `K31_COMMIT_SPLIT` | 4 (since 1.9; off in quality mode) | the linear-attention layers' memory, from the fifth such layer on, updated beside the next step instead of before it; the same bits; `0`: as 1.8 |
-| `K31_HQ_PIECES` | 1 (since 1.9; off in quality mode) | the kernel that sends each word to its experts reads its input in two parts; the same bits; `0`: as 1.8 |
+| `K31_DRAFTS_HIST`, `K31_DRAFTS_HIST_MIN` | 2, 4 (since 1.9; in quality mode since 1.9.1) | with one conversation in chat or reasoning, 7 guesses a step while the last two steps kept every guess, else 4; `K31_DRAFTS_HIST=0`: 4 a step, as 1.8 |
+| `K31_LS_WORD`, `K31_LS_RECV_NOFENCE` | 2, 1 (since 1.9; 0, 0 in quality mode) | the stations' messages as one write each, without a separate arrival notice or the receivers' extra wait; the same bits; `K31_LS_WORD=0`: as 1.8 (the second follows it). Quality mode keeps the earlier form, the only one its own messages were checked with, and refuses the one-write form |
+| `K31_MM_K2D` | 1 (since 1.9; in quality mode since 1.9.1) | the experts' kernel in its leaner build for answer steps; the same bits; `0`: as 1.8 |
+| `K31_DRAFT_CTX_FORK` | `end` (since 1.9; in quality mode since 1.9.1) | the small model that guesses words ahead starts its part as the step's own work ends; the same bits; `head`: as 1.8 |
+| `K31_BAND_HINT_DOOR` | 1 (since 1.9; in quality mode since 1.9.1) | the RTX's hints in the message that wakes it; the same bits; `0`: as 1.8 |
+| `K31_COMMIT_SPLIT` | 4 (since 1.9; in quality mode since 1.9.1) | the linear-attention layers' memory, from the fifth such layer on, updated beside the next step instead of before it; the same bits; `0`: as 1.8 |
+| `K31_HQ_PIECES` | 1 (since 1.9; in quality mode since 1.9.1) | the kernel that sends each word to its experts reads its input in two parts; the same bits; `0`: as 1.8 |
+| `K31_HQ_RING8` | 2 (since 1.9.1) | at steps of 8 rows that kernel reads its weights two pieces ahead instead of three and runs in one round instead of two: two conversations' answer steps 3.0% more a second, agent sessions' answers 1.7% faster; the same bits; `0`: as 1.9 |
 | `K31_BAND_IDLE_S` | 30 (since 1.9) | seconds without an answer step before the RTX's service kernel rests (it starts again with the next step); `0`: never |
 
 A setting given in the environment of `./duo.sh up` reaches both stations, so each of 1.5's and 1.6's settings turns

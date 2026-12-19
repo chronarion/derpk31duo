@@ -41,7 +41,28 @@ class _Args(ctypes.Structure):
                [(n, ctypes.c_longlong) for n in ("ldl", "ds0", "ds1")] + \
                [("seed", ctypes.c_longlong * MAXR)] + \
                [("start", ctypes.c_int * (MAXR + 1))] + [(n, ctypes.c_int * MAXR) for n in ("first", "slot", "prefill")] + \
-               [(n, ctypes.c_int) for n in ("greedy", "cols", "R", "N", "me", "ring_k", "wide")]
+               [(n, ctypes.c_int) for n in ("greedy", "cols", "R", "N", "me", "ring_k", "wide")] + \
+               [("fault", ctypes.c_int), ("cks", ctypes.c_void_p), ("ls_status", ctypes.c_void_p),
+                ("fault_fwd", ctypes.c_longlong)]                  # (1.9.1, H6: the tail's checks; verify1.cu)
+
+
+# 1.9.1 (H6) tests only: K31_TAIL_FAULT=KIND[@FORWARD] makes this station's sampling messages faulty at that lockstep forward
+# (every forward without @): flip0 / flip1 a word of message 0's / 1's payload after its trailer is final, cks its head
+# checksum sent off by one, invalid its invalid flag set (verify1.cu TFAULT_*)
+TAIL_FAULTS = {"flip0": 1, "flip1": 2, "cks": 3, "invalid": 4}
+
+
+def tail_fault(spec: str):
+    """(kind, forward) of a K31_TAIL_FAULT value; (0, -1) for none."""
+    if not spec:
+        return 0, -1
+    kind, _, fwd = spec.partition("@")
+    if kind not in TAIL_FAULTS or (fwd and not fwd.lstrip("-").isdigit()):
+        raise RuntimeError(f"K31_TAIL_FAULT={spec}: one of {sorted(TAIL_FAULTS)}, then @FORWARD or nothing (every forward)")
+    return TAIL_FAULTS[kind], int(fwd) if fwd else -1
+
+
+FAULT = tail_fault(os.environ.get("K31_TAIL_FAULT", ""))
 
 
 class _MsgN(ctypes.Structure):
@@ -155,6 +176,9 @@ def sample(st: State, logits, values, ids, pos, seq, starts, firsts, slots, seed
             a.me, a.ring_k, a.wide = halves["me"], halves["ring_k"], int(halves.get("wide", True))
             for i, m in enumerate(halves["msg"]):
                 a.msg[i] = _Msg(**m)
+            # 1.9.1 (H6): the head input checksum, the lockstep's status words, a test fault (the dict's, else the env's)
+            a.cks, a.ls_status = halves.get("cks"), halves.get("ls_status")
+            a.fault, a.fault_fwd = halves.get("fault", FAULT)
         else:
             a.trailer, a.tag = halves["trailer"], halves["tag"]
     for r in range(R):

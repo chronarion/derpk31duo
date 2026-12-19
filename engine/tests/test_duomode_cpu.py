@@ -4,8 +4,8 @@ lockstep's status words and vLLM's scheduler:
   - anything the kernels count since the epoch began (a receive or send that gave up, inputs that differ), the sampling
     head's own exchange, or the front's word that the other station is gone takes the engine HOME, with every running
     request read again (reset_prefix_cache), before the next batch or the next output;
-  - what was counted before the epoch does not; nothing happens in HOME; an idle engine resets nothing; a prefix cache
-    that cannot be reset does not stop the engine;
+  - what was counted before the epoch does not; nothing happens in HOME; a prefix cache
+    that cannot be reset (raises, or answers False) stops the engine, and an idle engine resets it too (1.9.1, H7);
   - the receive bound's floor: the epoch's grace, then POST /grace's.
    python3 -I test_duomode_cpu.py      ("DUOMODE: ALL PASS")"""
 import os
@@ -48,6 +48,8 @@ class Sched:
     def reset_prefix_cache(self, reset_running_requests=False):
         self.resets.append(reset_running_requests)
         self.running = []
+        if self.fail == "false":                           # (vLLM's answer when blocks are still held)
+            return False
         if self.fail:
             raise RuntimeError("blocks still held")
         return True
@@ -140,16 +142,23 @@ d.epoch(1, 10)
 run(d, 3)
 ls.status[0] += 1
 d.watch(s)
-check("an idle engine resets nothing", d.m.mode == duomode.HOME and s.resets == [])
+check("an idle engine resets its prefix cache all the same (1.9.1, H7: a broken chunk's blocks of an ended request)",
+      d.m.mode == duomode.HOME and s.resets == [True])
 
-d, ls, vs = engine()
-s = Sched(["r"])
-s.fail = True
-d.epoch(1, 10)
-run(d, 3)
-ls.status[0] += 1
-d.watch(s)
-check("a prefix cache that cannot be reset does not stop the engine", d.m.mode == duomode.HOME)
+for name, how in (("raises", "raise"), ("says it could not", "false")):
+    d, ls, vs = engine()
+    s = Sched(["r"])
+    s.fail = how
+    d.epoch(1, 10)
+    run(d, 3)
+    ls.status[0] += 1
+    try:
+        d.watch(s)
+        stopped = None
+    except RuntimeError as ex:
+        stopped = str(ex)
+    check(f"a prefix cache that cannot be reset ({name}) stops the engine (1.9.1, H7)",
+          stopped is not None and "could not be reset" in stopped and d.m.mode == duomode.HOME, stopped)
 
 d, ls, vs = engine()
 s = Sched([])
@@ -288,6 +297,88 @@ d, ls, vs = engine()
 d.epoch(1, 10)
 run(d)
 check("a wire without .n is unaffected by epoch begin", d.m.mode == duomode.LOCK and not hasattr(vs.wire, "n"))
+
+# ---- 1.9.1 (H7): the device drained before the reset (forward n + 1 still running: a stand-in for torch.cuda), and an
+# engine whose reset failed stays stopped
+import torch  # noqa: E402
+
+order = []
+
+
+class OSched(Sched):
+    def reset_prefix_cache(self, reset_running_requests=False):
+        order.append("reset")
+        return super().reset_prefix_cache(reset_running_requests)
+
+
+saved = (torch.cuda.is_available, torch.cuda.is_initialized, torch.cuda.synchronize)
+torch.cuda.is_available, torch.cuda.is_initialized = (lambda: True), (lambda: True)
+torch.cuda.synchronize = lambda *a, **k: order.append("drain")
+try:
+    d, ls, vs = engine()
+    s = OSched(["r"])
+    d.epoch(1, 10)
+    run(d, 3)
+    ls.status[0] += 1
+    d.watch(s)
+    check("failover with forward n + 1 still on the device: drained, then the reset (1.9.1, H7)",
+          order == ["drain", "reset"] and d.drained == 1 and d.m.mode == duomode.HOME, str(order))
+finally:
+    torch.cuda.is_available, torch.cuda.is_initialized, torch.cuda.synchronize = saved
+
+d, ls, vs = engine()
+s = Sched(["r"])
+s.fail = "false"
+d.epoch(1, 10)
+run(d, 3)
+ls.status[0] += 1
+try:
+    d.watch(s)
+except RuntimeError:
+    pass
+try:
+    d.watch(Sched([]))
+    again = None
+except RuntimeError as ex:
+    again = str(ex)
+check("an engine whose reset failed raises at every later watch (fail closed for good; 1.9.1, H7)",
+      again is not None and "could not be reset" in again and d.dead is not None, again)
+
+
+# ---- 1.9.1 (H8): every in-flight output of the broken epoch dropped, also a request vLLM preempted itself (waiting, a stale
+# share not in drop mode: update_from_output would append the broken forward's tokens)
+class Req:
+    def __init__(self, inflight, stale=0, drop=False, done=False):
+        self.num_in_flight_tokens, self.num_stale_output_tokens, self.drop_stale_output, self.done = inflight, stale, drop, done
+
+    def is_finished(self):
+        return self.done
+
+
+class RSched(Sched):
+    def __init__(self, running, reqs):
+        super().__init__(running)
+        self.requests = reqs
+
+    def reset_prefix_cache(self, reset_running_requests=False):   # (as vLLM's: the running ones in drop mode)
+        for r in self.running:
+            r.num_stale_output_tokens, r.drop_stale_output = r.num_in_flight_tokens, True
+        return super().reset_prefix_cache(reset_running_requests)
+
+
+run_r, kv_r, done_r, idle_r = Req(10), Req(5, 5, False), Req(3, 3, False, done=True), Req(0)
+d, ls, vs = engine()
+s = RSched([run_r], {"run": run_r, "kv": kv_r, "done": done_r, "idle": idle_r})
+d.epoch(1, 10)
+run(d, 3)
+ls.status[0] += 1
+d.watch(s)
+check("failover: the running request's in-flight output dropped (vLLM's reset), and a request vLLM preempted itself "
+      "too (1.9.1, H8)", run_r.drop_stale_output and run_r.num_stale_output_tokens == 10 and kv_r.drop_stale_output
+      and kv_r.num_stale_output_tokens == 5, (vars(run_r), vars(kv_r)))
+check("... a finished request and one with nothing in flight untouched", not done_r.drop_stale_output and
+      not idle_r.drop_stale_output and idle_r.num_stale_output_tokens == 0)
+check("... and drop_inflight counts the newly marked only", duomode.drop_inflight(s) == 0)
 
 print("DUOMODE: ALL PASS" if not fails else f"DUOMODE: {fails} FAILED")
 sys.exit(1 if fails else 0)

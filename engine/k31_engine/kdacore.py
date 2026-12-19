@@ -52,7 +52,12 @@ def lib():
                                f"{ctypes.sizeof(_Args)}: rebuild it (build.sh)")
         so.kdacore_launch.restype = ctypes.c_int
         so.kdacore_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4
-        if os.environ.get("K31_CARVEOUT", "0") == "1" and so.kdacore_carveout(100):
+        # K31_CARVEOUT_KDA=0 (window JOINU3, 12-18): the KDA core alone left at no preference under K31_CARVEOUT=1 (the
+        # merged kernel, the front, DSA and o_proj keep 100). The late tier's landing GEMV then shares the core's SMs;
+        # with K31_LATE_STAGER=row a landing layer's attention was 4.0 us under the row stager alone (the event join
+        # cannot use it: 0.24 us), and a call with no landing 0.51 us under the core at 100
+        if os.environ.get("K31_CARVEOUT", "0") == "1" and os.environ.get("K31_CARVEOUT_KDA", "1") != "0" and \
+                so.kdacore_carveout(100):
             raise RuntimeError(f"K31_CARVEOUT: {LIB} refused it")
         _S["lib"] = so
     return _S["lib"]

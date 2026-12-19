@@ -123,6 +123,27 @@ DUMPS = int(os.environ.get("K31_LS_DUMPS", "3") or 0)
 DUMP_ROWS = int(os.environ.get("K31_LS_DUMP_ROWS", "64") or 64)
 DUMP_DIR = os.environ.get("K31_LS_DUMP_DIR", "/kl")
 DUMP_MAGIC = 0x4C53444D50
+# 1.9.1 (the receive's premise, docs/word-ring.md): every exchange polls the last word of one RDMA write and then reads the
+# bytes before it. K31_LS_REQUIRE_ORDER=1 refuses to start when a queue pair does not say it places a write's data in order
+# as a whole message (ibv_query_qp_data_in_order, duolink.cc); without it (the default) the answer is logged, loudly if not
+REQUIRE_ORDER = os.environ.get("K31_LS_REQUIRE_ORDER", "0") == "1"
+
+
+def _order_check(lnk, qs, names) -> None:
+    """Log each queue pair's RDMA-write data placement (1.9.1); refuse with K31_LS_REQUIRE_ORDER=1 unless whole-message."""
+    f = getattr(lnk.lk, "duo_qp_in_order", None)
+    for q, name in zip(qs, names):
+        caps = int(f(q)) if f is not None else -2
+        what = {-2: "not read (an older libduolink)", -1: "not offered by this libibverbs"}.get(
+            caps, ("whole messages" if caps & 1 else "128-byte aligned pieces only" if caps & 2 else "no guarantee")
+            + f" (caps {caps})")
+        whole = caps >= 0 and bool(caps & 1)
+        _LOG(f"K31_LS: RDMA writes to {name} placed in order: {what}" + (
+            "" if whole else "; the exchanges poll a write's last word and read the bytes before it: NOT ESTABLISHED on "
+            "this queue pair (K31_LS_REQUIRE_ORDER=1 refuses to start)"))
+        if REQUIRE_ORDER and not whole:
+            raise RuntimeError(f"K31_LS_REQUIRE_ORDER=1: the queue pair to {name} does not place RDMA writes in order as "
+                               f"whole messages ({what})")
 # K31_LS_STAMPS=1 (diagnostics): every (layer, call) slot's ring times (stamps_s [slot, chunk]) and first sights of the
 # peer's trailers (stamps_r [slot, chunk]; [slot, nch] the receive's end), GPU global timer ns
 STAMPS = os.environ.get("K31_LS_STAMPS", "0") == "1"
@@ -318,6 +339,27 @@ def parse_peers(peers_spec: str, me: int, n_ranks: int, legacy_peer: str = "", d
         raise ValueError(f"K31_LS_PEERS: expected {nr - 1} peers {{{want_s}}} for rank {_owner.rank_name(me)} "
                          f"(n_ranks={nr}), got {{{got_s}}}")
     return False, [seen[r] for r in sorted(seen)]
+
+
+def config_guard(n_ranks: int = None) -> None:
+    """The refusals the settings alone decide (LockStep's first step; k31_engine/startguard.py runs it without a GPU)."""
+    n = RANKS if n_ranks is None else int(n_ranks)
+    if not 2 <= n <= MAX_RANKS:
+        raise RuntimeError(f"K31_LS_RANKS={n}: expected 2..{MAX_RANKS}")
+    if WORD and n > 2:                         # (a word holds one offset for the source and the landing: one peer only)
+        raise RuntimeError(f"K31_LS_WORD={WORD} needs two stations (K31_LS_RANKS={n}): leave it unset")
+    if LEAN and not UPST:
+        raise RuntimeError("K31_LS_LEAN=1 needs K31_LS_UPST=1 (the staged up-projection is the lean path's receiver)")
+    if SHARED_HALF and not LEAN:
+        raise RuntimeError("K31_LS_SHARED_HALF=1 needs K31_LS_LEAN=1 (the halves meet in the lean path's receiver)")
+    if LATE and n != 2:
+        raise RuntimeError(f"K31_LATE: the late tier's message is the duo's (two stations); this lockstep has {n} ranks")
+    # (the late tier's channel takes RING_ARG, as every lockstep channel; with word mode off, as quality mode runs, that
+    #  is RING_K: its rings stay descriptors. The two together are not validated yet: refused; 1.9.1's profiles keep word
+    #  mode off with the tier)
+    if LATE and WORD:
+        raise RuntimeError(f"K31_LATE with K31_LS_WORD={WORD}: the late tier is validated without word mode (quality "
+                           f"mode, duo-quality.env, leaves it off); not offered together yet")
 
 
 def check_nway_guards(n_ranks: int, env=None) -> None:
@@ -517,10 +559,7 @@ class LockStep:
     def __init__(self, layers, dev, role=None, peer=None, split=None, wire=None, nch=None, core=None,
                  peers=None, n_ranks=None):
         self.n_ranks = RANKS if n_ranks is None else int(n_ranks)
-        if not 2 <= self.n_ranks <= MAX_RANKS:
-            raise RuntimeError(f"K31_LS_RANKS={self.n_ranks}: expected 2..{MAX_RANKS}")
-        if WORD and self.n_ranks > 2:          # (a word holds one offset for the source and the landing: one peer only)
-            raise RuntimeError(f"K31_LS_WORD={WORD} needs two stations (K31_LS_RANKS={self.n_ranks}): leave it unset")
+        config_guard(self.n_ranks)             # (the settings' refusals, before anything is set up; startguard.py too)
         self.n_peers = self.n_ranks - 1
         role_in = ROLE if role is None else role
         try:
@@ -533,10 +572,6 @@ class LockStep:
         self.wire = WIRE if wire is None else wire
         self.nch = NCH if nch is None else nch
         core = CORE if core is None else core
-        if LEAN and not UPST:
-            raise RuntimeError("K31_LS_LEAN=1 needs K31_LS_UPST=1 (the staged up-projection is the lean path's receiver)")
-        if SHARED_HALF and not LEAN:
-            raise RuntimeError("K31_LS_SHARED_HALF=1 needs K31_LS_LEAN=1 (the halves meet in the lean path's receiver)")
         check_nway_guards(self.n_ranks)
         from . import lsadmit as _lsadmit
         if _lsadmit.ON and _lsadmit.STATE is not None and _lsadmit.STATE.adm.n_ranks != self.n_ranks:
@@ -580,14 +615,6 @@ class LockStep:
         self.big_region = (2 * self.big_slot + (1 << 16) - 1) >> 16 << 16
         self.loading = _loading()
         from . import prows as _prows                   # K31_PROMPT_ROWS_SPLIT: its kinds of layers, alike on both
-        if LATE and self.n_ranks != 2:
-            raise RuntimeError(f"K31_LATE: the late tier's message is the duo's (two stations); this lockstep has "
-                               f"{self.n_ranks} ranks")
-        # (the late tier's channel takes RING_ARG, as every lockstep channel; with word mode off, as quality mode runs, that
-        #  is RING_K: its rings stay descriptors. The two together are not validated yet: refused)
-        if LATE and WORD:
-            raise RuntimeError(f"K31_LATE with K31_LS_WORD={WORD}: the late tier is validated without word mode (quality "
-                               f"mode, duo-quality.env, leaves it off); not offered together yet")
         self.flags = (1 if LEAN else 0) | (2 if UPST else 0) | (4 if SHARED_HALF else 0) | (8 if KDA_HEADS else 0) | \
             (16 if WIRE_BIG else 0) | (32 if DEV2 else 0) | (64 if os.environ.get("K31_LS_MANY_HALF", "0") == "1" else 0) | \
             (128 if "dsa" in _prows.KINDS else 0) | (256 if "kda" in _prows.KINDS else 0) | (512 if LATE else 0)
@@ -635,6 +662,7 @@ class LockStep:
             else:
                 self.q, self.rem = lnk.qp(self.d1, self.sock, self.mr)
             self.qs, self.rems = [self.q], [self.rem]
+            _order_check(lnk, self.qs, [_owner.rank_name(self.me if self.loop else 1 - self.me)])   # N = 2 as well (1.9.1)
             P = duolink.ctypes.pointer(self.mr)
             land = self.rem.addr + self.region                             # the peer's landing region
             chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_ARG)
@@ -775,6 +803,7 @@ class LockStep:
                     lnk.lk.duo_qp_connect(self.qs[p], self.socks[p], ctypes.byref(land_views[p]),
                                           ctypes.byref(self.rems[p])),
                     f"connect queue pair to peer {_owner.rank_name(self.peer_ranks[p])}"))
+                _order_check(lnk, self.qs, [_owner.rank_name(r) for r in self.peer_ranks])
             self.q, self.rem = self.qs[0], self.rems[0]
             mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.mrs.items()}
             self._mr_ptrs = mr_ptrs
@@ -1167,6 +1196,11 @@ class LockStep:
     def start_serving(self) -> None:
         """vLLM's start-up is over: from here on eager calls exchange too (start-up's eager warm-up steps ran
         locally: the two stations' start-ups need not meet; graphs captured the exchange). Both counters restart."""
+        if LATE:                                      # (the late tier's flags and buffers, before the counter restarts)
+            from . import latetier
+            t = latetier.TIER[0]
+            if t is not None and hasattr(t, "on_serving"):
+                t.on_serving()
         self.seq.zero_()
         self.serving = True
         _LOG(f"K31_LS: serving; {self.line()}")

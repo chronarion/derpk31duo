@@ -1,7 +1,7 @@
 #!/bin/bash
 # engine/k31.sh with docker, curl and nvidia-smi stubbed: the ring as one word (1.6; engine/profiles/duo.env,
 # docs/word-ring.md). Since 1.9 K31_LS_WORD is 2 and K31_LS_RECV_NOFENCE 1 by default (the receivers' fence follows word
-# mode: 0 when K31_LS_WORD=0), neither given in quality mode (K31_DUO_MODE=quality); 0, 1 and 2 reach the engine, other
+# mode: 0 when K31_LS_WORD=0), except in quality mode or with K31_LATE, which keep both off (1.9.1: the late tier is validated without word mode; K31_LATE with K31_LS_WORD=1 or 2 is refused before anything starts); 0, 1 and 2 reach the engine, other
 # values are refused before anything starts; both together.
 #   engine/tests/test_k31sh_word.sh [WORKDIR]
 set -u
@@ -70,7 +70,8 @@ word() {      # word NAME W F: started, the engine's K31_LS_WORD and K31_LS_RECV
 }
 run w0;                                     word "the default (1.9): word mode 2, no receiver fence" 2 1
 two w0b;                                    word "the default with two cables: the same" 2 1
-run wq K31_DUO_MODE=quality;                word "quality mode: neither given (as the late tier was measured)" unset unset
+run wq K31_DUO_MODE=quality;                word "quality mode (1.9.1): word mode and the receivers' fence off with the late tier" 0 0
+run lw K31_LATE=1 K31_LS_WORD=2;              no "K31_LATE=1 with K31_LS_WORD=2" "the late tier runs without word mode"
 run wz K31_LS_WORD=0;                       word "K31_LS_WORD=0: taken (off), the receivers' fence with it" 0 0
 run w1 K31_LS_WORD=1;                       word "K31_LS_WORD=1 reaches the engine" 1 1
 run w2 K31_LS_WORD=2;                       word "K31_LS_WORD=2 reaches the engine" 2 1

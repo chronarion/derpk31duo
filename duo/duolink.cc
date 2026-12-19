@@ -49,7 +49,24 @@ struct duo_qp {
   uint32_t psn = 0;
   int unsignaled = 0;     // posts since the last signaled one
   int inflight = 0;       // signaled posts not yet reaped
+  int in_order = -2;      // (1.9.1) RDMA write data placement: ibv_query_qp_data_in_order's caps (-1: not offered)
 };
+
+// 1.9.1 (the receive's premise, docs/word-ring.md): every exchange polls the last 8 bytes of one RDMA write and then reads
+// the bytes before them, which needs the responder to place a write's data in order. ibv_query_qp_data_in_order (rdma-core
+// 41 and later) says so per queue pair and opcode: bit 0 the whole message, bit 1 only 128-byte aligned pieces. It is looked
+// up at run time, so an older libibverbs still builds and runs (-1: not offered there).
+#ifndef IBV_QUERY_QP_DATA_IN_ORDER_RETURN_CAPS
+#define K31_QDIO_RETURN_CAPS 1u
+#else
+#define K31_QDIO_RETURN_CAPS IBV_QUERY_QP_DATA_IN_ORDER_RETURN_CAPS
+#endif
+static int data_in_order(struct ibv_qp *qp) {
+  typedef int (*qdio_t)(struct ibv_qp *, enum ibv_wr_opcode, uint32_t);
+  static qdio_t f = (qdio_t)dlsym(RTLD_DEFAULT, "ibv_query_qp_data_in_order");
+  return f != nullptr ? f(qp, IBV_WR_RDMA_WRITE, K31_QDIO_RETURN_CAPS) : -1;
+}
+extern "C" int duo_qp_in_order(duo_qp *q) { return q != nullptr ? q->in_order : -2; }
 
 extern "C" duo_dev *duo_dev_open(const char *name, int port, int gid_index) {
   int n = 0;
@@ -345,6 +362,7 @@ static int to_rts(duo_qp *q, uint32_t qpn, uint32_t psn, const uint8_t *gid) {
   if (ibv_modify_qp(q->qp, &a, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
                                    IBV_QP_MAX_QP_RD_ATOMIC))
     return fail("ibv_modify_qp RTS: %s", strerror(errno));
+  q->in_order = data_in_order(q->qp);                 // (1.9.1: read by duolink.py's qp(), logged by the caller)
   return 0;
 }
 

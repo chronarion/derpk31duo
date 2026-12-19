@@ -96,6 +96,55 @@ is in flight is dropped, and every running request is read again from its tokens
 holds, covers prompt chunks too, and is right when each station holds the attention states of half of the heads only.
 The price: after a failure the running conversations are read again (a 60,000-token one, about 15 s).
 
+Since 1.9.1 (`engine/k31_engine/duomode.py`, `verify1.py`, `vsplit.py`), after a review of this path:
+
+- **The sampling head's messages are checked too.** After the last expert layer, the two messages that carry each
+  station's half of the output layer and of the guesses' check (`K31_VERIFY1=3`) carried only their step's number. A
+  station whose receive of the last layer gave up, or a message that landed torn, let its peer sample from half-wrong
+  logits with clean counters, and station A streams what it samples. Each message now ends in a trailer with the
+  sender's checksum of the head's input rows, a digest of the message's own words, and a flag the sender sets when one
+  of its receives in that forward gave up. The receiver checks all three, counts a failure in the head exchange's status
+  words, which the hooks read like the lockstep's, and uses its own values in place of the peer's. The trailer changed
+  the messages' layout: a 1.9.1 station refuses to pair with an earlier one. This covers the steps that
+  `K31_VERIFY1=3`'s kernel samples: requests at temperature 0 or 1 with no other sampling setting (no top-k, top-p,
+  min-p, penalties, bias or logits processors: vLLM's `needs_logits_processing` off), no logprobs and no grammar. A
+  step that vLLM's own sampler takes still gathers both halves of the logits (`K31_LS_VSPLIT`'s path G) in messages
+  that carry only their step's number, length and tag (`duo/vsx.cu`), and so still has the gap described above. Every
+  request with a top-p below 1 takes that path, and the service gives a request that sets no top-p 0.95
+  (`GEN_DEFAULTS` in `engine/k31.sh`). The release panel's requests set no top-p: in its default run the kernel
+  sampled fewer than 1,000 of the 8,677 answer steps whose head was split.
+- **The failover drains, always resets, and fails closed.** Before it releases anything, the station waits for the GPU
+  to finish every forward of the broken epoch (the two vLLM keeps in flight, and the work beside them on other streams),
+  so none of them writes a block of the KV cache after it is freed. Then it resets the prefix cache whether or not
+  requests are running: a prompt chunk of the broken epoch may have registered blocks for a request that has ended
+  since. If the wait or the reset fails, the engine stops rather than serve; the front treats that as a lost station.
+- **vLLM's own preemptions are covered.** The reset preempts the running requests with their outputs in flight dropped.
+  A request that vLLM had preempted by itself, for room in the KV cache, in the batch after the broken forward still had
+  an output due; it is now marked the same way, so no token of the broken forwards reaches it.
+- **The network card's write ordering is logged at start.** Each station logs, for its queue pair to the other, what
+  `ibv_query_qp_data_in_order` reports about the order in which its card places the other station's RDMA writes
+  (`K31_LS: RDMA writes to B placed in order: ...`; the line names the other station). `K31_LS_REQUIRE_ORDER=1` refuses
+  to start unless the answer is whole-message ordering.
+
+  On these stations the line reads `no guarantee (caps 0)`. libibverbs returns 0 for this query on any non-x86 host
+  without asking the card. rdma-core 60 added a flag that asks the card anyway, which the engine does not pass (here it
+  loads the host's rdma-core 58), and the manual limits the answer to CPU readers in any case. So
+  `K31_LS_REQUIRE_ORDER=1` refuses every start here. The receive's premise, that a write's bytes are in GPU memory once
+  its last word is, rests on the card placing one write's bytes in order on an RC queue pair that asks for no
+  out-of-order placement, on PCIe order (the regions ask for no relaxed ordering) and on the GPU making such writes
+  visible in order (CUDA's GPUDirect RDMA writes ordering: all devices). The start-up line establishes none of them; no
+  input checksum has differed in millions of exchanges. A torn message is caught today as follows. Every message of a
+  layer (the experts' sums, the shared experts' halves, the attention's heads, quality mode's late rows, a prompt
+  piece's sums) changes what the receiver computes next, which a later expert layer's trailer compares through its
+  input checksum inside the forward. The sampling kernel's two messages carry a digest of their own words. The prompt
+  rows' blocks and states are summed again after they land. Not caught inside the forward: the last layer's messages
+  and path G's halves in steps vLLM's sampler takes, and the last layer in steps whose head is not split (one logits
+  row: a prompt's first token). There a torn message can change a token: on both stations alike, with no failover, or
+  on station A alone, which streams it a step before the stations part.
+
+With the lockstep, the late tier (quality mode) refuses to start without `K31_DUO_MODES=1` and `K31_LS_ADMIT=1`: every
+wait that can give up relies on this watch. The default mode starts with a warning instead.
+
 Alone, a station runs the graphs it captured for HOME at start-up, in which nothing waits for the other station: the
 drafter takes its whole vocabulary head, with graphs of its own for every draft count. A guard counts any message
 launched while a station is alone (there should be none) and refuses one captured into the HOME graphs.

@@ -78,7 +78,15 @@ M_BYTES = 8 * 7168 * 2                             # K31_LS_MLP0's largest messa
 L_BYTES = 8 * 7168 * 4 + 32                        # K31_LS_DRAFT_MLP's (FP32 rows, shi8.cu's trailer)
 STATS_BLOCK, RESAMPLE_BLOCK = 8192, 1024          # rejection_sampler_utils's VOCAB_BLOCK_SIZE, RESAMPLE_BLOCK_SIZE
 MAX_RANKS = 8
-MAGIC = 0x56535031                                 # "VSP1" (N = 2 wire-compatible handshake)
+# "VSP1" (N = 2 wire-compatible handshake); 1.9.1 (H6) changed the sampling messages' trailer (verify1.cu TR_BYTES), so a
+# station of 1.9.1 with K31_VERIFY1=3 and one before it do not connect ("VST1")
+MAGIC = 0x56535431 if os.environ.get("K31_VERIFY1", "0") == "3" else 0x56535031
+# the wire's status words (16, mapped host memory; vsx.cu ST_*, verify1.cu WS_*): [0] receive timeouts, [1] rings that
+# waited, [2] rings that gave up, [3] sent, [4] received, [5] / [6] the last timeout's expected / found seq, and since 1.9.1
+# (H6) [7] head input mismatches, [8] payload or meta mismatches, [9] messages marked invalid by their sender, [12] / [13]
+# the first failure's seq (low 32) / kind
+WS_TIMEOUT, WS_LOST, WS_HEAD, WS_PAYLOAD, WS_PEER, WS_FIRST_SEQ, WS_FIRST_KIND = 0, 2, 7, 8, 9, 12, 13
+WS_WORDS = 16
 MAGIC_N = 0x56535032                               # "VSP2" (N > 2 rank-permutation handshake)
 _HS_N_FMT = "<IIIIIIIQ"                            # magic, rows, max_w, V, me, n_ranks, expected_peer_rank, region
 AFTER_HEAD: list = []       # called with a split step's half head launched, before its exchange (ctxearly.py)
@@ -453,7 +461,7 @@ class CudaWire:
         self.loop = bool(loop)
         self.off, self.cap, self.bell = off, cap, bell
         self.status_h, self.status_d = status
-        self.status = torch.frombuffer((ctypes.c_int32 * 8).from_address(self.status_h), dtype=torch.int32)
+        self.status = torch.frombuffer((ctypes.c_int32 * WS_WORDS).from_address(self.status_h), dtype=torch.int32)
         self.seq_ptr, self.proxy = seq_ptr, proxy
         self.send_t = torch.as_tensor(_Dev(send_base, region), device=device)
         self.moved, self.connect_s, self.core = 0, 0.0, -1
@@ -465,7 +473,7 @@ class CudaWire:
         self.ok = torch.zeros(1, dtype=torch.int32, device=device)    # path G's wait: 1 (N=2) or peer bitmask (N>2)
         self.ok_d = torch.zeros(1, dtype=torch.int32, device=device)  # the drafter's head's
         self.ok_m = torch.zeros(1, dtype=torch.int32, device=device)  # the dense layer's MLP's
-        self.seen = (0, 0)                                 # (timeouts, lost rings) already reported
+        self.seen = (0, 0, 0, 0, 0)                        # (timeouts, lost rings, the tail's three checks) reported
         # K31_LS_VSPLIT_RING: per tag, the channel's rings so far and the proxy's ack as last read
         self.ringst = torch.zeros((len(TAGS), 2), dtype=torch.int64, device=device)
         # K31_LS_DRAFT_MLP: per tag, the down's blocks that are done (0 between calls); a plan word (none)
@@ -972,7 +980,7 @@ class CudaWire:
         a message, else None. The peer's half or blocks of that step never arrived: the stations' samples may
         differ from there on."""
         s = self.status.tolist()
-        cur = (s[0], s[2])
+        cur = (s[WS_TIMEOUT], s[WS_LOST], s[WS_HEAD], s[WS_PAYLOAD], s[WS_PEER])   # (1.9.1, H6: the tail's checks too)
         if cur == self.seen:
             return None
         self.seen = cur
@@ -990,8 +998,14 @@ class CudaWire:
             sp = "".join(f", {name} {v[4 * i] / n / 1e3:.1f} + {v[4 * i + 1] / n / 1e3:.1f} + {v[4 * i + 2] / n / 1e3:.1f} us"
                          for i, name in ((1, "S1"), (2, "S1b"), (3, "S2")) for n in (v[4 * i + 3],) if n)
         out = "".join(f", {k} with tag {t}" for t, k in sorted(OUTSIDE.items()))
+        tail = ""
+        if s[WS_HEAD] or s[WS_PAYLOAD] or s[WS_PEER]:      # (1.9.1, H6)
+            q = s[WS_FIRST_SEQ] & 0xFFFFFFFF
+            tail = (f"; the sampling messages' checks: head inputs differed {s[WS_HEAD]}, payloads differed {s[WS_PAYLOAD]}, "
+                    f"marked invalid by the other station {s[WS_PEER]} (the first: step {q >> 8} tag {q & 255}, kind "
+                    f"{s[WS_FIRST_KIND]})")
         return (f"{s[3]} sent, {s[4]} received, {s[0]} timeouts{last}, rings that waited for the proxy {s[1]} (gave up "
-                f"{s[2]}), proxy failures {self.lnk.lk.duo_proxy_failed(self.proxy)}{sp}"
+                f"{s[2]}), proxy failures {self.lnk.lk.duo_proxy_failed(self.proxy)}{sp}{tail}"
                 + (f"; launched while this station ran alone (HOME){out}" if out else ""))
 
 
@@ -1118,6 +1132,7 @@ class VSplit:
         self.wire = wire if wire is not None else CudaWire.connect(ls, rows, self.max_w, weight.device, V=V)
         self.step = None                                   # "G" / "S" while this station samples a split step
         self.lazy = False                                  # ... whose logits stay in the wire's slots (verify1.py)
+        self.head_cks = None                               # (1.9.1, H6: _head_cks's buffer)
         self.ctx = None
         self.s_calls = 0
         self.counts = {"G": 0, "S": 0, "one": 0, "big": 0}
@@ -1142,6 +1157,7 @@ class VSplit:
     def logits_G(self, h):
         h = self._normed(h)
         T = h.shape[0]
+        cks = self._head_cks(h) if (VERIFY and self.lazy and self.wire.n_ranks == 2) else None   # (1.9.1, H6)
         mine = self.wire.g_slot(T, self.H2, h.device)
         if self.i8 is not None and (T <= I8_ROWS or self.Wh is None):
             self.i8(h, out=mine, gemv=True)
@@ -1152,9 +1168,27 @@ class VSplit:
         out = torch.empty(T, self.V, dtype=torch.bfloat16, device=h.device)
         if self.lazy:                                      # (K31_VERIFY1=2, 3: the sampler's kernel reads the halves in place)
             out._k31_halves = (self.wire.v_slots if VERIFY else self.wire.g_post)(T, self.lo, self.plo)
+            if VERIFY and self.wire.n_ranks == 2:          # 1.9.1 (H6): its messages carry the head's input checksum
+                out._k31_halves.update(cks=cks, ls_status=getattr(self.ls, "status_d", None))
         else:
             self.wire.g_exchange(T, mine, out, self.lo, self.plo)
         return out
+
+    def _head_cks(self, h):
+        """1.9.1 (H6): this forward's head input checksum (duok_cksum_rows, the MoE trailers' sums, over the BF16 rows the half
+        head reads, the lockstep's real rows only) into a buffer the sampling kernel reads; its address, or None. One buffer:
+        on this stream forward n + 1's head runs after forward n's sampling kernel has read it."""
+        dk = getattr(self.ls, "dk", None)
+        if dk is None or getattr(self.ls, "ntok", None) is None:
+            return None
+        if self.head_cks is None:
+            self.head_cks = torch.zeros(2, dtype=torch.int64, device=h.device)
+        hh = h.contiguous()
+        rc = dk.duok_cksum_rows(torch.cuda.current_stream().cuda_stream, hh.data_ptr(), hh.numel(), self.head_cks.data_ptr(),
+                                self.ls.ntok.data_ptr(), hh.shape[-1], 0)
+        if rc:
+            raise RuntimeError(f"K31_LS_VSPLIT: the head input checksum failed to launch ({rc})")
+        return self.head_cks.data_ptr()
 
     def logits_S(self, h):
         h = self._normed(h)

@@ -102,6 +102,8 @@ def _load(dirname: str):
     lk.duo_qp_create.argtypes = [V, I32]
     lk.duo_qp_connect.argtypes = [V, I32, ctypes.POINTER(MR), ctypes.POINTER(Remote)]
     lk.duo_qp_connect.restype = I32
+    if hasattr(lk, "duo_qp_in_order"):                 # (1.9.1: an RDMA write's data placement, duolink.cc)
+        lk.duo_qp_in_order.argtypes, lk.duo_qp_in_order.restype = [V], I32
     lk.duo_tcp_accept.argtypes = [ctypes.c_char_p, I32, I32]
     lk.duo_tcp_accept.restype = I32
     lk.duo_tcp_connect.argtypes = [ctypes.c_char_p, I32, I32]

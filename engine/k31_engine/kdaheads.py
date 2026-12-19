@@ -48,15 +48,20 @@ def head_range(rank: int, n_ranks: int = 2) -> tuple[int, int]:
     return 8 * g0, 8 * g_r
 
 
-def bind(ls) -> None:
-    """The engine's LockStep (hook.py, when it connects)."""
+def config_guard() -> None:
+    """The refusals the settings alone decide (bind's first step; k31_engine/startguard.py runs it without a GPU)."""
     if not kdacore.ON:
         raise RuntimeError("K31_LS_KDA_HEADS=1 needs K31_KDA_CORE=1")
     if not mxfp4dg.PAD:
         raise RuntimeError("K31_LS_KDA_HEADS=1 needs K31_MXFP4_PAD=1")
     if lockstep.KDA_ROWS > i8rows.MAXT:
         raise RuntimeError(f"K31_LS_KDA_ROWS={lockstep.KDA_ROWS}: at most {i8rows.MAXT}")
-    if mxproj.ON:                                        # (its scratch, before any graph is captured)
+
+
+def bind(ls) -> None:
+    """The engine's LockStep (hook.py, when it connects)."""
+    config_guard()
+    if mxproj.ON:                                      # (its scratch, before any graph is captured)
         mxproj.scratch(torch.device("cuda", torch.cuda.current_device()))
     _S["ls"] = ls
 
