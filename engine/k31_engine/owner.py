@@ -16,6 +16,8 @@ steps per decision, never inside a dead band; the experts that change owner are 
 loads them during the lead, and until the apply step the old owner computes them.
 All arithmetic is integer or float64 numpy in a fixed order: the same inputs give the same bytes on every station.
 """
+import time
+
 import numpy as np
 
 E = 896
@@ -47,8 +49,8 @@ def hash_u(layers, seed: int = SEED) -> np.ndarray:
     return mix32(((L << 10) | e) ^ np.uint64(seed & 0xFFFFFFFF))
 
 
-def fnv64(*arrays) -> int:
-    """64-bit FNV-1a over the arrays' bytes in order (a desync checksum, not a cryptographic one)."""
+def _fnv64_py(*arrays) -> int:
+    """fnv64's definition, in Python."""
     h = 0xCBF29CE484222325
     for a in arrays:
         b = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
@@ -62,6 +64,68 @@ def fnv64(*arrays) -> int:
             h ^= v
             h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return h
+
+
+# K31_FNV_NATIVE=1 (1.10's tick item (c); off by default): fnv64 by k31_fnv64 in libk31host.so (csrc/k31host.c, built by
+# build.sh into engine/band; K31_HOST_LIB names another copy): the same words, xors, multiplies and tail as the Python
+# loop, ~10 us for the plan's ~48 KB instead of ~1-1.5 ms on the decision tick's host path. Checked against the Python
+# loop on fixed vectors at first use; on a mismatch, or without the library, the Python loop serves (and says so once).
+_NAT = {"tried": False, "lib": None}
+
+
+def _native():
+    if _NAT["tried"]:
+        return _NAT["lib"]
+    _NAT["tried"] = True
+    import os
+    import sys
+    if os.environ.get("K31_FNV_NATIVE", "0") != "1":
+        return None
+    path = os.environ.get("K31_HOST_LIB", "") or \
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "band", "libk31host.so")
+    try:
+        import ctypes
+        lib = ctypes.CDLL(path)
+        lib.k31_fnv64.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64]
+        lib.k31_fnv64.restype = ctypes.c_uint64
+    except Exception as ex:                                  # noqa: BLE001
+        sys.stderr.write(f"K31 K31_FNV_NATIVE: {path} not usable ({type(ex).__name__}: {ex}); the plan hash in Python\n")
+        return None
+    rng = np.random.default_rng(20261219)                  # (known answers: lengths around the 8-byte words and tail)
+    vecs = [rng.integers(0, 256, size=n, dtype=np.uint8) for n in (0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1000, 4099)]
+    vecs += [np.array([0xFF] * 13, dtype=np.uint8), np.packbits(rng.integers(0, 2, size=(2, 3, 896)).astype(bool)),
+             np.array([-1, 3, 1 << 62], dtype="<i8")]
+    ok = all(_fnv64_lib(lib, v) == _fnv64_py(v) for v in vecs) and _fnv64_lib(lib, *vecs) == _fnv64_py(*vecs)
+    if not ok:
+        sys.stderr.write(f"K31 K31_FNV_NATIVE: {path} disagrees with the Python loop on the fixed vectors; the plan "
+                         f"hash in Python\n")
+        return None
+    _NAT["lib"] = lib
+    sys.stderr.write(f"K31 K31_FNV_NATIVE: the plan hash by {path} (its known answers match the Python loop)\n")
+    return lib
+
+
+def _fnv64_lib(lib, *arrays) -> int:
+    h = 0xCBF29CE484222325
+    for a in arrays:
+        b = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
+        h = int(lib.k31_fnv64(h, b.ctypes.data, b.size))
+    return h
+
+
+def native_on() -> bool:
+    """Whether fnv64 runs natively (K31_FNV_NATIVE=1, the library found and its known answers right)."""
+    return _native() is not None
+
+
+def fnv64(*arrays, python: bool = False) -> int:
+    """64-bit FNV-1a over the arrays' bytes in order (a desync checksum, not a cryptographic one): each array's bytes as
+    the host's 64-bit words in order (xor, then multiply by the FNV prime modulo 2^64), then its tail bytes one at a
+    time; the hash runs on from one array to the next. python: the Python loop whatever K31_FNV_NATIVE says."""
+    lib = None if python else _native()
+    if lib is None:
+        return _fnv64_py(*arrays)
+    return _fnv64_lib(lib, *arrays)
 
 
 def _quant(s: float) -> int:
@@ -344,6 +408,7 @@ def decay_table(n: int) -> np.ndarray:
 Q_MAX = 1 << 18                  # q's clamp (weights up to 4): q^2 <= 2^36, a decayed score stays under 2^43
 PRICE_MAX = 1 << 19              # a layer's price (K31_RES_PROMPT_PRICE) under 2^19: price x gain stays under 2^62
 PRICE_TAG, SHELF_TAG = 0x50524943, 0x5348454C   # (the hash's markers before the price table and the shelf)
+AGE_TAG = 0x41474532                             # (and in its constants before a score age other than 1: "AGE2")
 
 
 def q_weights(w) -> np.ndarray:
@@ -403,7 +468,8 @@ class Plan:
     UNIT = 1024
 
     def __init__(self, owners: Owners, start, promote: float, cw=None, P: int = 8, D: int = 32,
-                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None, now: bool = False, price=None):
+                 max_pending: int = 16, rounds: int = 4, epoch: int = 0, prompt=None, now: bool = False, price=None,
+                 age: int = 1):
         self.o = owners
         self.n_ranks = owners.n_ranks
         U = self.n_ranks
@@ -415,6 +481,8 @@ class Plan:
         self.n_prompt = 0                                # (decisions made at a prompt tick)
         self.n_price = self.n_last = 0                   # (of them: by price; a prompt's last, by the rule above)
         self.now = bool(now) and self.prompt is not None # (K31_RES_PROMPT_NOW: in the hash)
+        self.age = int(age)                              # (K31_RES_SCORE_AGE: in the hash when not 1)
+        self.hash_ns = (0, 0)                            # (CLOCK_REALTIME ns around the last decision's hash)
         self.price = None                                # (K31_RES_PROMPT_PRICE: in the hash when set)
         if price is not None:
             pr = np.asarray(price, dtype=np.int64)
@@ -489,7 +557,19 @@ class Plan:
             self.n_price += int(byprice)
             self.n_last += int(pbig and self.price is not None and bool(last))
             self.tok = 0
+            h0 = time.time_ns()
             self.last_hash = self.hash()
+            self.hash_ns = (h0, time.time_ns())                  # (the residency trace's hash0 / hash1)
+            # K31_RES_TICK_CHECK with the native hash (check_py = n): every n-th decision's hash again by the Python loop,
+            # here, on the same state. After this step the tick count is the next one, which the hash includes, so a
+            # comparison made after step() returns always differs (RESTK's a4fTq, 12-19: 758 of 758).
+            n = getattr(self, "check_py", 0)
+            if n > 0:
+                self.n_dec_py = getattr(self, "n_dec_py", 0) + 1
+                if self.n_dec_py % n == 0:
+                    self.n_py_checked = getattr(self, "n_py_checked", 0) + 1
+                    if self.hash(python=True) != self.last_hash:
+                        self.n_py_bad = getattr(self, "n_py_bad", 0) + 1
         self.t += 1
         return {"landed": landed, "decided": decided}
 
@@ -623,14 +703,16 @@ class Plan:
             self.shelf = m.copy()
         self.last_hash = self.hash()
 
-    def hash(self) -> int:
+    def hash(self, python: bool = False) -> int:
         """64-bit FNV-1a over the tick, the epoch, the session's constants (period, lead, pending cap, rounds, the credit
-        rates and weights: stations configured apart differ from the first forward), all universes' members and coming
-        sets (bit-packed), the credits and the pending list: what the trailer carries; then, when set, the price table
-        and the shelf (without them the hash is the one before they existed)."""
+        rates and weights: stations configured apart differ from the first forward; a score age other than 1), all
+        universes' members and coming sets (bit-packed), the credits and the pending list: what the trailer carries;
+        then, when set, the price table and the shelf (without them the hash is the one before they existed). python:
+        fnv64's Python loop whatever K31_FNV_NATIVE says (the same value)."""
         pend = np.array(self.pending, dtype=np.int64).reshape(-1, 5)
         const = np.array([self.P, self.D, self.max_pending, self.rounds] + list(self.prompt or ()) +
-                         ([1] if getattr(self, "now", False) else []), dtype="<i8")
+                         ([1] if getattr(self, "now", False) else []) +
+                         ([AGE_TAG, self.age] if getattr(self, "age", 1) != 1 else []), dtype="<i8")
         extra = []
         if getattr(self, "price", None) is not None:
             extra += [np.array([PRICE_TAG], dtype="<i8"), self.price.astype("<i8")]
@@ -638,7 +720,7 @@ class Plan:
             extra += [np.array([SHELF_TAG], dtype="<i8"), np.packbits(self.shelf)]
         return fnv64(np.array([self.t, self.epoch], dtype="<i8"), const, self.inc.astype("<i8"), self.cwi.astype("<i8"),
                      np.packbits(self.members), np.packbits(self.coming), self.credit.astype("<i8"), pend.astype("<i8"),
-                     *extra)
+                     *extra, python=python)
 
 
 def plan_start(owners: Owners, order, slots) -> np.ndarray:

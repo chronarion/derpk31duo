@@ -20,6 +20,7 @@
 #                   libpromptplan.so (a prompt chunk's plan, K31_PROMPT_STATIC),
 #                   libi8tc.so (the int8 layers' calls of more than 8 rows on the tensor cores, K31_I8_TC),
 #                   libcpumerge.so (promotions' rows on the Grace cores, K31_MERGE_CPU),
+#                   libk31host.so (the plan hash's loop on the host, K31_FNV_NATIVE),
 #                   libcpustage.so (the Grace pool, g++; build/pool/ gets its self-test and benches),
 #                   liblate.so (the late tier's send / landing, K31_LATE)
 #   build/sidecar/  the RTX band sidecar's libraries: librtxband.so, librtxband_svc.so (RTX PRO 6000, sm_120a; and
@@ -88,6 +89,8 @@ K31I8_INC=/repo/build/inc python3 engine/csrc/k31i8/build.py /repo/build/k31i8 >
 cp build/k31i8/k31i8.so engine/band/
 echo "promotions on the Grace cores (K31_MERGE_CPU)"
 g++ -O3 -mcpu=neoverse-v2 -shared -fPIC -o engine/band/libcpumerge.so engine/k31_engine/csrc/cpumerge.cc
+echo "host helpers (K31_FNV_NATIVE: the plan hash)"
+g++ -O2 -std=c++17 -Wall -Wextra -shared -fPIC -o engine/band/libk31host.so engine/k31_engine/csrc/k31host.cc
 echo "Grace pool (g++, Neoverse V2)"
 engine/pool/build.sh /repo/build/pool
 ls -la engine/band build/sidecar

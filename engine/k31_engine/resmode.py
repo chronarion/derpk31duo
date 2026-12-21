@@ -46,6 +46,8 @@ def set_mode(res, lock: bool) -> None:
     st = _state(res)
     if bool(lock) == st["lock"]:
         return
+    if hasattr(res, "split_discard"):                # (K31_RES_SPLIT: a decision not committed yet is dropped)
+        res.split_discard()
     st["lock"], st["queue"], st["then"] = bool(lock), [], None
     if not lock:
         st["tick0"] = res.n_tick
@@ -163,6 +165,8 @@ def begin_epoch(res) -> None:
     """(after set_mode(res, True))"""
     if not R.PLAN or res.plan is None:
         return                                       # each station's rows are its own business: nothing to agree on
+    if hasattr(res, "split_discard"):                # (K31_RES_SPLIT: the old plan's decision dropped before the new one)
+        res.split_discard()
     _restart(res)
     owners, start, me, _cks = res.plan_args
     res.plan = owner.Plan(owners, start, res.P, res.cw, P=R.DET[0], D=R.DET[1], max_pending=R.PLAN_FLIGHT)

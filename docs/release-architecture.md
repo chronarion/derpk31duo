@@ -142,6 +142,32 @@ Since 1.9.1 (`engine/k31_engine/duomode.py`, `verify1.py`, `vsplit.py`), after a
   row: a prompt's first token). There a torn message can change a token: on both stations alike, with no failover, or
   on station A alone, which streams it a step before the stations part.
 
+Since 2.0 (`engine/k31_engine/vsplit.py`, `duo/vsx.cu`, `engine/k31_engine/lockstep.py`, `duo/duolink.cc`), those gaps
+are closed:
+
+- **Path G's halves are checked.** Each half of the logits that crosses in a step vLLM's sampler takes ends in a
+  48-byte trailer: a digest of the half's own words, the sender's checksum of the head's input rows, and the flag its
+  sender sets when one of its receives in that forward gave up. The receiver checks the digest piece by piece, in
+  16 KiB chunks as it copies them (`k_vsx_ring_chunks`, `k_vsx_assemble_chunks`), and compares the head's input with its
+  own. A torn message in the last expert layer changes the head's input on the station that received it, so the two
+  checksums differ. Steps whose head is not split (one logits row, more than 64 rows) exchange a 64-byte verdict word
+  with the same three fields. A failure is counted in the head's status words, which the duo modes' watch reads before
+  vLLM takes the step's tokens, and the stations part. `K31_LS_VSPLIT_CHECK=0` keeps 1.9.1's forms; the handshake's
+  magic differs, so the two forms never pair.
+- **The card is asked directly.** For every queue pair (the lockstep's, the second cable's, the head's), the start-up
+  line also gives the card's own answer, read through DEVX: the queue pair context's `data_in_order` bit and the device's
+  `qp_data_in_order` capability. On these stations both read 1: the card reports that it places each write's bytes in
+  order. That covers the card's placement for a CPU reader. The GPU's view of the same writes, and PCIe order, rest on
+  the arguments above, and the checks catch what they would miss.
+- **Every queue pair's line, and status word 2.** The ordering check now asks about every queue pair, not only the
+  lockstep's, and a nonzero status word 2 counts in the duo modes' `broken()` like the others.
+- **Tested with real tears.** `K31_LS_TEAR=N` (tests only) sends the N-th message of the last expert layer with its
+  first bytes missing, so it lands torn in the other station. On one GB300 and its card in loopback, every torn path-G
+  half was caught on the receiving station before the step's tokens, and a torn last-layer message was caught on both.
+  The cost per step at five rows, measured piece by piece on one station: +4.6 microseconds with plain doorbells and
+  +6.2 with descriptor rings (+8.2 and +8.3 with a single digest), about 0.03% of a step. The cost with both stations
+  serving was not measured for 2.0.
+
 With the lockstep, the late tier (quality mode) refuses to start without `K31_DUO_MODES=1` and `K31_LS_ADMIT=1`: every
 wait that can give up relies on this watch. The default mode starts with a warning instead.
 

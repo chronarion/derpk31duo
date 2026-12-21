@@ -1,7 +1,8 @@
 """duomode (K31_DUO_MODES): the mode of every forward, and the watch on the lockstep, on the CPU with stand-ins for the
 lockstep's status words and vLLM's scheduler:
   - HOME until an epoch; the epoch's forwards counted from its number; a new epoch from inside the lockstep;
-  - anything the kernels count since the epoch began (a receive or send that gave up, inputs that differ), the sampling
+  - anything the kernels count since the epoch began (a receive or send that gave up, inputs that differ, and since 2.0
+    plan words that differ), the sampling
     head's own exchange, or the front's word that the other station is gone takes the engine HOME, with every running
     request read again (reset_prefix_cache), before the next batch or the next output;
   - what was counted before the epoch does not; nothing happens in HOME; a prefix cache
@@ -99,7 +100,8 @@ check("... then none", ls.status[10] == 0 and d.m.seq == 43)
 d.watch(s)
 check("what was counted before the epoch does not break it", d.m.mode == duomode.LOCK and s.resets == [])
 
-for name, word in (("a receive that gave up", 0), ("a send that gave up", 3), ("inputs that differ", 1)):
+for name, word in (("a receive that gave up", 0), ("a send that gave up", 3), ("inputs that differ", 1),
+                   ("plan words that differ (2.0)", 2)):
     d, ls, vs = engine()
     s = Sched(["r1", "r2"])
     d.epoch(1, 10)
@@ -223,7 +225,7 @@ class KSched(Sched):
 
 blocks = {"a": ([1, 2, 3, 4, 5], [0, 0, 0, 6, 7, 8]), "b": ([9, 10], [0, 11])}
 for name, word, keep in (("a receive that gave up", 0, True), ("a send that gave up", 3, True),
-                         ("inputs that differ", 1, False)):
+                         ("inputs that differ", 1, False), ("plan words that differ (2.0)", 2, False)):
     duomode.KEEP = 3
     d, ls, vs = engine()
     s = KSched(["a", "b"], blocks)

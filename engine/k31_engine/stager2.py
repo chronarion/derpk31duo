@@ -606,6 +606,73 @@ __global__ void __launch_bounds__(THREADS) merge_map_kernel(const uint8_t* __res
   }
 }
 
+// --------------------------------------------------------------------------------------------------- merge rows
+// K31_RES_TICK_BATCH (1.10): a residency tick's promotions in one launch, merge_fast_kernel's bytes. Record j
+// (blockIdx.y): its hi2 record (either format: only its code bytes are read) at r.hi[j], its lo2 record (hi2-k1 layout)
+// at r.lo[j], its row's four tensors' row starts at r.d[j][0..3] (w13 and w2 codes, w13 and w2 scales); blocks along x
+// stride over the record's 16-byte units with four loads of each record in flight per thread, as merge_fast_kernel does
+// over the whole grid. Each unit's bytes are the same function of the same inputs as there.
+constexpr int MROWS = 64;
+struct MRows { const uint8_t* hi[MROWS]; const uint8_t* lo[MROWS]; uint8_t* d[MROWS][4]; };
+__global__ void __launch_bounds__(THREADS) merge_rows_kernel(MRows r, Geo g) {
+  constexpr int U = 4;
+  const int j = blockIdx.y;
+  const uint4* hi = reinterpret_cast<const uint4*>(r.hi[j]);
+  const uint4* lo = reinterpret_cast<const uint4*>(r.lo[j]);
+  const long long c13 = g.c13b, codes = g.codesb, s13 = g.s13b;
+  const long long total16 = (codes + s13 + g.s2b) >> 4, code16 = codes >> 4, step = (long long)gridDim.x * THREADS;
+  uint8_t* const d13 = r.d[j][0];
+  uint8_t* const d2 = r.d[j][1];
+  uint8_t* const ds13 = r.d[j][2];
+  uint8_t* const ds2 = r.d[j][3];
+  const int six = g.sf6, n13 = g.n[0], n2 = g.n[1], kq13 = g.kq[0], kq2 = g.kq[1];
+  for (long long i0 = (long long)blockIdx.x * THREADS + threadIdx.x; i0 < total16; i0 += U * step) {
+    uint4 h[U], l[U];
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const long long i = i0 + u * step;
+      if (i < total16) l[u] = lo[i];
+      if (i < code16) h[u] = hi[i];
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const long long i = i0 + u * step, off = i * 16;
+      if (i < code16) {
+        const uint2 a = nib2(h[u].x, l[u].x), b = nib2(h[u].y, l[u].y), c = nib2(h[u].z, l[u].z), d = nib2(h[u].w, l[u].w);
+        uint4* o = reinterpret_cast<uint4*>(off < c13 ? d13 + 2 * off : d2 + 2 * (off - c13));
+        o[0] = make_uint4(a.x, a.y, b.x, b.y);
+        o[1] = make_uint4(c.x, c.y, d.x, d.y);
+      } else if (i < total16) {
+        const long long so = off - codes;
+        if (!six) {
+          *reinterpret_cast<uint4*>(so < s13 ? ds13 + so : ds2 + (so - s13)) = l[u];
+        } else {
+          const bool t = so >= s13;
+          const long long w = (t ? so - s13 : so) >> 2;
+          const int N = t ? n2 : n13, kq = (int)(w / N);
+          put16(t ? ds2 : ds13, 1, t ? kq2 : kq13, kq, (int)(w - (long long)kq * N), w, l[u]);
+        }
+      }
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------------- scatter maps
+// K31_RES_TICK_BATCH (1.10): a residency tick's map writes in one launch. Entry i of q (int32 x 4: table, layer,
+// expert, value; q may be pinned host memory, read in place) sets t.base[table][layer * t.pitch[table] + expert] =
+// value. The host sends at most one entry per table, layer and expert (residency._last), so no two threads write one
+// word and the result is each entry's value, as one indexed write per table gives it.
+constexpr int TABS = 4;
+struct Tabs { int* base[TABS]; long long pitch[TABS]; };
+__global__ void scatter_maps_kernel(const int4* __restrict__ q, int n, Tabs t) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    const int4 e = q[i];
+    int* const b = e.x == 0 ? t.base[0] : e.x == 1 ? t.base[1] : e.x == 2 ? t.base[2] : t.base[3];
+    const long long p = e.x == 0 ? t.pitch[0] : e.x == 1 ? t.pitch[1] : e.x == 2 ? t.pitch[2] : t.pitch[3];
+    b[(long long)e.y * p + e.z] = e.w;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------- extract
 // A native row -> its hi2 record: the top two bits of every nibble, and the scale bytes lowered by one (zero stays
 // zero), as hi2-k1 bytes or hi2-k2 units (the canonical encoder of recfmt.py: a row's base is its lowest byte, or for
@@ -965,6 +1032,53 @@ void merge_map(int64_t hi, int64_t hi_bytes, int64_t lo, int64_t lo_bytes, std::
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// K31_RES_TICK_BATCH: n records' rows (his / los: the records' device addresses; dsts: 4 row starts a record, w13 and w2
+// codes, w13 and w2 scales) in one launch of merge_rows_kernel, `blocks` blocks in all (at least one a record)
+void merge_rows(std::vector<int64_t> his, std::vector<int64_t> los, std::vector<int64_t> dsts, std::vector<int64_t> geo,
+                int64_t blocks) {
+  const int64_t n = (int64_t)his.size();
+  if (n <= 0) return;
+  TORCH_CHECK(n <= MROWS && (int64_t)los.size() == n && (int64_t)dsts.size() == 4 * n,
+              "merge_rows: at most 64 records, each with a hi2 record, a lo2 record and four row starts");
+  MRows r;
+  for (int64_t i = 0; i < n; i++) {
+    TORCH_CHECK(his[i] %% 16 == 0 && los[i] %% 16 == 0, "merge_rows: 16-byte aligned records");
+    r.hi[i] = reinterpret_cast<const uint8_t*>(his[i]);
+    r.lo[i] = reinterpret_cast<const uint8_t*>(los[i]);
+    for (int k = 0; k < 4; k++) {
+      TORCH_CHECK(dsts[4 * i + k] %% 16 == 0, "merge_rows: rows must be 16-byte aligned");
+      r.d[i][k] = reinterpret_cast<uint8_t*>(dsts[4 * i + k]);
+    }
+  }
+  for (int64_t i = n; i < MROWS; i++) {
+    r.hi[i] = r.hi[0]; r.lo[i] = r.lo[0];
+    for (int k = 0; k < 4; k++) r.d[i][k] = r.d[0][k];
+  }
+  const int64_t bx = std::max<int64_t>(1, (blocks + n - 1) / n);
+  merge_rows_kernel<<<dim3((unsigned)bx, (unsigned)n), THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(r, geo_of(geo));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// K31_RES_TICK_BATCH: n map entries (int32 x 4 at q, device-visible: a pinned slot read in place) into up to four int32
+// tables (bases, their row pitches in words) in one launch
+void scatter_maps(int64_t q, int64_t n, std::vector<int64_t> bases, std::vector<int64_t> pitches) {
+  if (n <= 0) return;
+  TORCH_CHECK(bases.size() >= 1 && bases.size() <= (size_t)TABS && pitches.size() == bases.size(),
+              "scatter_maps: one to four tables, each with its row pitch");
+  TORCH_CHECK(q %% 16 == 0, "scatter_maps: 16-byte aligned entries");
+  Tabs t;
+  for (int k = 0; k < TABS; k++) {
+    const size_t s = (size_t)k < bases.size() ? (size_t)k : 0;
+    t.base[k] = reinterpret_cast<int*>(bases[s]);
+    t.pitch[k] = pitches[s];
+  }
+  const int threads = 256;
+  const int64_t nb = std::min<int64_t>(64, (n + threads - 1) / threads);
+  scatter_maps_kernel<<<(unsigned)nb, threads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const int4*>(q), (int)n, t);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void extract(int64_t out, std::vector<int64_t> bases, std::vector<int64_t> geo, int64_t rec_bytes, int64_t blocks) {
   TORCH_CHECK(geo.size() == 12 && geo[4] == KQ13 && geo[5] == KQ2, "this build encodes scale units of other K groups");
   extract_kernel<<<(int)blocks, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
@@ -975,6 +1089,7 @@ void extract(int64_t out, std::vector<int64_t> bases, std::vector<int64_t> geo, 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage", &stage); m.def("stage_many", &stage_many); m.def("expand", &expand); m.def("merge", &merge); m.def("extract", &extract);
   m.def("merge_fast", &merge_fast); m.def("merge_map", &merge_map);
+  m.def("merge_rows", &merge_rows); m.def("scatter_maps", &scatter_maps);
 }
 """
 _MOD = []
@@ -1143,6 +1258,44 @@ def merge_map(hi_ptr: int, hi_bytes: int, lo_ptr: int, lo_bytes: int, his: list,
     b, p, six = rows(mod)
     _module().merge_map(hi_ptr, hi_bytes, lo_ptr, lo_bytes, list(his), list(los), list(dst_rows), b, p,
                         geo(layout, False, six), blocks)
+
+
+MROWS, TABS = 64, 4        # (merge_rows' records a launch, scatter_maps' tables: the kernels' constants)
+
+
+def merge_to(hi_ptr: int, lo_ptr: int, bases: list, six: bool, layout: dict, blocks: int = 32) -> None:
+    """merge's work into the row starting at `bases` (w13 and w2 codes, w13 and w2 scales: any rows of that geometry,
+    e.g. scratch), on the current stream; merge_fast_kernel with K31_MERGE_FAST, else merge_kernel (the same bytes)."""
+    m = _module()
+    (m.merge_fast if MERGE_FAST else m.merge)(hi_ptr, lo_ptr, list(bases), geo(layout, False, bool(six)), blocks)
+
+
+def merge_rows(recs: list, layout: dict, six: bool, blocks: int = 152) -> None:
+    """K31_RES_TICK_BATCH: up to MROWS records' rows in one launch, merge's bytes for each, on the current stream: recs
+    [(hi2 record address, lo2 record address, [the row's four starts])] (residency._merge_flush; rows of one scale
+    format, `six`)."""
+    if not recs:
+        return
+    _module().merge_rows([int(r[0]) for r in recs], [int(r[1]) for r in recs], [int(b) for r in recs for b in r[2]],
+                         geo(layout, False, bool(six)), int(blocks))
+
+
+def scatter_maps(q_ptr: int, n: int, tables: list) -> None:
+    """K31_RES_TICK_BATCH: n entries (int32 x 4: table index into `tables`, layer, expert, value) at q_ptr (device-visible:
+    a pinned slot's view) written into the int32 [layers, E] tables, one launch on the current stream."""
+    _module().scatter_maps(int(q_ptr), int(n), [t.data_ptr() for t in tables], [int(t.stride(0)) for t in tables])
+
+
+def row_tensors(mod) -> list:
+    """The module's four kernel tensors in rows(mod)'s order (w13 and w2 codes, then the scale tensors or banks)."""
+    c = coded(mod)
+    return [mod.w13_weight, mod.w2_weight] + ([mod.w13_weight_scale, mod.w2_weight_scale] if c is None else list(c))
+
+
+def row_view(t: torch.Tensor, row: int) -> torch.Tensor:
+    """Row `row` of a kernel tensor as its bytes in memory order (rows are dense blocks: rows(mod)'s pitch)."""
+    per = t[0].numel()
+    return torch.as_strided(t, (t.shape[0], per), (per, 1))[row].view(torch.uint8)
 
 
 def extract_hi2(mod, row: int, layout: dict, out: torch.Tensor, blocks: int = 152) -> None:

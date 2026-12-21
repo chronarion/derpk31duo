@@ -119,6 +119,15 @@ void bandhost_hint2(uint8_t* seg, uint64_t hint_seq, const int* slots, int n) {
 static int g_hint_form = 0;            // bandhost_trace's hints: 0 a list and its tag, 1 in the doorbell line
 void bandhost_hint_form(int form) { g_hint_form = form; }
 
+// K31_BAND_ROWS_EARLY (1.10 item M3), for the RTX's tests: bandhost_trace posts each call's rows lead_ns before the call
+// into its request slot and announces them (DOOR_ROWS: the tag, call i's index as the forward bits), then at the call's
+// time the work list alone, its pad0 the announcement's key (band_mailbox.h rows_key). Mode 2: other bytes under the
+// announcement, then the call's own rows with the work list and another key (the RTX must copy them again at the tag).
+// Mode 0: off (calls as before)
+static int g_rows_mode = 0;
+static long long g_rows_lead_ns = 0;
+void bandhost_rows_early(int mode, long long lead_ns) { g_rows_mode = mode; g_rows_lead_ns = lead_ns; }
+
 // Post a repack of landing buffer `landing` into store slot `slot` and wait for the acknowledgement.
 // Returns fits << 8 | scale base, or -1 after timeout_ns.
 long long bandhost_repack(uint8_t* seg, uint64_t rseq, int landing, int slot, long long timeout_ns) {
@@ -150,10 +159,29 @@ int bandhost_trace(uint8_t* seg, const uint8_t* calls, const uint8_t* rows, cons
       if (period_ns > 0) spin_until(due - hint_lead_ns);
       (g_hint_form ? bandhost_hint2 : bandhost_hint)(seg, hint_seq0 + i, hints + 17 * i + 1, hints[17 * i]);
     }
-    if (period_ns > 0) spin_until(due);
     const uint64_t tag = make_tag(seq0 + i, i % layers, T);
+    const int rsl = (int)(tag_seq(tag) % NSLOT);
+    uint8_t* const rq = seg + OFF_REQ + (uint64_t)rsl * REQ_BYTES;
+    const uint8_t* const rw = rows + (size_t)i * T * ROW_IN;
+    const uint64_t fwd = (uint64_t)(i & 0xFFFF);
+    if (g_rows_mode != 0) {          // (K31_BAND_ROWS_EARLY: the rows ahead, announced)
+      if (period_ns > 0) spin_until(due - g_rows_lead_ns);
+      if (g_rows_mode == 2) memset(rq + REQ_ROWS, 0x3C, (size_t)T * ROW_IN);
+      else memcpy(rq + REQ_ROWS, rw, (size_t)T * ROW_IN);
+      bandhost_set(seg, OFF_DOOR + DOOR_ROWS, (fwd << 48) | (tag & ROWS_TAG_MASK));
+    }
+    if (period_ns > 0) spin_until(due);
     const long long t0 = now_ns();
-    bandhost_send(seg, tag, calls + (size_t)CALL_BYTES * i, rows + (size_t)i * T * ROW_IN, T);
+    if (g_rows_mode != 0) {
+      uint8_t call[CALL_BYTES];
+      memcpy(call, calls + (size_t)CALL_BYTES * i, CALL_BYTES);
+      reinterpret_cast<int*>(call)[6] = rows_key(g_rows_mode == 2 ? fwd + 1 : fwd);
+      if (g_rows_mode == 2) memcpy(rq + REQ_ROWS, rw, (size_t)T * ROW_IN);
+      memcpy(rq + REQ_CALL, call, CALL_BYTES);
+      bandhost_set(seg, OFF_DOOR + DOOR_REQ + 8 * rsl, tag);
+    } else {
+      bandhost_send(seg, tag, calls + (size_t)CALL_BYTES * i, rw, T);
+    }
     const long long st = bandhost_wait(seg, tag, timeout_ns);
     const long long t1 = now_ns();
     uint8_t* res = seg + OFF_RES + (tag_seq(tag) % NSLOT) * RES_BYTES;

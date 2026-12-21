@@ -35,7 +35,7 @@ import sys
 
 import torch
 
-from . import dsaq, dsar, dsas, i8one
+from . import dsaq, dsar, dsas, hq, i8one
 
 ON = os.environ.get("K31_DSA_CHAIN", "0") == "1"
 PARTS = os.environ.get("K31_DSA_CHAIN_PARTS", "QXKRUV").upper()
@@ -710,6 +710,8 @@ def run(w, x, imeta, mslot, c: Chain, m, dm, q: int):
             from . import kdaheads                         # the kernel sends them; o_proj takes the peer's too
             idx = kdaheads.index(w)                        # (kdaheads.py)
             nd.value(layer.W_UV, g, h0, nh, ls.kda_rows(idx), ls.kda_send(idx, T))
+            if hq.EARLY_DSA:                               # (K31_HQ_EARLY_DSA: the layer's routing front may start, as
+                hq.mark(idx)                               #  kdaheads.forward marks after its send: on main)
             return None if getattr(ls, "send_only", False) else kdaheads.receive(ls, w, T, x.device)      # (tests)
         out = nd.value(layer.W_UV, g)
     else:
@@ -723,6 +725,9 @@ def run(w, x, imeta, mslot, c: Chain, m, dm, q: int):
             main.wait_event(ev_g)
             lut = _S["lut"] if _S["lut"] is not None else dsa_fused._STATE["lut"]
             out = dsa_fused.gate(out, g, lut) if lut is not None else out * g.sigmoid()
+    if hq.EARLY_DSA and getattr(w, "prefix", None):     # (K31_HQ_EARLY_DSA: the routing front may start beside o_proj,
+        from . import kdaheads                             #  as dsa_fused marks before its o_proj: on main)
+        hq.mark(kdaheads.index(w))
     y = w.o_proj(out)[0]
     del keep
     return y

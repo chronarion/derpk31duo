@@ -209,7 +209,8 @@ class _Front(ctypes.Structure):
         [("prior", ctypes.c_float * 8), ("prior_on", ctypes.c_int), ("ne", ctypes.c_int)] + \
         [("done", ctypes.c_void_p), ("seq_ctr", ctypes.c_void_p), ("done_tag", ctypes.c_ulonglong),
          ("acc", ctypes.c_void_p), ("acc_fx", ctypes.c_int), ("acc_bits", ctypes.c_int), ("acc_n", ctypes.c_int),
-         ("hint2", ctypes.c_int), ("stamps", ctypes.c_void_p), ("stamp_mask", ctypes.c_uint32), ("pad2", ctypes.c_uint32)]
+         ("hint2", ctypes.c_int), ("stamps", ctypes.c_void_p), ("stamp_mask", ctypes.c_uint32), ("pad2", ctypes.c_uint32),
+         ("early", ctypes.c_void_p)]
 
 
 _FLIB: dict = {}
@@ -246,7 +247,7 @@ def acc_ok(T: int, bias, strong: int) -> bool:
 def front_kernel(T: int, row_map, bank_map, strong: int, S: int, resmax: int, mm_idx, mm_w, logits, bias,
                  renorm: bool, scale: float, mine=None, stats=None, pend=None, psrc: bool = False, pad=None,
                  cap: int = None, allrows: bool = None, band: dict = None, done: tuple = None, acc: tuple = None,
-                 stamps: tuple = None):
+                 stamps: tuple = None, early: int = None):
     """One launch: vLLM's top-k on logits (float32 [T, 896]) and bias, the owner mask (mine: int8 [896] or None),
     unitk's plan and MegaMoE's mm_idx / mm_w rows 0 .. T - 1 (pad: bool [T] or None); with stats (int32 [4]) and pend
     (ids int32 [16, 16], weights float32 or int64 [16, 16], rows int32 [1]) the residency's pending rows (psrc: the
@@ -254,8 +255,10 @@ def front_kernel(T: int, row_map, bank_map, strong: int, S: int, resmax: int, mm
     served, stats (tensors or None), prior (8 c_floats) or None, ne. done (K31_BAND_SEND_AUX): (the word's address, the
     forward counter's, the tag): the word gets the call's sequence once the picks are out. acc (K31_HQ, logits None):
     the router's sums (int64 [8, 896]) and their layout (hq.py), which the kernel polls until they are complete. stamps
-    (with acc and done): the address of the call's row of the lockstep's phase stamps, its mask. Returns (weights, ids after
-    the mask, row ids, stage list)."""
+    (with acc and done): the address of the call's row of the lockstep's phase stamps, its mask. early (K31_FRONT_EARLY,
+    with done): the address of a word of its own that gets done's sequence as soon as the ids and weights are
+    out, before the rows and MegaMoE's index half (front_early). Returns (weights, ids after the mask, row ids, stage
+    list)."""
     dev = row_map.device
     allrows = STAGE_ALL if allrows is None else bool(allrows)
     rows = torch.empty((T, K), dtype=torch.int32, device=dev)
@@ -280,6 +283,10 @@ def front_kernel(T: int, row_map, bank_map, strong: int, S: int, resmax: int, mm
             a.prior, a.prior_on = band["prior"], 1
     if done is not None:
         a.done, a.seq_ctr, a.done_tag = done
+        if early is not None:
+            if int(early) == int(done[0]):
+                raise ValueError("noprep: the early word (K31_FRONT_EARLY) needs a word of its own, not done's")
+            a.early = int(early)
     if acc is not None:
         a.acc, (a.acc_fx, a.acc_bits, a.acc_n) = acc[0].data_ptr(), acc[1]
         if stamps is not None and done is not None:
@@ -514,7 +521,7 @@ def route(moe, h, logits, lam: float):
 
 
 def front(moe, logits, mine=None, psrc: bool = False, band: dict = None, done: tuple = None, acc: tuple = None,
-          stamps: tuple = None):
+          stamps: tuple = None, early: int = None):
     """K31_NOPREP_FRONT: route(), with the lockstep's owner mask (mine: this station's int8 [896] row of it, or None)
     and, for the replicated residency plan, the pending ids before it (psrc); band (K31_FRONT_HINT: front_kernel's):
     the band's plan and hint (hinted() is then true for the call); done (K31_BAND_SEND_AUX: front_kernel's): the word the
@@ -534,8 +541,9 @@ def front(moe, logits, mine=None, psrc: bool = False, band: dict = None, done: t
     w, ids, rows, stage = front_kernel(c["T"], st.row_map, st.bank_map, st.strong, st.slot_base, st.resmax, ti, tw,
                                        logits, bias, moe.moe_renormalize, moe.routed_scaling_factor, mine=mine,
                                        stats=st.stats if st.score is not None else None, pend=pend, psrc=psrc,
-                                       pad=c["pad"], cap=st.stage_cap, band=band, done=done, acc=acc, stamps=stamps)
-    c.update(plan=(rows, stage), index=True, front=True, hinted=band is not None, done=done)
+                                       pad=c["pad"], cap=st.stage_cap, band=band, done=done, acc=acc, stamps=stamps,
+                                       early=early)
+    c.update(plan=(rows, stage), index=True, front=True, hinted=band is not None, done=done, early=early)
     return w, ids
 
 
@@ -574,6 +582,11 @@ def hinted(idx: int, T: int) -> bool:
 def said(idx: int, T: int):
     """... and its done word (K31_BAND_SEND_AUX: front()'s done), or None."""
     return _CALL.get("done") if front_call(idx, T) else None
+
+
+def said_early(idx: int, T: int):
+    """... and the address of its early word (K31_FRONT_EARLY: front()'s early, with done's tag), or None."""
+    return _CALL.get("early") if front_call(idx, T) and _CALL.get("done") is not None else None
 
 
 def latent_down(moe, h):

@@ -13,6 +13,11 @@
 //                 token where this station owns that column) packed into the send slot, then the trailer and the doorbell
 //   vsx_unpack    path S's receive: the peer's block columns into the arrays, the peer's draft-token logits into the logits
 //   vsx_exch      both in one kernel (K31_LS_VSPLIT_FUSED=1; docs/between-lockstep.md 8): pack, ring, wait, unpack
+//   vsx_ring_chk / vsx_gather_chk / vsx_verdict_check   (2.0, B) the verdict word of a step whose head is not split
+//                 (and K31_VERIFY1=2's path G), with verify1.cu's 48-byte trailer: the payload's digest and the head
+//                 input checksum, checked by the receiver before the step's tokens are taken
+//   vsx_ring_chunks / vsx_gather_chunks   (2.0, B) path G's message between two stations, checked by chunks: each
+//                 chunk's digest in the message and compared where the receiver copies it, no sums across blocks
 //
 // Every launcher runs on the caller's current stream. Built by vsplit.py with torch's load_inline (/duo-src on the path).
 #include <cuda_runtime.h>
@@ -34,6 +39,17 @@ DEV uint64_t vsx_gtime() {
 DEV uint64_t vsx_ld_acq(const volatile void *p) {
   uint64_t v;
   asm volatile("ld.acquire.sys.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+// (2.0) relaxed system-scope loads: words of host memory read for their value alone, so several can be in flight
+DEV uint64_t vsx_ld_rlx(const volatile void *p) {
+  uint64_t v;
+  asm volatile("ld.relaxed.sys.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+DEV uint32_t vsx_ld_rlx32(const volatile void *p) {
+  uint32_t v;
+  asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
 DEV void vsx_st64(volatile void *p, uint64_t v) { asm volatile("st.relaxed.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory"); }
@@ -386,6 +402,500 @@ __global__ void k_vsx_exch(vsx_desc d, uint8_t *slot, const uint8_t *land, uint3
   }
 }
 
+// ======================================================================== 2.0 (B): the head's checked messages
+// Path G's message between two stations and the verdict word end in verify1.cu's 48-byte trailer (1.9.1's H6):
+//   +0 cks0, +8 cks1   the sender's head input checksum: k_cksum's two sums over the BF16 words of the rows its head
+//                      reads (0, 0: none)
+//   +16 dig0, +24 dig1 the payload's digest over its 32-bit words w_i (i from 0): sum w_i, sum (i + 1) w_i mod 2^64 (raw
+//                      bits), then the meta word added in: dig0 += meta, dig1 += (n + 1) meta (n = len / 4)
+//   +32 meta           len | tag << 32 | flags << 48 (VSX_TF_INVALID: the sender's lockstep gave up a receive in this
+//                      forward, its status [9] = the forward, as duok.cu's x_give_up writes it)
+//   +40 seq            the forward x 256 + tag, written last; the receiver polls it
+// The receiver digests the very units it copies out and compares; a failure is counted in the wire's status words as
+// verify1.cu counts its own: [7] head inputs, [8] payload or meta, [9] marked invalid by the sender, [12] / [13] the
+// first failure's seq (low 32 bits) and kind. A step whose head neither station splits (one logits row, or more than
+// the split's rows) sends the verdict word: a 16-byte payload {rows, 0, 0, 0} and the same trailer, so that a torn last
+// message of the step (the stations' head inputs differ) is counted before either station takes the step's tokens.
+constexpr uint32_t VSX_TR = 48;
+constexpr unsigned long long VSX_TF_INVALID = 1ull;
+enum { WS_HEAD = 7, WS_PAYLOAD = 8, WS_PEER = 9, WS_FIRST_SEQ = 12, WS_FIRST_KIND = 13 };
+enum { VSX_FAULT_FLIP = 1, VSX_FAULT_CKS = 2, VSX_FAULT_INVALID = 3 };   // (tests only: K31_VSX_FAULT, vsplit.py)
+
+// the digest's share of 16-byte unit u of a payload: words 4u .. 4u + 3, word j weighted j + 1
+DEV void vsx_dig_unit(uint4 v, uint64_t u, unsigned long long &d0, unsigned long long &d1) {
+  const unsigned long long w0 = v.x, w1 = v.y, w2 = v.z, w3 = v.w, s = w0 + w1 + w2 + w3;
+  d0 += s;
+  d1 += (4ull * u + 1ull) * s + w1 + 2ull * w2 + 3ull * w3;
+}
+
+// k_cksum's share (duok.cu, k_cksum_v's form) of 16-byte unit u of BF16 rows: words 8u .. 8u + 7, word i weighted i + 1
+DEV void vsx_cks_unit(uint4 v, uint64_t u, unsigned long long &a, unsigned long long &b) {
+  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+  unsigned long long s = 0ull, t = 0ull;
+#pragma unroll
+  for (int q = 0; q < 4; q++) {
+    const unsigned long long lo = w[q] & 0xFFFFu, hi = w[q] >> 16;
+    s += lo + hi;
+    t += (unsigned long long)(2 * q) * lo + (unsigned long long)(2 * q + 1) * hi;
+  }
+  a += s;
+  b += (8ull * u + 1ull) * s + t;
+}
+
+// the block's four sums into thread 0's (every thread of the block calls it once; blockDim.x a multiple of 32)
+DEV void vsx_block_sum4(unsigned long long v[4]) {
+  __shared__ unsigned long long part[4][32];
+#pragma unroll
+  for (int q = 0; q < 4; q++)
+    for (int o = 16; o; o >>= 1) v[q] += __shfl_xor_sync(0xffffffffu, v[q], o);
+  if ((threadIdx.x & 31) == 0)
+    for (int q = 0; q < 4; q++) part[q][threadIdx.x >> 5] = v[q];
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int nw = (int)(blockDim.x + 31) >> 5;
+    for (int q = 0; q < 4; q++) {
+      unsigned long long s = 0ull;
+      for (int i = 0; i < nw; i++) s += part[q][i];
+      v[q] = s;
+    }
+  }
+}
+
+// The sender of a checked message: path G's (verdict_rows < 0: the half logits the head wrote into the slot before this
+// kernel) or the verdict (verdict_rows >= 0: its 16 bytes written here). Every block adds the payload's digest and
+// this station's head input checksum (hin: hwords BF16 words, or null) into acc (device, 5 words, zero between
+// messages: the four sums, the blocks done); the last block to finish keeps this station's own checksum for its
+// receive (hcks), writes the trailer, rings (the plain doorbell when k is 0, vsx_ring_one's form; else a ring-mode
+// channel of k descriptors, k_vsx_ring_fast's) and zeroes acc again (the next message's launch follows on the stream).
+// fault (tests only) at the forward fault_fwd (-1: every one): 1 flips a payload word after the digest, 2 sends the
+// head checksum off by one, 3 sets the invalid flag.
+__global__ void __launch_bounds__(256) k_vsx_ring_chk(uint8_t *slot, uint32_t len, int verdict_rows, uint32_t tag,
+                                                      const int64_t *seq_ctr, uint8_t *bell, uint32_t k,
+                                                      volatile uint64_t *ringst, uint32_t src_off, uint64_t dst_off,
+                                                      uint64_t timeout_ns, unsigned *status, const uint16_t *hin,
+                                                      uint64_t hwords, unsigned long long *hcks,
+                                                      const unsigned *ls_status, unsigned long long *acc, int fault,
+                                                      long long fault_fwd) {
+  unsigned long long v[4] = {0ull, 0ull, 0ull, 0ull};
+  const uint64_t i0 = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x, step = (uint64_t)gridDim.x * blockDim.x;
+  if (verdict_rows < 0) {
+    const uint4 *p = (const uint4 *)slot;
+    for (uint64_t u = i0; u < len / 16; u += step) vsx_dig_unit(p[u], u, v[0], v[1]);
+  }
+  if (hin != nullptr) {
+    const uint4 *h = (const uint4 *)hin;
+    const uint64_t n8 = hwords / 8;
+    for (uint64_t u = i0; u < n8; u += step) vsx_cks_unit(h[u], u, v[2], v[3]);
+    if (blockIdx.x == 0 && threadIdx.x < hwords - 8 * n8) {      // (the last words, one a thread)
+      const uint64_t i = 8 * n8 + threadIdx.x;
+      const unsigned long long w = hin[i];
+      v[2] += w;
+      v[3] += (i + 1ull) * w;
+    }
+  }
+  vsx_block_sum4(v);
+  __shared__ int last;
+  if (threadIdx.x == 0) {
+    for (int q = 0; q < 4; q++) atomicAdd(acc + q, v[q]);
+    __threadfence();
+    last = atomicAdd(acc + 4, 1ull) == (unsigned long long)gridDim.x - 1ull;
+  }
+  __syncthreads();
+  if (!last || threadIdx.x != 0) return;
+  __threadfence();
+  unsigned long long d0 = atomicAdd(acc, 0ull), d1 = atomicAdd(acc + 1, 0ull);
+  const unsigned long long a = atomicAdd(acc + 2, 0ull), b = atomicAdd(acc + 3, 0ull);
+  for (int q = 0; q < 5; q++) acc[q] = 0ull;
+  if (verdict_rows >= 0) {                                         // the verdict's payload
+    const uint4 w = make_uint4((uint32_t)verdict_rows, 0u, 0u, 0u);
+    *(uint4 *)slot = w;
+    d0 = d1 = 0ull;
+    vsx_dig_unit(w, 0, d0, d1);
+  }
+  const uint64_t F = (uint64_t)(*(const volatile int64_t *)seq_ctr), seq = F * 256ull + tag;
+  const bool hit = fault != 0 && (fault_fwd < 0 || (long long)F == fault_fwd);
+  unsigned long long flags = 0ull;
+  if (ls_status != nullptr) {
+    const unsigned f = (unsigned)(F & 0x7fffffffull);
+    if (f != 0u && *(const volatile unsigned *)(ls_status + 9) == f) flags |= VSX_TF_INVALID;
+  }
+  if (hit && fault == VSX_FAULT_INVALID) flags |= VSX_TF_INVALID;
+  const unsigned long long meta = (unsigned long long)len | (unsigned long long)tag << 32 | flags << 48;
+  d0 += meta;
+  d1 += (unsigned long long)(len / 4u + 1u) * meta;
+  unsigned long long c0 = hin != nullptr ? a : 0ull, c1 = hin != nullptr ? b : 0ull;
+  if (hcks != nullptr) {                                           // (this station's own, for its receive's check)
+    hcks[0] = c0;
+    hcks[1] = c1;
+  }
+  if (hit && fault == VSX_FAULT_CKS) c0 += 1ull;
+  uint8_t *tr = slot + len;
+  vsx_st64(tr, c0);
+  vsx_st64(tr + 8, c1);
+  vsx_st64(tr + 16, d0);
+  vsx_st64(tr + 24, d1);
+  vsx_st64(tr + 32, meta);
+  if (hit && fault == VSX_FAULT_FLIP) ((volatile uint32_t *)slot)[0] ^= 0x00010000u;   // (after its digest)
+  vsx_st64(tr + 40, seq);
+  __threadfence_system();                         // the payload and the trailer before the descriptor and the ring
+  if (k == 0) {
+    duo_bell *bl = (duo_bell *)bell;
+    const uint64_t prev = vsx_ld_acq(&bl->seq);
+    vsx_bell_free(bl, prev, timeout_ns, status);
+    vsx_st32(&bl->len, len + VSX_TR);
+    vsx_st32(&bl->src_off, src_off);
+    vsx_st64(&bl->dst_off, dst_off);
+    __threadfence_system();
+    vsx_st64(&bl->seq, prev + 1);
+  } else {
+    const uint64_t prev = ringst[0];
+    uint64_t ack = ringst[1];
+    if (prev + 1 - ack > k) {                     // descriptor prev % k may be unread
+      ack = vsx_ld_acq(bell + 24);
+      if (prev + 1 - ack > k) {
+        atomicAdd(status + ST_WAITED, 1u);
+        const uint64_t t0 = vsx_gtime();
+        while (prev + 1 - (ack = vsx_ld_acq(bell + 24)) > k)
+          if (vsx_gtime() - t0 > timeout_ns) {
+            atomicAdd(status + ST_LOST, 1u);
+            break;
+          }
+      }
+      ringst[1] = ack;
+    }
+    uint8_t *dd = bell + 64 + (size_t)(prev % k) * 16;
+    vsx_st64(dd, (uint64_t)(len + VSX_TR) | (uint64_t)src_off << 32);
+    vsx_st64(dd + 8, dst_off);
+    __threadfence_system();
+    vsx_st64(bell, prev + 1);
+    ringst[0] = prev + 1;
+  }
+  atomicAdd(status + ST_SENT, 1u);
+}
+
+// one warp's thread 0: the checked message's seq at land + len + 40; ok (device int) 1 when it came, 0 after the timeout
+// (counted)
+__global__ void k_vsx_wait_tr(const uint8_t *land, uint32_t len, uint32_t tag, const int64_t *seq_ctr,
+                              uint64_t timeout_ns, unsigned *status, int *ok) {
+  if (threadIdx.x != 0) return;
+  const uint64_t seq = (uint64_t)(*(const volatile int64_t *)seq_ctr) * 256ull + tag;
+  const volatile uint64_t *ps = (const volatile uint64_t *)(land + len + 40);
+  const uint64_t t0 = vsx_gtime();
+  int got = 1;
+  while (vsx_ld_acq(ps) != seq)
+    if (vsx_gtime() - t0 > timeout_ns) {
+      got = 0;
+      atomicAdd(status + ST_TIMEOUT, 1u);
+      atomicExch(status + ST_EXP, (unsigned)seq);
+      atomicExch(status + ST_FOUND, (unsigned)vsx_ld_acq(ps));
+      break;
+    }
+  __threadfence_system();                         // the payload's and the trailer's reads after the seq's
+  *ok = got;
+  if (got) atomicAdd(status + ST_RECV, 1u);
+}
+
+// the checks of a received checked message (one thread): digest (d0, d1: the sums over the words as copied, before the
+// meta), meta, the head input checksum against this station's own (cks, or null: not compared), the invalid flag
+DEV void vsx_check(const uint8_t *land, uint32_t len, uint32_t tag, unsigned long long d0, unsigned long long d1,
+                   const unsigned long long *cks, unsigned *status, int extra_bad) {
+  const unsigned long long *tr = (const unsigned long long *)(land + len);
+  const unsigned long long c0 = __ldcg(tr), c1 = __ldcg(tr + 1), g0 = __ldcg(tr + 2), g1 = __ldcg(tr + 3),
+                           meta = __ldcg(tr + 4), seq = __ldcg(tr + 5);
+  d0 += meta;
+  d1 += (unsigned long long)(len / 4u + 1u) * meta;
+  int kind = 0;
+  if ((meta & 0xffffffffull) != len || (meta >> 32 & 0xffffull) != tag || g0 != d0 || g1 != d1 || extra_bad)
+    kind = WS_PAYLOAD;
+  else if (cks != nullptr && c0 != 0ull && (c0 != cks[0] || c1 != cks[1]))
+    kind = WS_HEAD;
+  else if (meta >> 48 & VSX_TF_INVALID)
+    kind = WS_PEER;
+  if (kind) {
+    atomicAdd(status + kind, 1u);
+    if (atomicCAS(status + WS_FIRST_SEQ, 0u, (unsigned)seq) == 0u) atomicExch(status + WS_FIRST_KIND, (unsigned)kind);
+  }
+}
+
+// path G's whole rows from the checked message (as k_vsx_assemble), every block digesting the peer's units as it copies
+// them; the last block to finish checks (acc: 3 device words, zero between messages, zeroed again here). After a
+// timeout (ok 0) nothing is copied or checked: the wait counted it
+__global__ void __launch_bounds__(256) k_vsx_assemble_chk(const uint4 *mine, const uint4 *peer, uint4 *out,
+                                                          uint32_t rows, uint32_t half16, uint32_t lo_is_first,
+                                                          const int *ok, uint32_t tag, const unsigned long long *cks,
+                                                          unsigned *status, unsigned long long *acc) {
+  if (!*(const volatile int *)ok) return;
+  const uint32_t row16 = 2 * half16;
+  const uint32_t mine_off = lo_is_first ? 0 : half16, peer_off = lo_is_first ? half16 : 0;
+  const uint32_t n = rows * half16;
+  unsigned long long v[4] = {0ull, 0ull, 0ull, 0ull};
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    const uint32_t r = i / half16, c = i - r * half16;
+    const uint4 x = __ldcg(peer + i);
+    out[(size_t)r * row16 + mine_off + c] = mine[i];
+    out[(size_t)r * row16 + peer_off + c] = x;
+    vsx_dig_unit(x, i, v[0], v[1]);
+  }
+  vsx_block_sum4(v);
+  __shared__ int last;
+  if (threadIdx.x == 0) {
+    atomicAdd(acc, v[0]);
+    atomicAdd(acc + 1, v[1]);
+    __threadfence();
+    last = atomicAdd(acc + 2, 1ull) == (unsigned long long)gridDim.x - 1ull;
+  }
+  __syncthreads();
+  if (!last || threadIdx.x != 0) return;
+  __threadfence();
+  const unsigned long long d0 = atomicAdd(acc, 0ull), d1 = atomicAdd(acc + 1, 0ull);
+  acc[0] = acc[1] = acc[2] = 0ull;
+  vsx_check((const uint8_t *)peer, n * 16, tag, d0, d1, cks, status, 0);
+}
+
+// the peer's verdict word (one thread): wait for it, then its checks and its rows against this step's
+__global__ void k_vsx_verdict_check(const uint8_t *land, uint32_t rows, uint32_t tag, const int64_t *seq_ctr,
+                                    uint64_t timeout_ns, const unsigned long long *cks, unsigned *status) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  const uint64_t seq = (uint64_t)(*(const volatile int64_t *)seq_ctr) * 256ull + tag;
+  const volatile uint64_t *ps = (const volatile uint64_t *)(land + 16 + 40);
+  const uint64_t t0 = vsx_gtime();
+  while (vsx_ld_acq(ps) != seq)
+    if (vsx_gtime() - t0 > timeout_ns) {
+      atomicAdd(status + ST_TIMEOUT, 1u);
+      atomicExch(status + ST_EXP, (unsigned)seq);
+      atomicExch(status + ST_FOUND, (unsigned)vsx_ld_acq(ps));
+      return;
+    }
+  __threadfence_system();
+  atomicAdd(status + ST_RECV, 1u);
+  const uint4 w = __ldcg((const uint4 *)land);
+  unsigned long long d0 = 0ull, d1 = 0ull;
+  vsx_dig_unit(w, 0, d0, d1);
+  vsx_check(land, 16, tag, d0, d1, cks, status, w.x != rows);
+}
+
+// ---------------------------------------------------------------- 2.0 (B), path G's checked message by chunks
+// The single digest above (k_vsx_ring_chk / k_vsx_assemble_chk, kept for the verdict word and K31_VERIFY1=2's g_post)
+// cost path G +11.1 us a step at T 5 in unit B192U2 (12-19 19:11; +6.4 median): on each side the blocks' sums met in
+// global atomics, a fence, a counter and a last block, and the sender's last block then read three words of host
+// memory one after another. Path G's message is now checked by chunks of VSX_CH 16-byte units (16 KiB):
+//   sender    every block digests whole chunks and stores each chunk's two sums in the message itself (no sums cross
+//             blocks); one more block reads the host's words meanwhile (the plain doorbell's last ring and the proxy's
+//             ack, the lockstep's give-up word); one counter across the blocks, and the last of them writes the tail
+//             and rings
+//   receiver  every block copies whole chunks out, digests them as it copies and compares each chunk's sums where it
+//             made them; one block checks the tail; a failure is counted once a message; no block waits for another
+// The message: payload (len bytes) | the payload's chunk digests (npc x 16 B) | the head input's checksums by chunk of
+// its rows (nhc x 16 B; none without a head) | meta, mcheck, 0, seq (32 B, seq last: the receiver polls it). A chunk's
+// digest is its share of the single digest (vsx_dig_unit's sums over its units, at their index in the payload) and a
+// head chunk's its share of the head input checksum (vsx_cks_unit's), so together they say what the single sums said,
+// and each says where. mcheck ties meta to the message's seq: a stale meta under a fresh seq does not pass.
+constexpr uint32_t VSX_CH = 1024;
+__host__ __device__ inline uint64_t vsx_nch(uint64_t units) { return (units + VSX_CH - 1) / VSX_CH; }
+__host__ __device__ inline uint64_t vsx_trc_bytes(uint64_t len, uint64_t hunits) {
+  return 16ull * (vsx_nch(len / 16) + vsx_nch(hunits)) + 32ull;
+}
+DEV unsigned long long vsx_mcheck(unsigned long long meta, unsigned long long seq) {
+  return (meta ^ 0x9E3779B97F4A7C15ull) * (seq | 1ull) + seq;
+}
+
+// a block's two sums into thread 0's; every thread of the block calls it (blockDim.x a multiple of 32, at most 1024),
+// as often as it likes (the shared words are free again when it returns)
+DEV void vsx_block_sum2(unsigned long long &a, unsigned long long &b) {
+  __shared__ unsigned long long part[2][32];
+  for (int o = 16; o; o >>= 1) {
+    a += __shfl_xor_sync(0xffffffffu, a, o);
+    b += __shfl_xor_sync(0xffffffffu, b, o);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    part[0][threadIdx.x >> 5] = a;
+    part[1][threadIdx.x >> 5] = b;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned long long s = 0ull, t = 0ull;
+    for (int i = 0; i < (int)(blockDim.x + 31) >> 5; i++) {
+      s += part[0][i];
+      t += part[1][i];
+    }
+    a = s;
+    b = t;
+  }
+  __syncthreads();
+}
+
+// a failed check, counted once a message (rflag, device: the seq of the last message counted; the first block to find
+// a failure of this seq counts it), the first failure's seq and kind kept as vsx_check keeps them
+DEV void vsx_count_once(unsigned *status, unsigned long long *rflag, unsigned long long seq, int kind) {
+  if (atomicExch(rflag, seq) == seq) return;
+  atomicAdd(status + kind, 1u);
+  if (atomicCAS(status + WS_FIRST_SEQ, 0u, (unsigned)seq) == 0u) atomicExch(status + WS_FIRST_KIND, (unsigned)kind);
+}
+
+// The sender. ctl (device, 4 words): [0] the blocks done (zero between messages), [1] the invalid flag, [2] the plain
+// doorbell's last ring, [3] 1 when the proxy had read that ring as this message began. Blocks 0 .. gridDim.x - 2
+// digest (the payload's chunks, then the head's: hin, hunits 16-byte units of BF16 rows, or null), block gridDim.x - 1
+// reads the host's words; the last block to finish writes the tail and rings: the plain doorbell when k is 0 (waiting
+// for the proxy only if it had not read the last ring), else a ring-mode channel of k descriptors as k_vsx_ring_chk.
+// hcks (device): this station's own head checksums by chunk, for its receive. fault (tests only) at the forward
+// fault_fwd (-1: every one): 1 flips a payload word after the digests, 2 sends the first head chunk's checksum off by
+// one, 3 sets the invalid flag.
+__global__ void __launch_bounds__(1024) k_vsx_ring_chunks(uint8_t *slot, uint32_t len, uint32_t tag,
+                                                          const int64_t *seq_ctr, uint8_t *bell, uint32_t k,
+                                                          volatile uint64_t *ringst, uint32_t src_off, uint64_t dst_off,
+                                                          uint64_t timeout_ns, unsigned *status, const uint4 *hin,
+                                                          uint32_t hunits, unsigned long long *hcks,
+                                                          const unsigned *ls_status, unsigned long long *ctl,
+                                                          int fault, long long fault_fwd) {
+  const uint32_t npc = (uint32_t)vsx_nch(len / 16), nhc = (uint32_t)vsx_nch(hunits), nbd = gridDim.x - 1;
+  unsigned long long *dg = (unsigned long long *)(slot + len);
+  const uint64_t F = (uint64_t)(*(const volatile int64_t *)seq_ctr);
+  if (blockIdx.x == nbd) {                       // the host's words, while the others digest
+    if (threadIdx.x == 0) {
+      unsigned long long fl = 0ull;
+      if (ls_status != nullptr) {
+        const unsigned f = (unsigned)(F & 0x7fffffffull);
+        if (f != 0u && vsx_ld_rlx32(ls_status + 9) == f) fl = VSX_TF_INVALID;
+      }
+      if (k == 0) {
+        duo_bell *bl = (duo_bell *)bell;
+        const uint64_t prev = vsx_ld_rlx(&bl->seq);
+        ctl[2] = prev;
+        ctl[3] = vsx_ld_acq(&bl->ack) == prev ? 1ull : 0ull;
+      }
+      ctl[1] = fl;
+    }
+  } else {
+    const uint32_t U = len / 16;
+    for (uint32_t it = blockIdx.x; it < npc + nhc; it += nbd) {
+      unsigned long long a = 0ull, b = 0ull;
+      if (it < npc) {
+        const uint4 *p = (const uint4 *)slot;
+        const uint32_t u1 = min(U, (it + 1) * VSX_CH);
+        for (uint32_t u = it * VSX_CH + threadIdx.x; u < u1; u += blockDim.x) vsx_dig_unit(p[u], u, a, b);
+      } else {
+        const uint32_t j = it - npc, u1 = min(hunits, (j + 1) * VSX_CH);
+        for (uint32_t u = j * VSX_CH + threadIdx.x; u < u1; u += blockDim.x) vsx_cks_unit(hin[u], u, a, b);
+      }
+      vsx_block_sum2(a, b);
+      if (threadIdx.x == 0) {
+        dg[2 * it] = a;
+        dg[2 * it + 1] = b;
+        if (it >= npc && hcks != nullptr) {
+          hcks[2 * (it - npc)] = a;
+          hcks[2 * (it - npc) + 1] = b;
+        }
+      }
+    }
+  }
+  __shared__ int last;
+  if (threadIdx.x == 0) {
+    __threadfence();
+    last = atomicAdd(ctl, 1ull) == (unsigned long long)gridDim.x - 1ull;
+  }
+  __syncthreads();
+  if (!last || threadIdx.x != 0) return;
+  __threadfence();
+  ctl[0] = 0ull;
+  const uint64_t seq = F * 256ull + tag;
+  const bool hit = fault != 0 && (fault_fwd < 0 || (long long)F == fault_fwd);
+  unsigned long long flags = *(volatile unsigned long long *)(ctl + 1);
+  if (hit && fault == VSX_FAULT_INVALID) flags |= VSX_TF_INVALID;
+  if (hit && fault == VSX_FAULT_CKS && nhc > 0) dg[2 * npc] = __ldcg(dg + 2 * npc) + 1ull;   // (the sent copy; hcks own)
+  if (hit && fault == VSX_FAULT_FLIP) ((volatile uint32_t *)slot)[0] ^= 0x00010000u;          // (after its digest)
+  const unsigned long long meta = (unsigned long long)len | (unsigned long long)tag << 32 | flags << 48;
+  uint8_t *tail = slot + len + 16ull * (npc + nhc);
+  vsx_st64(tail, meta);
+  vsx_st64(tail + 8, vsx_mcheck(meta, seq));
+  vsx_st64(tail + 16, 0ull);
+  vsx_st64(tail + 24, seq);
+  __threadfence_system();                         // the payload, the digests and the tail before the descriptor and ring
+  const uint32_t mlen = len + (uint32_t)vsx_trc_bytes(len, hunits);
+  if (k == 0) {
+    duo_bell *bl = (duo_bell *)bell;
+    const uint64_t prev = *(volatile unsigned long long *)(ctl + 2);
+    if (*(volatile unsigned long long *)(ctl + 3) == 0ull) vsx_bell_free(bl, prev, timeout_ns, status);
+    vsx_st32(&bl->len, mlen);
+    vsx_st32(&bl->src_off, src_off);
+    vsx_st64(&bl->dst_off, dst_off);
+    __threadfence_system();
+    vsx_st64(&bl->seq, prev + 1);
+  } else {
+    const uint64_t prev = ringst[0];
+    uint64_t ack = ringst[1];
+    if (prev + 1 - ack > k) {                     // descriptor prev % k may be unread
+      ack = vsx_ld_acq(bell + 24);
+      if (prev + 1 - ack > k) {
+        atomicAdd(status + ST_WAITED, 1u);
+        const uint64_t t0 = vsx_gtime();
+        while (prev + 1 - (ack = vsx_ld_acq(bell + 24)) > k)
+          if (vsx_gtime() - t0 > timeout_ns) {
+            atomicAdd(status + ST_LOST, 1u);
+            break;
+          }
+      }
+      ringst[1] = ack;
+    }
+    uint8_t *dd = bell + 64 + (size_t)(prev % k) * 16;
+    vsx_st64(dd, (uint64_t)mlen | (uint64_t)src_off << 32);
+    vsx_st64(dd + 8, dst_off);
+    __threadfence_system();
+    vsx_st64(bell, prev + 1);
+    ringst[0] = prev + 1;
+  }
+  atomicAdd(status + ST_SENT, 1u);
+}
+
+// The receiver's whole rows from a message by chunks, after k_vsx_wait found its seq (ok 1; after a timeout, ok 0,
+// nothing is copied or checked). Items: the payload's chunks (copied out as k_vsx_assemble copies, digested as copied,
+// compared with the peer's sums for that chunk), the head's chunks (this station's own checksums, hcks, against the
+// peer's; hcks null: not compared) and the tail (meta's len and tag, mcheck, the invalid flag). A failure: payload or
+// tail [8], head input [7], marked invalid [9], counted once a message (rflag).
+__global__ void __launch_bounds__(1024) k_vsx_assemble_chunks(const uint4 *mine, const uint8_t *land, uint4 *out,
+                                                              uint32_t rows, uint32_t half16, uint32_t lo_is_first,
+                                                              const int *ok, uint32_t tag, uint32_t hunits,
+                                                              const unsigned long long *hcks, const int64_t *seq_ctr,
+                                                              unsigned *status, unsigned long long *rflag) {
+  if (!*(const volatile int *)ok) return;
+  const uint4 *peer = (const uint4 *)land;
+  const uint32_t U = rows * half16, len = 16u * U, npc = (uint32_t)vsx_nch(U), nhc = (uint32_t)vsx_nch(hunits);
+  const unsigned long long *dg = (const unsigned long long *)(land + len);
+  const unsigned long long *tail = dg + 2ull * (npc + nhc);
+  const unsigned long long seq = (unsigned long long)(*(const volatile int64_t *)seq_ctr) * 256ull + tag;
+  const uint32_t row16 = 2 * half16, mine_off = lo_is_first ? 0 : half16, peer_off = lo_is_first ? half16 : 0;
+  for (uint32_t it = blockIdx.x; it <= npc + nhc; it += gridDim.x) {
+    int bad = 0;
+    if (it < npc) {
+      unsigned long long a = 0ull, b = 0ull, e0 = 0ull, e1 = 0ull;
+      if (threadIdx.x == 0) {                    // (the peer's sums for this chunk, loaded while the block copies)
+        e0 = __ldcg(dg + 2 * it);
+        e1 = __ldcg(dg + 2 * it + 1);
+      }
+      const uint32_t u1 = min(U, (it + 1) * VSX_CH);
+      for (uint32_t u = it * VSX_CH + threadIdx.x; u < u1; u += blockDim.x) {
+        const uint32_t r = u / half16, c = u - r * half16;
+        const uint4 x = __ldcg(peer + u);
+        out[(size_t)r * row16 + mine_off + c] = mine[u];
+        out[(size_t)r * row16 + peer_off + c] = x;
+        vsx_dig_unit(x, u, a, b);
+      }
+      vsx_block_sum2(a, b);
+      if (threadIdx.x == 0 && (e0 != a || e1 != b)) bad = WS_PAYLOAD;
+    } else if (threadIdx.x == 0 && it < npc + nhc) {
+      const uint32_t j = it - npc;
+      if (hcks != nullptr && (__ldcg(dg + 2 * it) != hcks[2 * j] || __ldcg(dg + 2 * it + 1) != hcks[2 * j + 1]))
+        bad = WS_HEAD;
+    } else if (threadIdx.x == 0) {
+      const unsigned long long meta = __ldcg(tail), mc = __ldcg(tail + 1);
+      if (mc != vsx_mcheck(meta, seq) || (meta & 0xffffffffffffull) != ((unsigned long long)len | (unsigned long long)tag << 32))
+        bad = WS_PAYLOAD;
+      else if (meta >> 48 & VSX_TF_INVALID)
+        bad = WS_PEER;
+    }
+    if (bad) vsx_count_once(status, rflag, seq, bad);
+  }
+}
+
 static cudaStream_t vsx_stream() { return c10::cuda::getCurrentCUDAStream(); }
 
 int64_t vsx_ring(int64_t slot, int64_t len, int64_t tag, int64_t seq_ctr, int64_t bell, int64_t src_off, int64_t dst_off,
@@ -541,6 +1051,99 @@ int64_t vsx_exch(torch::Tensor parts, int64_t rows, int64_t logits, int64_t logi
                                           (const int64_t *)seq_ctr, (duo_bell *)bell, (uint32_t)src_off,
                                           (uint64_t)dst_off, (uint64_t)timeout_ns, (unsigned *)status,
                                           (unsigned long long *)spans);
+  return (int64_t)cudaGetLastError();
+}
+
+// 2.0 (B): the checked messages' launchers. ring_chk: path G's message of len bytes in its slot (verdict_rows -1), or
+// the verdict word (len 16, verdict_rows >= 0); k: the channel's descriptors (0: the plain doorbell); hin / hwords: the
+// head's input rows (BF16, 16-byte aligned; 0: none); hcks: 2 device words for this station's own checksum; acc: 5
+// device words (zero). gather_chk: path G's wait and whole rows with the checks; cks: this station's checksum (hcks; 0:
+// not compared); acc: 3 device words (zero), not ring_chk's. verdict_check: the peer's verdict word.
+int64_t vsx_ring_chk(int64_t slot, int64_t len, int64_t verdict_rows, int64_t tag, int64_t seq_ctr, int64_t bell,
+                     int64_t k, int64_t ringst, int64_t src_off, int64_t dst_off, int64_t timeout_ns, int64_t status,
+                     int64_t hin, int64_t hwords, int64_t hcks, int64_t ls_status, int64_t acc, int64_t fault,
+                     int64_t fault_fwd) {
+  if (len <= 0 || len % 16 != 0 || k < 0 || (verdict_rows >= 0 && len != 16) || hwords < 0 || hin % 16 != 0 || !acc)
+    return -1;
+  const int64_t units = verdict_rows >= 0 ? 0 : len / 16, hunits = hin ? hwords / 8 : 0;
+  const int64_t want = ((units > hunits ? units : hunits) + 1023) / 1024;
+  const int nb = (int)(want < 1 ? 1 : (want > 132 ? 132 : want));
+  k_vsx_ring_chk<<<nb, 256, 0, vsx_stream()>>>((uint8_t *)slot, (uint32_t)len, (int)verdict_rows, (uint32_t)tag,
+                                               (const int64_t *)seq_ctr, (uint8_t *)bell, (uint32_t)k,
+                                               (volatile uint64_t *)ringst, (uint32_t)src_off, (uint64_t)dst_off,
+                                               (uint64_t)timeout_ns, (unsigned *)status, (const uint16_t *)hin,
+                                               (uint64_t)hwords, (unsigned long long *)hcks, (const unsigned *)ls_status,
+                                               (unsigned long long *)acc, (int)fault, (long long)fault_fwd);
+  return (int64_t)cudaGetLastError();
+}
+
+int64_t vsx_gather_chk(int64_t mine, int64_t land, int64_t out, int64_t rows, int64_t half_bytes, int64_t lo_is_first,
+                       int64_t tag, int64_t seq_ctr, int64_t timeout_ns, int64_t status, int64_t ok, int64_t cks,
+                       int64_t acc) {
+  if (half_bytes % 16 != 0 || rows <= 0 || !acc) return -1;
+  const uint32_t half16 = (uint32_t)(half_bytes / 16);
+  const int64_t want = (rows * half16 + 255) / 256;
+  const int nb = (int)(want < 1 ? 1 : (want > 264 ? 264 : want));
+  cudaStream_t st = vsx_stream();
+  k_vsx_wait_tr<<<1, 32, 0, st>>>((const uint8_t *)land, (uint32_t)(rows * half_bytes), (uint32_t)tag,
+                                  (const int64_t *)seq_ctr, (uint64_t)timeout_ns, (unsigned *)status, (int *)ok);
+  k_vsx_assemble_chk<<<nb, 256, 0, st>>>((const uint4 *)mine, (const uint4 *)land, (uint4 *)out, (uint32_t)rows, half16,
+                                         (uint32_t)lo_is_first, (const int *)ok, (uint32_t)tag,
+                                         (const unsigned long long *)cks, (unsigned *)status, (unsigned long long *)acc);
+  return (int64_t)cudaGetLastError();
+}
+
+int64_t vsx_verdict_check(int64_t land, int64_t rows, int64_t tag, int64_t seq_ctr, int64_t timeout_ns, int64_t cks,
+                          int64_t status) {
+  k_vsx_verdict_check<<<1, 32, 0, vsx_stream()>>>((const uint8_t *)land, (uint32_t)rows, (uint32_t)tag,
+                                                  (const int64_t *)seq_ctr, (uint64_t)timeout_ns,
+                                                  (const unsigned long long *)cks, (unsigned *)status);
+  return (int64_t)cudaGetLastError();
+}
+
+// (2.0, B) path G's message by chunks: the sender (one block a chunk of the payload or of the head's rows, up to 264,
+// and the block of the host's words). hwords: the head rows' BF16 words (a multiple of 8; 0 without a head); hcks:
+// this station's own checksums by chunk (2 words each, room for hcks_chunks chunks)
+int64_t vsx_ring_chunks(int64_t slot, int64_t len, int64_t tag, int64_t seq_ctr, int64_t bell, int64_t k, int64_t ringst,
+                        int64_t src_off, int64_t dst_off, int64_t timeout_ns, int64_t status, int64_t hin, int64_t hwords,
+                        int64_t hcks, int64_t hcks_chunks, int64_t ls_status, int64_t ctl, int64_t fault,
+                        int64_t fault_fwd) {
+  const uint64_t hunits = hin ? (uint64_t)hwords / 8 : 0;
+  if (len <= 0 || len % 16 != 0 || len > 0x7fffffff || k < 0 || hwords < 0 || hwords % 8 != 0 || hin % 16 != 0 || !ctl ||
+      (hunits && (!hcks || vsx_nch(hunits) > (uint64_t)hcks_chunks)))
+    return -1;
+  const uint64_t items = vsx_nch((uint64_t)len / 16) + vsx_nch(hunits);
+  const int nbd = (int)(items > 264 ? 264 : items);
+  k_vsx_ring_chunks<<<nbd + 1, 1024, 0, vsx_stream()>>>((uint8_t *)slot, (uint32_t)len, (uint32_t)tag,
+                                                        (const int64_t *)seq_ctr, (uint8_t *)bell, (uint32_t)k,
+                                                        (volatile uint64_t *)ringst, (uint32_t)src_off, (uint64_t)dst_off,
+                                                        (uint64_t)timeout_ns, (unsigned *)status, (const uint4 *)hin,
+                                                        (uint32_t)hunits, (unsigned long long *)hcks,
+                                                        (const unsigned *)ls_status, (unsigned long long *)ctl,
+                                                        (int)fault, (long long)fault_fwd);
+  return (int64_t)cudaGetLastError();
+}
+
+// ... and the receiver: one warp waits for the seq at the message's end (k_vsx_wait), then the whole rows and the
+// checks by chunk. hwords: the head rows' words as the sender's (its message's layout); hcks: this station's own
+// checksums by chunk (0: the head input not compared); rflag (device): the count-once word
+int64_t vsx_gather_chunks(int64_t mine, int64_t land, int64_t out, int64_t rows, int64_t half_bytes, int64_t lo_is_first,
+                          int64_t tag, int64_t seq_ctr, int64_t timeout_ns, int64_t status, int64_t ok, int64_t hcks,
+                          int64_t hwords, int64_t rflag) {
+  if (half_bytes % 16 != 0 || rows <= 0 || hwords < 0 || hwords % 8 != 0 || !rflag ||
+      (uint64_t)rows * (uint64_t)half_bytes > 0x7fffffffull)
+    return -1;
+  const uint64_t len = (uint64_t)rows * (uint64_t)half_bytes, hunits = (uint64_t)hwords / 8;
+  cudaStream_t st = vsx_stream();
+  k_vsx_wait<<<1, 32, 0, st>>>((const uint8_t *)land + len + vsx_trc_bytes(len, hunits) - 8, 0u, (uint32_t)tag,
+                               (const int64_t *)seq_ctr, (uint64_t)timeout_ns, (unsigned *)status, (int *)ok);
+  const uint64_t items = vsx_nch(len / 16) + vsx_nch(hunits) + 1;
+  const int nb = (int)(items > 264 ? 264 : items);
+  k_vsx_assemble_chunks<<<nb, 1024, 0, st>>>((const uint4 *)mine, (const uint8_t *)land, (uint4 *)out, (uint32_t)rows,
+                                             (uint32_t)(half_bytes / 16), (uint32_t)lo_is_first, (const int *)ok,
+                                             (uint32_t)tag, (uint32_t)hunits, (const unsigned long long *)hcks,
+                                             (const int64_t *)seq_ctr, (unsigned *)status,
+                                             (unsigned long long *)rflag);
   return (int64_t)cudaGetLastError();
 }
 
@@ -1158,6 +1761,12 @@ int64_t vsx_preload() {
   rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_sum32_n);
   rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_unpack_n);
   rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_exch_n);
+  rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_ring_chk);        // (2.0, B)
+  rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_wait_tr);
+  rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_assemble_chk);
+  rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_verdict_check);
+  rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_ring_chunks);     // (2.0, B: path G by chunks)
+  rc |= (int64_t)cudaFuncGetAttributes(&a, k_vsx_assemble_chunks);
   return rc;
 }
 
@@ -1183,4 +1792,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sum32_n", &vsx_sum32_n);
   m.def("unpack_n", &vsx_unpack_n);
   m.def("exch_n", &vsx_exch_n);
+  m.def("ring_chk", &vsx_ring_chk);                                // (2.0, B: the head's checked messages)
+  m.def("gather_chk", &vsx_gather_chk);
+  m.def("verdict_check", &vsx_verdict_check);
+  m.def("ring_chunks", &vsx_ring_chunks);                          // (2.0, B: path G's message by chunks)
+  m.def("gather_chunks", &vsx_gather_chunks);
 }

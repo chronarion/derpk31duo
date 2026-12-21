@@ -104,10 +104,16 @@ KDA_BIG = int(os.environ.get("K31_LS_KDA_BIG", "256") or 256)   # most rows of a
 # K31_LATE_BOUND_US is each station's own: it decides only what that station sends)
 LATE = os.environ.get("K31_LATE", "0") not in ("", "0")
 HS = 7168                              # the shared rows' width
-PCOLS = 24                             # phase stamps per (layer, call): [0] h ready, [1] finish start, [2] the RTX's
-                                       # answer known, [3] ring, [4..10] k_up_rows' stamps, [15] the sequence; with K31_HQ
+PCOLS = 32                             # phase stamps per (layer, call): [0] h ready, [1] finish start, [2] the RTX's
+                                       # answer known, [3] ring, [4..13] k_up_rows' stamps, [14] the band send's rows announced
+                                       # (K31_BAND_ROWS_EARLY), [15] the sequence; with K31_HQ
                                        # the merged kernel's [16] last router share, [17] latent rows out, [18] end, the
-                                       # routing front's [19] sums seen, [20] picks, [21] word, [22] hint out
+                                       # routing front's [19] sums seen, [20] picks, [21] word, [22] hint out, [23] the
+                                       # early word out (K31_FRONT_EARLY: the picks for the band's send); with
+                                       # K31_BAND_SEND_AUX the band send's (rtxband_fused.cu FrontWait) [24] word seen,
+                                       # [25] plan done, [26] latent rows seen, [27] joined, [28] stored and fenced, [29]
+                                       # tag out; the band finish by parts' [30] / [31]: the RTX's own times of the call
+                                       # (ns after it saw the tag: released | first worker << 32, sum stored | done << 32)
 MAXT3 = 6
 # K31_LS_LEAN_ROWS=8 (default 6): lean calls of up to 8 rows (two conversations of four rows, four of two). Beyond 6 rows
 # the receiver is k_up_rows itself, also where it is launched ahead, but for K31_LS_UP_WARM=3 and 4 (duo/upst.cu: they
@@ -127,23 +133,61 @@ DUMP_MAGIC = 0x4C53444D50
 # bytes before it. K31_LS_REQUIRE_ORDER=1 refuses to start when a queue pair does not say it places a write's data in order
 # as a whole message (ibv_query_qp_data_in_order, duolink.cc); without it (the default) the answer is logged, loudly if not
 REQUIRE_ORDER = os.environ.get("K31_LS_REQUIRE_ORDER", "0") == "1"
+# 2.0, tests only (the forced-fault units): K31_LS_TEAR=N[:SKIP] makes this station's proxy send the N-th message to the
+# peer's slot of the last MoE layer's first call (decode, the lean slot) without its first SKIP bytes (default 64): the
+# peer's landing keeps the previous forward's bytes there under a fresh trailer, a torn landing made on purpose, which
+# the head's checks of that step must count on both stations (vsplit.py, 2.0's B). Two stations only
+TEAR = os.environ.get("K31_LS_TEAR", "")
 
 
-def _order_check(lnk, qs, names) -> None:
-    """Log each queue pair's RDMA-write data placement (1.9.1); refuse with K31_LS_REQUIRE_ORDER=1 unless whole-message."""
+def _tear_spec(spec: str) -> tuple:
+    """K31_LS_TEAR's (n, skip)."""
+    n, _, skip = spec.partition(":")
+    if not n.isdigit() or int(n) < 1 or (skip and (not skip.isdigit() or int(skip) % 16 or int(skip) < 16)):
+        raise RuntimeError(f"K31_LS_TEAR={spec!r}: N[:SKIP], N >= 1 the message, SKIP a multiple of 16 bytes (tests only)")
+    return int(n), int(skip or 64)
+
+
+def _card_order(lnk, q) -> str:
+    """2.0 (G, information only): the card's own answer for queue pair q, read through DEVX (duolink.cc
+    duo_qp_card_order: the queue pair context's data_in_order bit and the device's qp_data_in_order capability), as
+    text."""
+    g = getattr(lnk.lk, "duo_qp_card_order", None)
+    if g is None:
+        return "not read (an older libduolink)"
+    qpc, cap = ctypes.c_int(-1), ctypes.c_int(-1)
+    buf = ctypes.create_string_buffer(512)
+    try:
+        g(q, ctypes.byref(qpc), ctypes.byref(cap), buf, 512)
+    except Exception as ex:                                # noqa: BLE001  (information only: never stops a start)
+        return f"not read ({type(ex).__name__}: {ex})"
+    how = buf.value.decode(errors="replace")
+    if qpc.value < 0:
+        return f"not read: {how}"
+    return (f"{'in order' if qpc.value else 'no guarantee'} (the queue pair's data_in_order {qpc.value}, the device's "
+            f"qp_data_in_order {cap.value if cap.value >= 0 else 'not read'}; {how})")
+
+
+def _order_check(lnk, qs, names, me: str = "", what: str = "the lockstep's queue pair", dev: str = "") -> None:
+    """Log each queue pair's RDMA-write data placement (1.9.1): libibverbs' answer, the one K31_LS_REQUIRE_ORDER=1 reads
+    (refused unless whole messages), and since 2.0 the card's own, read through DEVX (information only). Both describe
+    the peer's writes INTO this station's queue pair (ibv_query_qp_data_in_order(3)): names are the peers, me this
+    station."""
     f = getattr(lnk.lk, "duo_qp_in_order", None)
     for q, name in zip(qs, names):
         caps = int(f(q)) if f is not None else -2
-        what = {-2: "not read (an older libduolink)", -1: "not offered by this libibverbs"}.get(
+        note = "; before rdma-core 60 it answers 0 on any host but x86 without asking the card" if caps == 0 else ""
+        lib = {-2: "not read (an older libduolink)", -1: "not offered by this libibverbs"}.get(
             caps, ("whole messages" if caps & 1 else "128-byte aligned pieces only" if caps & 2 else "no guarantee")
-            + f" (caps {caps})")
+            + f" (caps {caps}{note})")
         whole = caps >= 0 and bool(caps & 1)
-        _LOG(f"K31_LS: RDMA writes to {name} placed in order: {what}" + (
-            "" if whole else "; the exchanges poll a write's last word and read the bytes before it: NOT ESTABLISHED on "
-            "this queue pair (K31_LS_REQUIRE_ORDER=1 refuses to start)"))
+        _LOG(f"K31_LS: RDMA writes from {name}{' into ' + me if me else ''} placed in order ({what}"
+             f"{', ' + dev if dev else ''}): libibverbs: {lib}; the card: {_card_order(lnk, q)}" + (
+                 "" if whole else "; the exchanges poll a write's last word and read the bytes before it: NOT ESTABLISHED "
+                 "by libibverbs on this queue pair (K31_LS_REQUIRE_ORDER=1 refuses to start)"))
         if REQUIRE_ORDER and not whole:
-            raise RuntimeError(f"K31_LS_REQUIRE_ORDER=1: the queue pair to {name} does not place RDMA writes in order as "
-                               f"whole messages ({what})")
+            raise RuntimeError(f"K31_LS_REQUIRE_ORDER=1: libibverbs does not say that {what} places {name}'s RDMA writes "
+                               f"in order as whole messages ({lib})")
 # K31_LS_STAMPS=1 (diagnostics): every (layer, call) slot's ring times (stamps_s [slot, chunk]) and first sights of the
 # peer's trailers (stamps_r [slot, chunk]; [slot, nch] the receive's end), GPU global timer ns
 STAMPS = os.environ.get("K31_LS_STAMPS", "0") == "1"
@@ -662,7 +706,8 @@ class LockStep:
             else:
                 self.q, self.rem = lnk.qp(self.d1, self.sock, self.mr)
             self.qs, self.rems = [self.q], [self.rem]
-            _order_check(lnk, self.qs, [_owner.rank_name(self.me if self.loop else 1 - self.me)])   # N = 2 as well (1.9.1)
+            _order_check(lnk, self.qs, [_owner.rank_name(self.me if self.loop else 1 - self.me)], self.role,   # (1.9.1)
+                         "the lockstep's queue pair", self.devname)
             P = duolink.ctypes.pointer(self.mr)
             land = self.rem.addr + self.region                             # the peer's landing region
             chans = [duolink.Chan(self.q, P, land, self.rem.rkey, self.bells_h + c * self.bell_stride, RING_ARG)
@@ -684,6 +729,8 @@ class LockStep:
                 self.d2 = lnk.dev(DEV2, GID2)
                 self.big_mr2 = lnk.reg_gpu(self.d2, self.big, 2 * self.big_region)
                 self.q2, rem2 = lnk.qp(self.d2, self.sock, self.big_mr2)
+                _order_check(lnk, [self.q2], [_owner.rank_name(1 - self.me)], self.role,     # (2.0: every queue pair)
+                             "the second cable's queue pair", DEV2)
                 big[(self.nch + 1) // 2:] = [(self.q2, duolink.ctypes.pointer(self.big_mr2), rem2)] * (self.nch // 2)
                 _LOG(f"K31_LS_DEV2: the second half of a prompt chunk's {self.nch} pieces over {DEV2}")
             chans += [duolink.Chan(q, pb, rem.addr + self.big_region, rem.rkey,
@@ -751,6 +798,8 @@ class LockStep:
                 chans += self.rows.chans()
             self.moved = _keep_off(core) if CORE_ONLY and core >= 0 else 0
             self.proxy = lnk.proxy(chans, core)
+            if TEAR and not self.loop:                     # (2.0, tests only: before the first message leaves)
+                self.tear(*_tear_spec(TEAR))
             if struct.unpack("<i", self._swap(struct.pack("<i", 1)))[0] != 1:
                 raise RuntimeError(f"K31_LS: the peer at {self.peer} is not ready")
         else:
@@ -803,7 +852,8 @@ class LockStep:
                     lnk.lk.duo_qp_connect(self.qs[p], self.socks[p], ctypes.byref(land_views[p]),
                                           ctypes.byref(self.rems[p])),
                     f"connect queue pair to peer {_owner.rank_name(self.peer_ranks[p])}"))
-                _order_check(lnk, self.qs, [_owner.rank_name(r) for r in self.peer_ranks])
+                _order_check(lnk, self.qs, [_owner.rank_name(r) for r in self.peer_ranks], self.role,
+                             "the lockstep's queue pair")
             self.q, self.rem = self.qs[0], self.rems[0]
             mr_ptrs = {key: ctypes.pointer(mr) for key, mr in self.mrs.items()}
             self._mr_ptrs = mr_ptrs
@@ -1721,6 +1771,22 @@ class LockStep:
         """The address of the peer's partial of (layer idx, call) as it landed (K31_LS_LEAN's slot: plain [T, 3584] BF16
         rows, or the flow layout when k_up_flow received it); it stays put until the next forward's message."""
         return self.arena + self.region + (self.j[idx] * CALLS + call) * self.per_layer
+
+    def tear(self, n: int, skip: int = 64) -> int:
+        """2.0, tests only (K31_LS_TEAR): the n-th message from now on to the peer's slot of the last MoE layer's
+        first call (its lean slot; a chunked call's first chunk) leaves without its first `skip` bytes (duolink.cc
+        duo_proxy_tear), so that slot lands torn in the peer: the previous forward's bytes under a fresh trailer. Two
+        stations only. Returns the slot's offset."""
+        if self.n_ranks != 2 or self.loop:
+            raise RuntimeError("K31_LS_TEAR: two stations only (tests)")
+        f = getattr(self.lnk.lk, "duo_proxy_tear", None)
+        if f is None:
+            raise RuntimeError("K31_LS_TEAR: libduolink.so lacks duo_proxy_tear (rebuild duo/build.sh)")
+        off = ((len(self.layers) - 1) * CALLS + 0) * self.per_layer
+        f(self.proxy, off, int(skip), int(n))
+        _LOG(f"K31_LS_TEAR (tests only): this station's message {n} from now to the peer's last-layer slot (offset {off}) "
+             f"leaves without its first {skip} bytes")
+        return off
 
     def late_slot(self, idx: int, call: int) -> int:
         """K31_LATE_SENDFUSE: the device address of (layer idx, call)'s late send slot, where the take writes the

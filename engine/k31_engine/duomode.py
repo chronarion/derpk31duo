@@ -143,7 +143,7 @@ class Duo:
         self.dead = None                       # (1.9.1, H7) why this engine cannot go on: every watch raises it
         self.drained = 0                       # (1.9.1, H7) failovers that drained the device before the reset
         self.last_t = 0.0
-        self.base0 = (0, 0, 0)                 # the status words' counts at the epoch's start
+        self.base0 = (0, 0, 0, 0)              # the status words' counts at the epoch's start (counts())
         # the status words [0]-[4] (receives that gave up, inputs and owner tables unlike, sends that gave up, sends that
         # waited) split by where they were counted: in the lockstep, or after this station left it (the receives in
         # flight then give up and read stale slots: expected, never a fault); duo.sh status shows the two apart
@@ -306,17 +306,24 @@ class Duo:
 
     # -------------------------------------------------------------------------------------------- the watch
     def counts(self) -> tuple:
+        """The status words the watch reads: receives that gave up [0], sends that gave up [3], inputs unlike [1], and
+        since 2.0 plan words unlike [2] (the owner table's checksum xor the residency plan's hash, in every message)."""
         st = self.ls.status
-        return int(st[0]), int(st[3]), int(st[1])
+        return int(st[0]), int(st[3]), int(st[1]), int(st[2])
 
     def broken(self):
-        """Why the lockstep cannot go on (None: it can): anything counted since the epoch began."""
+        """Why the lockstep cannot go on (None: it can): anything counted since the epoch began. 2.0: plan words that
+        differ too. Both stations change theirs at the same forward (lockstep.set_plan), so in the lockstep one never
+        differs on its own: every server log of the windows to 12-19 that counted one had also counted a receive that
+        gave up or inputs that differed, and those counted after leaving the lockstep (stale slots) are not read here."""
         c, b = self.counts(), self.base0
         if c[0] != b[0] or c[1] != b[1]:
             return "the other station's part of a step did not come in time"
         if c[2] != b[2]:
             s = int(self.ls.status[7]) & 0xFFFFFFFF
             return f"the stations' inputs differed (first in step {s >> 8}, layer tag {s & 255})"
+        if c[3] != b[3]:
+            return f"the stations' plan words differed ({c[3] - b[3]} messages: their owner tables or residency plans)"
         f = self.vs.wire.failure() if self.vs is not None else None
         return f"the sampling head's exchange failed ({f})" if f is not None else None
 

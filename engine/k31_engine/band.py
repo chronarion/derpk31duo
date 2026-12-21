@@ -376,9 +376,13 @@ def joint_buffers(dev) -> dict:
 
 
 class _FrontWait(ctypes.Structure):
-    """rtxband_fused.cu FrontWait: the routing front's word (K31_BAND_SEND_AUX)."""
+    """rtxband_fused.cu FrontWait: the routing front's word (K31_BAND_SEND_AUX); stamps / stamp_mask: the call's phase
+    row (lockstep.py PCOLS) and its mask, where the send stamps its points ([24] - [29]; None: no stamps). A library
+    without rtxband_fused_front_wait_bytes reads the first 32 bytes only."""
     _fields_ = [("word", ctypes.c_void_p), ("seq_ctr", ctypes.c_void_p), ("tag", ctypes.c_ulonglong),
-                ("xword", ctypes.c_void_p)]
+                ("xword", ctypes.c_void_p), ("stamps", ctypes.c_void_p), ("stamp_mask", ctypes.c_ulonglong),
+                ("rword", ctypes.c_void_p),      # K31_FRONT_EARLY: word is the front's early word, rword its own (null: off)
+                ("rflags", ctypes.c_ulonglong)]  # bit 0, K31_BAND_ROWS_EARLY: the rows into their slot and announced at once
 
 
 class _SendMean(ctypes.Structure):
@@ -432,6 +436,11 @@ class Fused:
         self.has_front = hasattr(self.lib, "rtxband_fused_qsend_f")    # K31_BAND_SEND_AUX's send
         if self.has_front:
             self.lib.rtxband_fused_qsend_f.argtypes = [ctypes.POINTER(_Fused), ctypes.c_void_p, ctypes.c_void_p]
+            if hasattr(self.lib, "rtxband_fused_front_wait_bytes") and \
+                    self.lib.rtxband_fused_front_wait_bytes() != ctypes.sizeof(_FrontWait):
+                raise RuntimeError(f"K31_BAND_SEND_AUX: {lib} reads a FrontWait of "
+                                   f"{self.lib.rtxband_fused_front_wait_bytes()} bytes, band.py has "
+                                   f"{ctypes.sizeof(_FrontWait)} (rebuild it: ./build.sh)")
         # K31_FIN_WORD (docs/tail.md): that send leaves its completion in the words behind the state block and can make the
         # cut picks' mean sum; the finish by rows can take the word in place of a launch edge (finish's send_word)
         self.has_send_word = hasattr(self.lib, "rtxband_fused_send_word") and self.lib.rtxband_fused_send_word() == 24 \

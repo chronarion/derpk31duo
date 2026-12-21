@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from . import h2dk, shelf, storeio
+from . import h2dk, restrace, shelf, storeio
 
 RING = 4
 MAX_FLIGHT = int(os.environ.get("K31_PROMOTE_FLIGHT", "16"))      # promotions in flight over all layers
@@ -232,6 +232,20 @@ SUB_LAND = max(0, int(os.environ.get("K31_RES_PROMPT_SUB_LAND", "0") or 0)) if P
 _FP_MUL = None
 
 
+# K31_RES_SCORE_AGE=2 (1.10's tick item (d); 1, the default: as before): a decode decision at tick S reads the scores
+# after forward S - 2 instead of S - 1. That snapshot is in host memory long before the tick (the host runs about a step
+# and a half ahead of the GPU at a decision tick), so the decision waits for nothing; it reads routing one forward older.
+# A session constant both stations must share: it is in the plan's hash (owner.Plan, age), so stations configured apart
+# part at the first decision. The snapshot is always forward S - 2's: the tick waits for that copy if it is not done
+# (never an older or newer one by what happens to be ready). Prompt decisions keep theirs (forward S - 1, or with
+# K31_RES_PROMPT_NOW their own forward's). Other decisions than with 1, alike on both stations.
+SCORE_AGE = int(os.environ.get("K31_RES_SCORE_AGE", "1") or 1)
+if SCORE_AGE not in (1, 2):
+    raise RuntimeError(f"K31_RES_SCORE_AGE={SCORE_AGE}: 1 (the forward before) or 2 (the one before that)")
+if SCORE_AGE > 1 and DET is not None and RING < SCORE_AGE + 2:
+    raise RuntimeError("K31_RES_SCORE_AGE: the score ring is too short")
+
+
 def price_table(path: str, idx) -> np.ndarray:
     """K31_RES_PROMPT_PRICE's table for the layers idx (int64, in their order); raises on a missing layer or a value
     outside 1 .. 2^19 - 1."""
@@ -249,18 +263,22 @@ def price_table(path: str, idx) -> np.ndarray:
     return np.array(out, dtype=np.int64)
 
 
-def det_source(S: int, P: int, rows_now: int, rows_prev: int, now: bool = None, rows: int = None) -> tuple:
+def det_source(S: int, P: int, rows_now: int, rows_prev: int, now: bool = None, rows: int = None,
+               age: int = None) -> tuple:
     """K31_RES_DET's decision at tick S, the tick after forward S: (whether it decides, whether it is a prompt decision with
     the prompt budget, the forward whose scores it reads). rows_now / rows_prev: the prompt rows of forward S and of the
     forward before it (both stations count them alike); rows: K31_RES_PROMPT_ROWS (0: no prompt decisions). Without
     K31_RES_PROMPT_NOW a tick decides every P ticks and after a prompt forward, from forward S - 1's scores; with it, the
-    tick of a prompt forward decides from forward S's own, and the next tick no longer counts as a prompt tick."""
+    tick of a prompt forward decides from forward S's own, and the next tick no longer counts as a prompt tick. age:
+    K31_RES_SCORE_AGE, the decode decisions' (S - age: 1, or 2 for the forward before that; prompt decisions keep theirs)."""
     now = PROMPT_NOW if now is None else bool(now)
     rows = (PROMPT_PLAN[0] if RES_PROMPT else 0) if rows is None else int(rows)
+    age = SCORE_AGE if age is None else int(age)
     if now and rows > 0 and S > 0 and rows_now >= rows:
         return True, True, S
     big = (not now) and rows > 0 and S > 0 and rows_prev >= rows
-    return S > 0 and (S % P == 0 or big), big, S - 1
+    a = 1 if big else age
+    return S >= a and S > 0 and (S % P == 0 or big), big, S - a
 
 
 def _fingerprint(a) -> int:
@@ -338,7 +356,13 @@ def _install_join(res) -> None:
     def replay(self, _orig=orig):
         ev = res.tick_ev
         if ev is not None and not _NOJOIN[0]:
+            if restrace.ON:                              # (K31_RES_TRACE: main's arrival at the join, the host's time)
+                S = getattr(res, "tick_ev_S", -1)
+                restrace.join_host(S)
+                restrace.stamp(torch.cuda.current_stream(), S, "a")
             torch.cuda.current_stream().wait_event(ev)
+            if restrace.ON:                              # (and its continuation once the tick's GPU work is done)
+                restrace.stamp(torch.cuda.current_stream(), getattr(res, "tick_ev_S", -1), "c")
             res.tick_ev = None
         return _orig(self)
     replay._k31_join = True
@@ -353,11 +377,83 @@ def _pprof():
 
 
 _LAND_LAPS = ("land/bank", "land/promo", "land/band", "land/wb")   # _tick_det's land lap by job kind (log line)
-# K31_RES_BAND_INDEX=1 (off by default: 1.9's search): K31_RES_DET's tick lands an acknowledged band entry through
-# band_key, with no search of the waiting and posted entries and no posting pass per entry (one pass after the tick's
-# landings), and the residency line splits its land lap by job kind. The same entries land at the same ticks; only the
-# host's work changes (round 19 item 9; docs/residency-plan.md; tests/test_tick_band_cpu.py)
-BAND_INDEX = os.environ.get("K31_RES_BAND_INDEX", "0") == "1"
+# K31_RES_SCORE_WAIT=late (1.10's tick item (a0); "early", the default, is 1.9.1's order): a decode decision tick waits
+# for the score copy it decides from (the snapshot after the forward before) right before Plan.step, after its
+# landings and the swaps that waited for a row, instead of at the tick's start. That early wait was written for prompt
+# decisions (their reads finish meanwhile and land at once); with K31_RES_PROMPT_NOW=1 (the duo's profile) prompt
+# decisions take their own forward's scores instead (the "now" lap), so it ran on decode decisions only, where the host
+# spent its lead waiting for the GPU and then did the tick's landings after the GPU was done. The decisions, the plan
+# and the landing order are the same either way; the soft landings' readiness (reads done, acknowledgements in) is
+# looked at a few ms earlier. The wait then shows in the residency line's "scores" section instead of "land". Prompt
+# decisions (K31_RES_PROMPT_NOW=0) keep the early wait.
+SCORE_WAIT_LATE = os.environ.get("K31_RES_SCORE_WAIT", "early") == "late"
+if os.environ.get("K31_RES_SCORE_WAIT", "early") not in ("early", "late"):
+    raise RuntimeError(f"K31_RES_SCORE_WAIT={os.environ.get('K31_RES_SCORE_WAIT')}: early (1.9.1's) or late")
+# K31_LAND_DEC=N (1.10's tick item (a); 0, the default: off): a decode decision tick lands at most N promotions, and the
+# period's other P - 1 ticks at most K31_LAND_MAX + ceil((K31_LAND_MAX - N) / (P - 1)), so a period of P ticks lands as
+# many as K31_LAND_MAX alone lets it (with K31_LAND_MAX=0 the other ticks have no cap). K31_LAND_DEC_BAND=M (0: off):
+# such a tick also lands at most M band entries, the longest overdue first; the rest land at the next ticks. Session
+# constants both stations take alike (the plan does not see them); they move landings to later ticks, so other bits than
+# without them, alike on both stations.
+LAND_DEC = max(0, int(os.environ.get("K31_LAND_DEC", "0") or 0))
+LAND_DEC_BAND = max(0, int(os.environ.get("K31_LAND_DEC_BAND", "0") or 0))
+# K31_RES_TICK_BATCH=1 (1.10's tick item (b); off by default): K31_RES_DET's tick lands the same jobs in the same order
+# and writes the same values, with less work on the host: its promotions' merges are one launch (stager2.merge_rows:
+# merge_fast_kernel's bytes, a grid row a record) after the landing loop instead of a launch each, without the stream
+# wait on each reader's done event (a reader's future completes only after that event has completed: _job_body
+# synchronizes it, so the wait ordered nothing); its row, band, bank and wing map writes are one launch
+# (stager2.scatter_maps, from one pinned slot read in place: K31_H2D_KERNEL=1), each map's entries resolved to the tick's
+# last value first as before; band entries land through band_key (K31_RES_BAND_INDEX, which it turns on unless set).
+# At start-up both kernels are checked against the reference forms on scratch rows and tables (refused if they differ).
+TICK_BATCH = os.environ.get("K31_RES_TICK_BATCH", "0") == "1"
+# K31_RES_TICK_CHECK=N (a qualification start's switch, with K31_RES_TICK_BATCH; 0: off): every N-th tick with a batched
+# merge also merges its first record with merge_fast into scratch rows and compares the bytes on the GPU, compares the
+# tick's map entries with the values written, and on decision ticks recomputes the plan hash in Python; the residency
+# line counts what differed (it reads the GPU counters there: a synchronization every log interval)
+TICK_CHECK = max(0, int(os.environ.get("K31_RES_TICK_CHECK", "0") or 0))
+# K31_RES_BAND_INDEX=1 (off by default: 1.9's search; on with K31_RES_TICK_BATCH=1 unless set): K31_RES_DET's tick lands
+# an acknowledged band entry through band_key, with no search of the waiting and posted entries and no posting pass per
+# entry (one pass after the tick's landings), and the residency line splits its land lap by job kind. The same entries
+# land at the same ticks; only the host's work changes (round 19 item 9; docs/residency-plan.md;
+# tests/test_tick_band_cpu.py)
+BAND_INDEX = os.environ.get("K31_RES_BAND_INDEX", "1" if TICK_BATCH else "0") == "1"
+# K31_RES_SPLIT=1 (the split-phase planner, deferred form; off by default; needs K31_RES_PLAN and K31_RES_DET with
+# P >= 2): a decode decision tick S no longer waits for forward S - 1's scores. It freezes the decision's inputs (the
+# score ring's slot and event, the tokens credited since the last decision, the accepted count seen: what today's tick
+# reads; its counters are cleared at S as today) and finishes the tick, so forward S + 1 goes out without the wait. The
+# decision is made and committed, on both stations whatever the timing, at the residency's next work after tick S:
+# tick S + 1's start, before its landings, or the first prompt sub-tick of forward S + 1 (K31_RES_PROMPT_SUB) when that
+# forward reads a prompt. Nothing has changed this station's residency since tick S ended, so the commit is today's
+# decision on today's state: it waits for that copy, runs Plan.step for S on the frozen inputs, queues this station's
+# decided swaps and starts them (largest gains first by the decision's scores), then makes the tick's other decisions
+# from the same scores and tokens (_decide_rest): the score-fed band entries (K31_BAND_FEED: 0.25 from the duo's policy
+# files), which land at S + D as today. The same plan steps from the same inputs and the band decides from the same
+# state: the same decisions, hashes and landing ticks. A decode tick with bank refills to decide stays inline (bank
+# refills by the scores, K31_BANK_PROMOTE: in the duo only after a station served alone; or refills queued after band
+# entries or a mode switch): a refill's victim must be a slot no started promotion reads, and the hand-off tick's own
+# starts take those references before a commit would choose, where the inline tick chooses first. One forward later, on
+# both stations alike: the plan
+# word (written at tick S + 1, so forward S + 2's exchanges carry it instead of S + 1's), the band feed's victims leaving
+# the band map (forward S + 1 still reads the band as tick S left it), and the decision's reads and band entries
+# starting (they have a forward less before their landing tick). Prompt decisions stay inline.
+# K31_RES_SPLIT_HELPER=1 (with it; off by default): the wait and the step run on a helper thread from the hand-off on
+# (the CUDA event wait without the GIL), and the commit joins it instead (a join that waits is counted with its time);
+# the commit is the same code. Between the hand-off and the join the plan is the helper's alone: the log line waits for
+# the join, the prompt sub-ticks commit before they read it, and a mode switch or a restart drops the decision first.
+# K31_RES_SPLIT_CHECK=N (with it; 0: off): every N-th split decision is also stepped at the commit on a copy of the plan
+# taken at the hand-off, with the inputs the decision used; the residency line counts the hashes, decided swaps and plan
+# ticks that differ
+SPLIT = os.environ.get("K31_RES_SPLIT", "0") == "1"
+if os.environ.get("K31_RES_SPLIT", "0") not in ("0", "1"):
+    raise RuntimeError(f"K31_RES_SPLIT={os.environ.get('K31_RES_SPLIT')}: 0 (the decision at its tick) or 1 (at the next)")
+SPLIT_HELPER = os.environ.get("K31_RES_SPLIT_HELPER", "0") == "1"
+if os.environ.get("K31_RES_SPLIT_HELPER", "0") not in ("0", "1") or (SPLIT_HELPER and not SPLIT):
+    raise RuntimeError(f"K31_RES_SPLIT_HELPER={os.environ.get('K31_RES_SPLIT_HELPER')}: 0 or 1, and 1 only with "
+                       f"K31_RES_SPLIT=1")
+SPLIT_CHECK = max(0, int(os.environ.get("K31_RES_SPLIT_CHECK", "0") or 0))
+if SPLIT and (not PLAN or DET is None or DET[0] < 2):
+    raise RuntimeError("K31_RES_SPLIT=1 needs K31_RES_PLAN=1 and K31_RES_DET=P,D with P >= 2 (the commit at the tick after "
+                       "a decision comes before the next one)")
 
 
 class Residency:
@@ -602,6 +698,9 @@ class Residency:
                         hot += [(f, int(e) * (R if x == "hi2" else RL), R if x == "hi2" else RL)
                                 for e in (getattr(st, "bank", None) or [])]
             storeio.check(self.store, hot, cold, workers)
+        self._mq, self.batch, self.batch_maps, self.land_hash = None, False, None, 0
+        if TICK_BATCH:                                     # (K31_RES_TICK_BATCH: checked at the start of serving)
+            self._tick_batch_init()
 
     # ------------------------------------------------------------------------------------------- reader threads
     def _job(self, j, e, buf, slot=-1, row=-1, free=None):
@@ -759,6 +858,15 @@ class Residency:
 
     def start_serving(self) -> None:
         """vLLM's start-up is over: forget what its dummy steps routed and credited, and start ticking."""
+        self.split_discard()                                     # (K31_RES_SPLIT: a decision of the dummy steps' ticks)
+        if restrace.ON:                                          # K31_RES_TRACE: the rings and the dump thread
+            from . import hook
+            ls = hook._LS[0]
+            restrace.init(self.dev, "A" if ls is not None and ls.me == 0 else "B",
+                          os.environ.get("K31_LS_DUMP_DIR", "/kl"))
+        if (getattr(self, "batch", False) or getattr(self, "batch_maps", None) is not None) and \
+                not getattr(self, "batch_checked", False):
+            self._tick_batch_check()                             # (K31_RES_TICK_BATCH: refused if its kernels differ)
         if not HOLD_STARTUP:
             self.hold = False
             return
@@ -827,6 +935,11 @@ class Residency:
     def _lap(self, name, t):
         now = time.perf_counter()
         self.sect[name] = self.sect.get(name, 0.0) + now - t
+        if getattr(self, "lap_dec", False):                      # (a decision tick's sections, apart: the log line)
+            sd = self.__dict__.setdefault("sect_dec", {})
+            sd[name] = sd.get(name, 0.0) + now - t
+        if restrace.ON:                                  # (K31_RES_TRACE: the section's end on the host's clock)
+            restrace.lap(name)
         return now
 
     def _tick(self):
@@ -1161,7 +1274,8 @@ class Residency:
                                f"pending swaps (K31_RES_PLAN_FLIGHT): give the station at least as many")
         price = price_table(PRICE_FILE, self.idx) if PRICE_FILE else None
         self.plan = _ow.Plan(owners, start, self.P, self.cw, P=DET[0], D=DET[1], max_pending=PLAN_FLIGHT,
-                             prompt=PROMPT_PLAN if RES_PROMPT else None, now=PROMPT_NOW, price=price)
+                             prompt=PROMPT_PLAN if RES_PROMPT else None, now=PROMPT_NOW, price=price,
+                             age=SCORE_AGE)
         if price is not None:
             late = [k for k, i in enumerate(self.idx) if int(i) >= 48]
             share = 100 * price[late].sum() / price.sum()
@@ -1187,6 +1301,181 @@ class Residency:
         the lockstep owns the word)."""
         if self.plan_set is not None:
             self.plan_set(self.plan.last_hash)
+
+    def _split_handoff(self, S: int, prev: int, src: int, big: bool, last: bool) -> None:
+        """K31_RES_SPLIT: the decode decision of tick S frozen with what today's tick reads for it: the score ring's slot
+        of forward src (its event), the tokens credited since the last decision, the accepted count seen. The engine
+        thread clears its own counters here as the inline decision does. The decision is made and committed at S + 1
+        (_split_commit); with K31_RES_SPLIT_HELPER it is made on the helper from here on. The tick's other decisions
+        from these scores (the band feed: _decide_rest) wait for the commit with it; _tick_det hands off no decision
+        with bank refills to decide."""
+        if self.det_ring_step[prev] != src or self.ring_ev[prev] is None:
+            raise RuntimeError(f"K31_RES_PLAN: no scores for the decision at tick {S}")
+        if TICK_CHECK:                                               # (K31_RES_TICK_CHECK: armed on the plan before
+            self._check_hash()                                       #  it leaves the engine thread)
+        acc = bool(self.accepted)
+        snap = (self.det_tok, getattr(self, "eager_tokens", 0) if acc else 0, getattr(self, "acc_seen", 0) if acc else 0)
+        self.det_tok = 0
+        if acc:
+            self.eager_tokens = 0
+        shadow = None
+        if SPLIT_CHECK:
+            self.n_split_dec = getattr(self, "n_split_dec", 0) + 1
+            if self.n_split_dec % SPLIT_CHECK == 0:
+                import copy
+                shadow = copy.deepcopy(self.plan)
+        args = (self.plan, S, prev, big, last, snap, acc)
+        if not SPLIT_HELPER:                                         # (deferred: made at the commit, here)
+            self.split_out = (S, args, shadow, last)
+            return
+        if getattr(self, "split_pool", None) is None:                # (the helper: the engine's device current on it)
+            dev = self.dev
+            self.split_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="k31-split",
+                                                 initializer=lambda: torch.cuda.set_device(dev))
+        self.split_out = (S, self.split_pool.submit(self._split_decide, *args), shadow, last)
+
+    def _split_decide(self, plan, S: int, prev: int, big: bool, last: bool, snap: tuple, acc: bool) -> dict:
+        """K31_RES_SPLIT: the inline decision's reads and plan step from the frozen inputs, at the commit or on the helper
+        (the plan object passed in, so a mode switch's new plan is never touched)."""
+        det_tok, eager, acc_seen = snap
+        w0 = time.time_ns()
+        self.ring_ev[prev].synchronize()                             # (the copy after forward S - 1; no GIL held)
+        w1 = time.time_ns()
+        sc, cnt, accv = self.ring[prev]
+        scores = sc.numpy().copy()
+        stats = cnt.numpy().copy()
+        ntok, a = det_tok, None
+        if acc:
+            a = int(accv[0])
+            ntok = a - acc_seen + eager
+        if plan.t != S:
+            raise RuntimeError(f"K31_RES_SPLIT: the plan is at tick {plan.t}, the decision at {S}")
+        out = plan.step(ntok, scores, big=big, last=last)
+        return {"S": S, "scores": scores, "stats": stats, "ntok": ntok, "acc": a, "out": out, "hash": plan.last_hash,
+                "hash_ns": getattr(plan, "hash_ns", None), "w": (w0, w1), "done": time.time_ns()}
+
+    def _split_commit(self, S: int, jobs: list, bjobs: list, bupd: list, band_upd: list, word: bool = True):
+        """K31_RES_SPLIT, at the residency's first work after tick S - 1 (tick S's start, before its landings, or a
+        prompt sub-tick of forward S before its own): the decision frozen at S - 1, made here (deferred: the wait for its
+        scores and the plan step on the engine thread) or joined (K31_RES_SPLIT_HELPER; a join that waits is counted with
+        its time), and committed as the inline decision would have been at S - 1, on the state tick S - 1 ended with
+        (nothing has changed it since): the counters, this station's decided swaps queued and started (into `jobs`,
+        largest gains first by the decision's scores, landing ticks as at S - 1), then _decide_rest from the same scores
+        and tokens (the band feed's entries landing at S - 1 + D, their map entries into `bupd` / `band_upd`; bank
+        refills, into `bjobs` with their landing tick S - 1 + D, only if one came here: _tick_det hands off no decision
+        with refills to decide). The plan word (the hash step S - 1 returned) is written
+        here, between forwards; a sub-tick's commit (word=False) leaves it to tick S (split_word). Returns the decision's
+        scores."""
+        S0, job, shadow, last = self.split_out
+        self.split_out = None
+        if S0 != S - 1:
+            raise RuntimeError(f"K31_RES_SPLIT: the decision of tick {S0} committed at tick {S}")
+        st = self.__dict__.setdefault("split_stats", [0, 0, 0.0, 0, 0, 0.0, 0.0])   # decisions, that waited, the wait's ms,
+        helper = not isinstance(job, tuple)                          # checked, differing, the step's ms, ready to commit ms
+        waited = (not job.done()) if helper else False
+        if restrace.ON:                                              # (K31_RES_TRACE: the wait for the scores or the join,
+            restrace.lap("w0")                                       #  as this tick's wait)
+        b0 = time.perf_counter()
+        if helper:
+            res = job.result()                                       # (a failed decision fails the step here)
+        else:
+            res = self._split_decide(*job)
+            waited = res["w"][1] - res["w"][0] > 50_000              # (the scores not in yet: over 50 us)
+        b1 = time.perf_counter()
+        if restrace.ON:
+            restrace.lap("w1")
+        st[0] += 1
+        if waited:
+            st[1] += 1
+            st[2] += ((b1 - b0) * 1e3) if helper else (res["w"][1] - res["w"][0]) / 1e6
+        st[5] += (res["done"] - res["w"][1]) / 1e6
+        if helper and not waited:                                    # (the helper's result waited for the commit)
+            st[6] += max(0.0, (time.time_ns() - res["done"]) / 1e6)
+        if res["acc"] is not None:
+            self.acc_seen = res["acc"]
+            self.n_acc += res["ntok"]
+        self.last_scores, self.last_stats = res["scores"], res["stats"]
+        self.plan_wait += [(j, e, v, land) for (u, j, e, v, land) in res["out"]["decided"] if u == self.me]
+        if shadow is not None:                                       # (K31_RES_SPLIT_CHECK: the same step inline)
+            o2 = shadow.step(res["ntok"], res["scores"], big=False, last=last)
+            st[3] += 1
+            if shadow.last_hash != res["hash"] or o2["decided"] != res["out"]["decided"] or shadow.t != self.plan.t:
+                st[4] += 1
+        if not word:                                                 # (a prompt sub-tick's: mid-forward, so the word
+            self.split_word = res["hash"]                            #  waits for tick S, between forwards)
+        elif self.plan_set is not None:
+            self.plan_set(res["hash"])
+        if restrace.ON and res["hash_ns"]:
+            restrace.put("hash0", res["hash_ns"][0])
+            restrace.put("hash1", res["hash_ns"][1])
+        if PLAN_TRACE:
+            self.plan_trace.append(f"{S0}/{res['ntok']}/{_fingerprint(res['scores']):08x}/{res['hash'] & 0xFFFFFFFF:08x}")
+        self._plan_start_waiting(jobs, S0, res["scores"])            # (the inline decision's start, at S0)
+        nb = len(bjobs)
+        self._decide_rest(S0, res["scores"], res["ntok"], bupd, band_upd, bjobs)
+        bjobs[nb:] = [(j, e, slot, S0 + DET[1]) for j, e, slot in bjobs[nb:]]   # (refills land as at S0)
+        return res["scores"]
+
+    def _decide_rest(self, S: int, scores, ntok: int, bupd: list, band_upd: list, bjobs: list) -> None:
+        """A K31_RES_DET decision's work after the plan's (its swaps), at the decision tick S or (K31_RES_SPLIT) at its
+        commit, from the decision's scores and credited tokens: bank refills by the scores (K31_BANK_PROMOTE; none with
+        K31_BANK_OWN unless the station served alone), the refills that give the victims of acknowledged band entries
+        their entrants' bank slots, then the score-fed band entries (K31_BAND_FEED), which land at S + D. Without scores
+        (no plan, no snapshot) only the refills of acknowledged entries."""
+        D = DET[1]
+        if scores is not None and self.PB > 0 and self.G:
+            self.bcredit = np.minimum(self.bcredit + self.PB * ntok * self.cw,
+                                      np.maximum(1.0, self.PB * ntok * self.cw) + 1.0)
+            for _ in range(min(4, int(self.bcredit.max()))):
+                n0 = len(bjobs)
+                self._bank_swaps(scores, bupd, bjobs)
+                if len(bjobs) == n0:
+                    break
+        if self.feed_bjobs:                                          # victims of applied band entries
+            room = 3 * self._caps()[1] - len(self.bank_flight) - len(bjobs)
+            self.n_feed_drop += max(0, len(self.feed_bjobs) - max(room, 0))
+            for j, e, slot in self.feed_bjobs[:max(room, 0)]:
+                if self.bank_busy[j, slot] or self.bank_ref[j, slot] > 0 or self.resident[j, e] or \
+                        self.banded[j, e]:
+                    continue
+                old = int(self.bank_owner[j, slot])
+                if old >= 0:
+                    bupd.append((j, old, -1))
+                    self.bank_slot[j, old] = -1
+                self.bank_owner[j, slot] = -1
+                self.bank_busy[j, slot] = True
+                self.bank_coming[j, e] = True
+                bjobs.append((j, e, slot))
+                self.n_feed_refill += 1
+            self.feed_bjobs = []
+        if scores is not None and BAND_FEED > 0 and self.band_cmd is not None:
+            self.fcredit = np.minimum(self.fcredit + BAND_FEED * ntok * self.cw,
+                                      np.maximum(1.0, BAND_FEED * ntok * self.cw) + 1.0)
+            nb0 = len(self.band_wait)
+            for _ in range(min(2, int(self.fcredit.max()))):
+                n0 = len(self.band_wait)
+                self._band_feed(scores, band_upd, bupd)
+                if len(self.band_wait) == n0:
+                    break
+            for w in self.band_wait[nb0:]:
+                self.det_apply[(2, int(w[1]), int(w[2]))] = S + D
+            if restrace.ON:                                          # (K31_RES_TRACE: the band feed's end)
+                restrace.lap("feed")
+
+    def split_discard(self) -> None:
+        """K31_RES_SPLIT: a decision still with the helper is waited for and dropped (a mode switch or a restart replaces
+        the plan; nothing of it is committed), and a sub-tick's commit's word not yet written is dropped with the plan
+        it belonged to."""
+        self.split_word = None
+        if getattr(self, "split_out", None) is not None:
+            job = self.split_out[1]
+            self.split_out = None
+            self.n_split_drop = getattr(self, "n_split_drop", 0) + 1
+            if not isinstance(job, tuple):                           # (the helper's: waited for, then dropped)
+                try:
+                    job.result()
+                except Exception as ex:                              # noqa: BLE001 (dropped with the decision)
+                    _LOG(f"K31_RES_SPLIT: a dropped decision had failed: {ex!r}")
 
     def _plan_start_waiting(self, jobs: list, S: int, scores=None) -> None:
         """This station's planned swaps whose victim holds its row now: the victim leaves (for the realization's
@@ -1317,7 +1606,9 @@ class Residency:
         queued so far. Before the layer's plan (as served): this forward's later layers wait for them. K31_RES_PROMPT_BESIDE
         (prompt_path calls it at the end of the layer's expert step): the forward's stream does not wait here; each layer
         whose rows or maps changed waits before its own plan (join_layer). Their buffers return to the pool and the plan's
-        waiting swaps start. No decision, no plan step: the plan stays alike. Returns the number landed."""
+        waiting swaps start. No decision of its own, no plan step: the plan stays alike (K31_RES_SPLIT: a decode decision
+        of the tick before this forward is first committed, with its plan step from that tick's frozen inputs, as at tick
+        S's start; its word waits for tick S). Returns the number landed."""
         if not self.sub_layer(layer, first_layer):
             return 0
         main = torch.cuda.current_stream(self.dev)
@@ -1345,6 +1636,10 @@ class Residency:
             g0 = _pprof().stamp(gs)
         upd, merged, bupd, band_upd, wb_issue = [], [], [], [], []
         landed = capped = 0
+        jobs, bjobs = [], []
+        committed = getattr(self, "split_out", None) is not None     # K31_RES_SPLIT: the decode decision of tick S - 1,
+        if committed:                                                # committed on the state that tick ended with,
+            self._split_commit(S, jobs, bjobs, bupd, band_upd, word=False)   # before this forward's landings change it
         ready = [k for k in self._due(S) if k[0] == 1 and self._read_done(k, None)]   # (promotions whose reads are done;
         if SUB_LAND and len(ready) > SUB_LAND:                       # the rest at the tick)
             # K31_RES_PROMPT_SUB_LAND: the longest overdue first; among the rest the layers this forward reads next
@@ -1370,7 +1665,6 @@ class Residency:
                 self.free.append(buf)
         if prof:
             g1 = _pprof().stamp(gs)
-        jobs = []
         self._plan_start_waiting(jobs, S - 1 if PROMPT_SAME else S)  # (K31_RES_PROMPT_SAME: may land in this forward)
         upd, bupd, band_upd = _last(upd), _last(bupd), _last(band_upd)
         touched = {t[0] for t in upd} | {t[0] for t in bupd} | {t[0] for t in band_upd} | {t[0] for t in wb_issue}
@@ -1420,7 +1714,13 @@ class Residency:
             self.flight[(j, row)] = (e_in, self.pool.submit(self._job, j, e_in, buf, bslot, row, free), buf, bslot, v_out)
             self.det_apply[(1, j, row)] = job[4] if len(job) > 4 else S + DET[1]
             started[(j, row)] = S
-        if landed or jobs:
+        if bjobs:                                                    # (K31_RES_SPLIT: the commit's bank refills, after
+            ev_b = torch.cuda.Event()                                #  their victims' unmaps above, landing as at S - 1)
+            ev_b.record(gs)
+            for j, e, slot, land in bjobs:
+                self.bank_flight[(j, slot)] = (e, self.pool.submit(self._bank_job, j, e, slot, ev_b))
+                self.det_apply[(0, j, slot)] = land
+        if landed or jobs or bjobs or committed:
             self.ver = getattr(self, "ver", 0) + 1                   # (celane's order stash: the host's state changed)
         self.n_sub += 1
         self.n_sub_land += landed
@@ -1434,13 +1734,17 @@ class Residency:
         P, D = DET
         S = self.det_step
         self.det_step += 1
+        if restrace.ON:                                              # (K31_RES_TRACE: the tick's row, its entry)
+            restrace.begin(S)
+        n_deferred = 0
         self.sub_ev = None                                           # (K31_RES_PROMPT_SUB: the next forward's own chain)
         self.sub_evs = []
         if getattr(self, "land_ev", None):                           # (K31_RES_PROMPT_BESIDE: this tick's tick_ev, after
             self.land_ev.clear()                                     # all of their work, is joined by the next forward)
         self.ver = getattr(self, "ver", 0) + 1                       # (celane's order stash)
         if not hasattr(self, "sect"):
-            self.sect, self.sect_log = ({"land": 0.0} if BAND_INDEX else {}), {}   # (BAND_INDEX: "land" first, its sub-laps after)
+            self.sect, self.sect_log = {"land": 0.0}, {}             # ("land" first, its sub-laps by job kind after)
+        self.lap_dec = False
         t = time.perf_counter()
         # K31_RES_PROMPT: this forward's prompt rows (counted alike on both stations); the decision at this tick reads the
         # previous forward's scores, so it is a prompt decision when that forward read a prompt chunk (K31_RES_PROMPT_NOW:
@@ -1458,22 +1762,47 @@ class Residency:
         self.fwd_last_prev = last_now
         main = torch.cuda.current_stream(self.dev)
         snapped = dec and src == S
+        ddec = dec and not snapped and not big                       # (a decode decision: K31_LAND_DEC, K31_RES_SCORE_WAIT)
+        self.lap_dec = bool(dec)                                     # (_lap: a decision tick's sections, apart)
+        waited = False                                               # (K31_RES_TRACE: w0 / w1 stamped once a tick)
         if snapped:                                                  # K31_RES_PROMPT_NOW: this forward's own scores,
             self._score_copy(main, S % RING)                         # snapshot after its last kernel; the host waits
             self.det_ring_step[S % RING] = S                         # for the GPU to finish it (the reads started at
-            self.ring_ev[S % RING].synchronize()                     # the last decision are then done too)
+            if restrace.ON:                                          # the last decision are then done too)
+                restrace.lap("w0")
+            self.ring_ev[S % RING].synchronize()
+            if restrace.ON:
+                restrace.lap("w1")
+            waited = True
             t = self._lap("now", t)
-        elif RES_PROMPT and dec:
-            prev = (S - 1) % RING                                    # (wait for the scores first: the reads started at
-            if self.det_ring_step[prev] == S - 1 and self.ring_ev[prev] is not None:   # the last decision are then done
-                self.ring_ev[prev].synchronize()                     # and land now, for the forward after this one)
+        elif RES_PROMPT and dec and not (ddec and (SCORE_WAIT_LATE or (SPLIT and PLAN))):   # (K31_RES_SPLIT: never here)
+            prev = src % RING                                        # (wait for the scores first: the reads started at
+            if self.det_ring_step[prev] == src and self.ring_ev[prev] is not None:     # the last decision are then done
+                if restrace.ON:                                      # and land now, for the forward after this one;
+                    restrace.lap("w0")                               # K31_RES_SCORE_WAIT=late: decode decisions wait
+                self.ring_ev[prev].synchronize()                     # in the scores section below instead)
+                if restrace.ON:
+                    restrace.lap("w1")
+                waited = True
         gs = main
         if RES_STREAM:
             if self.rstream is None:
                 self.rstream = torch.cuda.Stream(self.dev)
             gs = self.rstream
             gs.wait_stream(main)
+            if restrace.ON:                                          # (K31_RES_TRACE: where the tick's GPU work begins)
+                restrace.stamp(gs, S, "r0")
         upd, merged, bupd, band_upd, wb_issue = [], [], [], [], []
+        jobs, bjobs = [], []
+        if getattr(self, "split_out", None) is not None:             # K31_RES_SPLIT: the decision frozen at S - 1, made
+            self._split_commit(S, jobs, bjobs, bupd, band_upd)       # (or joined) and committed on the state tick S - 1
+            t = self._lap("commit", t)                               # ended with, before this tick's landings
+        elif getattr(self, "split_word", None) is not None:          # (a prompt sub-tick of forward S committed it: its
+            if self.plan_set is not None:                            #  word here, between forwards)
+                self.plan_set(self.split_word)
+            self.split_word = None
+        self._mq = [] if getattr(self, "batch", False) else None     # (K31_RES_TICK_BATCH: the merges, after the loop)
+        lkeys = []                                                   # (the landing hash: what landed, in order)
         if self.band_wait or self.ring_copy:                         # posting order decides nothing here
             self._band_post_ready()
         if self.band_cmd is not None and self.band_pending:
@@ -1481,16 +1810,23 @@ class Residency:
                 self.det_acks[seq] = status
         due = self._due(S)
         landed = [0, 0, 0, 0]
+        pcap, bcap = self._land_caps(ddec)                           # (K31_LAND_MAX; K31_LAND_DEC's caps by phase)
+        if restrace.ON:                                              # (K31_RES_TRACE: the landing loop's start)
+            restrace.lap("l0")
         band = self._band_state() if DET_SOFT and any(k[0] == 2 for k in due) else None
         for k in due:
             if DET_SOFT and k[0] in (0, 1, 2):
-                why = 0 if not self._read_done(k, band) else 1 if k[0] == 1 and 0 < LAND_MAX <= landed[1] else -1
+                why = 0 if not self._read_done(k, band) else \
+                    1 if (k[0] == 1 and 0 < pcap <= landed[1]) or (k[0] == 2 and 0 < bcap <= landed[2]) else -1
                 if why >= 0:
-                    if k[0] == 1:                                    # (the log line: put off unread / by LAND_MAX)
+                    if k[0] == 1:                                    # (the log line: put off unread / by the caps)
                         nd = self.__dict__.setdefault("n_defer", [0, 0])
                         nd[why] += 1
+                    elif k[0] == 2 and why == 1:                     # (K31_LAND_DEC_BAND)
+                        self.n_defer_band = getattr(self, "n_defer_band", 0) + 1
                     self.plan_late.setdefault(k, self.det_apply[k])   # K31_RES_DET_SOFT: lands after its read (or ack)
                     self.det_apply[k] = S + 1
+                    n_deferred += 1
                     continue
             del self.det_apply[k]
             if k in self.plan_late:
@@ -1498,7 +1834,8 @@ class Residency:
                 self.n_late[i] += 1
                 self.ticks_late[i] += S - self.plan_late.pop(k)
             landed[k[0]] += 1
-            tk = time.perf_counter() if BAND_INDEX else 0.0
+            lkeys.append(k)
+            tk = time.perf_counter()
             if k[0] == 0:
                 self._det_land_bank(k[1], k[2], bupd)
             elif k[0] == 1:
@@ -1507,11 +1844,17 @@ class Residency:
                 self._det_land_band(k[1], k[2], bupd, band_upd)
             else:
                 self._det_land_wb(k[1], k[2], bupd)
-            if BAND_INDEX:                                           # (the log line: the land lap by kind)
-                kn = _LAND_LAPS[k[0]]
-                self.sect[kn] = self.sect.get(kn, 0.0) + time.perf_counter() - tk
+            kn = _LAND_LAPS[k[0]]                                    # (the log line: the land lap by kind)
+            dt = time.perf_counter() - tk
+            self.sect[kn] = self.sect.get(kn, 0.0) + dt
+            if dec:
+                sd = self.__dict__.setdefault("sect_dec", {})
+                sd[kn] = sd.get(kn, 0.0) + dt
         if BAND_INDEX and landed[2] and (self.band_wait or self.ring_copy):   # entries whose slots freed meanwhile:
             self._band_post_ready()                                  # posted once here (a landing no longer posts them)
+        if self._mq:                                                 # K31_RES_TICK_BATCH: the tick's merges, one launch
+            self._merge_flush(gs)                                    # (before the buffers' event below)
+        self._mq = None
         if merged:
             ev = torch.cuda.Event()
             ev.record(gs)
@@ -1519,7 +1862,7 @@ class Residency:
                 self.buf_ev[buf] = ev
                 self.free.append(buf)
         t = self._lap("land", t)
-        jobs, bjobs, decided = [], [], 0
+        decided = 0
         if PLAN:
             if self.plan.t != S:
                 raise RuntimeError(f"K31_RES_PLAN: the plan is at tick {self.plan.t}, the residency at {S}")
@@ -1528,9 +1871,19 @@ class Residency:
             self._plan_start_waiting(jobs, S)                    # swaps that waited for their victim's row
         if dec:
             prev = src % RING
-            scores = None
-            if self.det_ring_step[prev] == src and self.ring_ev[prev] is not None:
-                self.ring_ev[prev].synchronize()                     # the scores after forward src (S - 1, or S itself)
+            scores, ntok = None, 0
+            # K31_RES_SPLIT: a decode decision frozen here and committed at the next work (nothing waited here), unless
+            # it has bank refills to decide (K31_BANK_PROMOTE: the duo after a station served alone; or refills queued):
+            # they read the bank records' references, which this tick's starts take before a commit, so it is inline
+            split = SPLIT and PLAN and ddec and not ((self.PB > 0 and self.G) or self.feed_bjobs)
+            if split:
+                self._split_handoff(S, prev, src, big, last)
+            elif self.det_ring_step[prev] == src and self.ring_ev[prev] is not None:
+                if restrace.ON and not waited:                       # (K31_RES_SCORE_WAIT=late: the wait is here)
+                    restrace.lap("w0")
+                self.ring_ev[prev].synchronize()                     # the scores after forward src (S - 1, or S itself;
+                if restrace.ON and not waited:                       # K31_RES_SCORE_AGE=2: S - 2)
+                    restrace.lap("w1")
                 sc, cnt, acc = self.ring[prev]
                 scores = sc.numpy().copy()
                 self.last_scores = scores
@@ -1543,10 +1896,16 @@ class Residency:
                     self.n_acc += ntok
                 self.det_tok = 0
             t = self._lap("scores", t)                               # (the wait for tick S - 1's copy included)
-            if PLAN:                                                 # both universes decide; this station
+            if PLAN and not split:                                   # both universes decide; this station
                 if scores is None:                                   # realizes its own
                     raise RuntimeError(f"K31_RES_PLAN: no scores for the decision at tick {S}")
+                if TICK_CHECK:                                       # (K31_RES_TICK_CHECK: the hash again, in Python,
+                    self._check_hash()                               #  inside the plan's step: owner.Plan.check_py)
                 out = self.plan.step(ntok, scores, big=big, last=last)
+                if restrace.ON:                                      # (K31_RES_TRACE: the plan hash's own stamps)
+                    hn = getattr(self.plan, "hash_ns", None) or (0, 0)
+                    restrace.put("hash0", hn[0])
+                    restrace.put("hash1", hn[1])
                 if PLAN_TRACE:
                     self.plan_trace.append(f"{S}/{ntok}/{_fingerprint(scores):08x}/{self.plan.last_hash & 0xFFFFFFFF:08x}")
                 self.plan_wait += [(j, e, v, land) for (u, j, e, v, land) in out["decided"] if u == self.me]
@@ -1562,42 +1921,8 @@ class Residency:
                     self._swaps_all(scores, vupd, jobs)
                     if len(jobs) == n0:
                         break
-            if scores is not None and self.PB > 0 and self.G:
-                self.bcredit = np.minimum(self.bcredit + self.PB * ntok * self.cw,
-                                          np.maximum(1.0, self.PB * ntok * self.cw) + 1.0)
-                for _ in range(min(4, int(self.bcredit.max()))):
-                    n0 = len(bjobs)
-                    self._bank_swaps(scores, bupd, bjobs)
-                    if len(bjobs) == n0:
-                        break
-            if self.feed_bjobs:                                      # victims of applied band entries
-                room = 3 * self._caps()[1] - len(self.bank_flight) - len(bjobs)
-                self.n_feed_drop += max(0, len(self.feed_bjobs) - max(room, 0))
-                for j, e, slot in self.feed_bjobs[:max(room, 0)]:
-                    if self.bank_busy[j, slot] or self.bank_ref[j, slot] > 0 or self.resident[j, e] or \
-                            self.banded[j, e]:
-                        continue
-                    old = int(self.bank_owner[j, slot])
-                    if old >= 0:
-                        bupd.append((j, old, -1))
-                        self.bank_slot[j, old] = -1
-                    self.bank_owner[j, slot] = -1
-                    self.bank_busy[j, slot] = True
-                    self.bank_coming[j, e] = True
-                    bjobs.append((j, e, slot))
-                    self.n_feed_refill += 1
-                self.feed_bjobs = []
-            if scores is not None and BAND_FEED > 0 and self.band_cmd is not None:
-                self.fcredit = np.minimum(self.fcredit + BAND_FEED * ntok * self.cw,
-                                          np.maximum(1.0, BAND_FEED * ntok * self.cw) + 1.0)
-                nb0 = len(self.band_wait)
-                for _ in range(min(2, int(self.fcredit.max()))):
-                    n0 = len(self.band_wait)
-                    self._band_feed(scores, band_upd, bupd)
-                    if len(self.band_wait) == n0:
-                        break
-                for w in self.band_wait[nb0:]:
-                    self.det_apply[(2, int(w[1]), int(w[2]))] = S + D
+            if not split:                                            # (K31_RES_SPLIT: at the commit, from its scores)
+                self._decide_rest(S, scores, ntok, bupd, band_upd, bjobs)
             decided = len(jobs) + len(bjobs)
         if self.cpu_merge:                                           # K31_MERGE_CPU: the rows are written from here on
             upd += [(job[0], job[3], -1) for job in jobs if job[3] >= 0]
@@ -1607,7 +1932,14 @@ class Residency:
         n0 = len(upd) + len(bupd) + len(band_upd)
         upd, bupd, band_upd = _last(upd), _last(bupd), _last(band_upd)
         self.n_twice = getattr(self, "n_twice", 0) + n0 - len(upd) - len(bupd) - len(band_upd)
-        if bupd:
+        self.land_hash = hash((getattr(self, "land_hash", 0), S, tuple(lkeys), tuple(upd), tuple(bupd), tuple(band_upd)))
+        fused = getattr(self, "batch_maps", None) is not None and bool(upd or bupd or band_upd)
+        if fused:                                                    # K31_RES_TICK_BATCH: the four maps' writes in one
+            wing = [(j, e, -1 if self.wing_mask[j, e] else v) for j, e, v in bupd] \
+                if (bupd and self.bank_map_wing is not None) else []
+            self._write_many(gs, ((getattr(self, "bank_map", None), bupd), (self.bank_map_wing, wing), (self.row_map, upd),
+                                  (self.band_map, band_upd)))
+        elif bupd:
             with torch.cuda.stream(gs):
                 self._write(self.bank_map, bupd, gs)
                 if self.bank_map_wing is not None:
@@ -1622,12 +1954,14 @@ class Residency:
         if bjobs:
             ev_b = torch.cuda.Event()
             ev_b.record(gs)
-        if upd:
+        if upd and not fused:
             with torch.cuda.stream(gs):
                 self._write(self.row_map, upd, gs)
-        if band_upd:
+        if band_upd and not fused:
             with torch.cuda.stream(gs):
                 self._write(self.band_map, band_upd, gs)
+        if TICK_CHECK and fused and self.n_tick % TICK_CHECK == 0:   # (K31_RES_TICK_CHECK: the entries as written)
+            self._check_maps(gs, ((getattr(self, "bank_map", None), bupd), (self.row_map, upd), (self.band_map, band_upd)))
         if any(w[0] is None for w in self.band_wait):
             ev_s = torch.cuda.Event()
             ev_s.record(gs)
@@ -1635,8 +1969,11 @@ class Residency:
                 if w[0] is None:
                     w[0] = ev_s
         if RES_STREAM:
+            if restrace.ON:                                          # (K31_RES_TRACE: where the tick's GPU work ends)
+                restrace.stamp(gs, S, "r1")
             self.tick_ev = torch.cuda.Event()
             self.tick_ev.record(gs)
+            self.tick_ev_S = S
         t = self._lap("writes", t)
         free = self._row_free(gs) if jobs else None
         for job in jobs:
@@ -1649,9 +1986,10 @@ class Residency:
                 self.bank_ref[j, bslot] += 1
             self.flight[(j, row)] = (e_in, self.pool.submit(self._job, j, e_in, buf, bslot, row, free), buf, bslot, v_out)
             self.det_apply[(1, j, row)] = job[4] if len(job) > 4 else S + D     # (K31_RES_PLAN: the plan's tick)
-        for j, e, slot in bjobs:                                     # after the promotions: the readers take jobs in
-            self.bank_flight[(j, slot)] = (e, self.pool.submit(self._bank_job, j, e, slot, ev_b))   # order, and a
-            self.det_apply[(0, j, slot)] = S + D                     # refill's lateness costs less than a row's
+        for b in bjobs:                                              # after the promotions: the readers take jobs in
+            j, e, slot = b[0], b[1], b[2]                            # order, and a refill's lateness costs less than a
+            self.bank_flight[(j, slot)] = (e, self.pool.submit(self._bank_job, j, e, slot, ev_b))   # row's
+            self.det_apply[(0, j, slot)] = b[3] if len(b) > 3 else S + D   # (K31_RES_SPLIT: a commit's, its decision's)
         t = self._lap("submit", t)
         if not snapped:                                              # this tick's scores, for the decision at S + 1
             slot = S % RING                                          # (K31_RES_PROMPT_NOW: taken at the tick's start,
@@ -1659,12 +1997,224 @@ class Residency:
             self.det_ring_step[slot] = S
             self.det_tok += tokens
         if landed != [0, 0, 0, 0] or decided:
-            self.det_log.append((S, landed[1], landed[0], landed[2], decided))
+            self.det_log.append((S, landed[1], landed[0], landed[2], decided, int(ddec)))
             if len(self.det_log) > 100000:
                 del self.det_log[:50000]
         self._lap("d2h", t)
-        if time.time() - self.t_log > LOG_S:
-            self._log()
+        if dec:
+            self.n_tick_dec = getattr(self, "n_tick_dec", 0) + 1     # (the log line: decision ticks' sections apart)
+        self.lap_dec = False
+        if restrace.ON:                                              # (K31_RES_TRACE: the tick's exit and counts)
+            restrace.end(S, dec, landed[1], decided, n_deferred)
+        if time.time() - self.t_log > LOG_S and getattr(self, "split_out", None) is None:   # (K31_RES_SPLIT: the
+            self._log()                                              # line reads the plan: not while the helper has it)
+
+    def _land_caps(self, ddec: bool) -> tuple:
+        """(promotions, band entries) this tick may land, 0 = no limit: K31_LAND_MAX on every tick, or with
+        K31_LAND_DEC / K31_LAND_DEC_BAND a decode decision tick's caps and the period's other ticks' raised one."""
+        P = DET[0]
+        if P < 2 or not (LAND_DEC or LAND_DEC_BAND):
+            return LAND_MAX, 0
+        if ddec:
+            return (LAND_DEC if LAND_DEC else LAND_MAX), LAND_DEC_BAND
+        if not LAND_DEC or LAND_MAX <= 0:
+            return LAND_MAX, 0
+        return LAND_MAX + -(-max(LAND_MAX - LAND_DEC, 0) // (P - 1)), 0
+
+    # ------------------------------------------------------------------- K31_RES_TICK_BATCH (1.10's tick item (b))
+    def _merge_flush(self, gs) -> None:
+        """The tick's queued merges (self._mq: buffer, module, row, in landing order) as one stager2.merge_rows launch per
+        geometry, at most stager2.MROWS records a launch, on the residency's stream: merge_fast_kernel's bytes. The
+        readers' copies into the buffers are complete (each job's future completes after its done event has), and each
+        buffer goes back to the free list only after the event recorded after this launch (_tick_det)."""
+        from . import stager2
+        groups, order = {}, []
+        for buf, mod, row in self._mq:
+            bases, six = stager2._row(mod, row)
+            key = bool(six)
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            d_hi, d_lo = self.bufs[buf]
+            groups[key].append((d_hi.data_ptr(), d_lo.data_ptr(), bases))
+        with torch.cuda.stream(gs):
+            for key in order:
+                recs = groups[key]
+                for i in range(0, len(recs), stager2.MROWS):
+                    stager2.merge_rows(recs[i:i + stager2.MROWS], self.layout, key, blocks=MERGE_BLOCKS)
+            if TICK_CHECK and self.n_tick % TICK_CHECK == 0:
+                self._check_merge(self._mq[0])
+        self.n_batch = getattr(self, "n_batch", 0) + 1
+        self.n_batch_rows = getattr(self, "n_batch_rows", 0) + len(self._mq)
+
+    def _write_many(self, gs, pairs) -> None:
+        """K31_RES_TICK_BATCH: the tick's map writes, (table, [(layer, expert, value)]) pairs, each list already one entry
+        per (layer, expert) (residency._last), as one stager2.scatter_maps launch reading int32 [n, 4] entries (table,
+        layer, expert, value) from a pinned slot in place; a table it cannot take (not a contiguous int32 [layers, E]
+        tensor) is written by _write as before."""
+        from . import stager2
+        tabs, rows, rest = [], [], []
+        for table, upd in pairs:
+            if table is None or not upd:
+                continue
+            if not self._map_ok(table) or len(tabs) == stager2.TABS:
+                rest.append((table, upd))
+                continue
+            k = len(tabs)
+            tabs.append(table)
+            a = np.asarray(upd, dtype=np.int64).reshape(-1, 3)
+            q = np.empty((a.shape[0], 4), dtype=np.int32)
+            q[:, 0] = k
+            q[:, 1:] = a
+            rows.append(q)
+        if rows:
+            q = rows[0] if len(rows) == 1 else np.concatenate(rows)
+            bm = self.batch_maps
+            for i in range(0, q.shape[0], bm["cap"]):
+                part = q[i:i + bm["cap"]]
+                k = bm["head"] % len(bm["pin"])
+                ev = bm["ev"][k]
+                if ev is not None and not ev.query():
+                    ev.synchronize()
+                bm["np"][k][:part.shape[0]] = part
+                with torch.cuda.stream(gs):
+                    stager2.scatter_maps(bm["dev"][k].data_ptr(), part.shape[0], tabs)
+                    ev = torch.cuda.Event()
+                    ev.record(gs)
+                bm["ev"][k] = ev
+                bm["head"] += 1
+        for table, upd in rest:
+            with torch.cuda.stream(gs):
+                self._write(table, upd, gs)
+
+    @staticmethod
+    def _map_ok(table) -> bool:
+        return isinstance(table, torch.Tensor) and table.dim() == 2 and table.dtype == torch.int32 and \
+            table.is_contiguous() and table.is_cuda
+
+    def _batchable(self, mod) -> bool:
+        """Whether this module's promotions merge through stager2 (hi2-k2 records or 6-bit scale rows: merge_rows
+        reproduces stager2.merge's bytes); stager.py's own merge (the older records) keeps a launch each."""
+        c = self.__dict__.setdefault("batch_mods", {})
+        k = id(mod)
+        if k not in c:
+            from . import stager2
+            c[k] = bool(stager2.active(self.layout, mod))
+        return c[k]
+
+    def _tick_batch_init(self) -> None:
+        """K31_RES_TICK_BATCH's state: the pinned slots the fused map writes read in place (K31_H2D_KERNEL=1; without it
+        the maps are written as before), and whether the merges can be batched here (the record merge path)."""
+        self.batch = bool(self.merge_ok and not self.cpu_merge and self.bufs)
+        self.batch_checked = False
+        self.batch_maps = None
+        if h2dk.ON:
+            cap, slots = 8192, 8
+            pin = [torch.zeros((cap, 4), dtype=torch.int32, pin_memory=True) for _ in range(slots)]
+            self.batch_maps = {"cap": cap, "pin": pin, "np": [p.numpy() for p in pin], "dev": [h2dk.view(p) for p in pin],
+                               "ev": [None] * slots, "head": 0}
+        _LOG(f"K31_RES_TICK_BATCH: a tick's merges in one launch {'on' if self.batch else 'off (no record merges here)'}, "
+             f"its map writes in one launch {'on' if self.batch_maps is not None else 'off (needs K31_H2D_KERNEL=1)'}, "
+             f"band entries through the index (K31_RES_BAND_INDEX={int(BAND_INDEX)})")
+
+    def _tick_batch_check(self) -> None:
+        """At the start of serving (both stations): merge_rows against merge_fast on two random records into scratch rows
+        of a served layer's geometry, and scatter_maps against an indexed write on scratch tables; refused (a
+        RuntimeError: the engine does not start) when a byte differs."""
+        from . import stager2
+        self.batch_checked = True
+        if not self.batch and self.batch_maps is None:
+            return
+        dev = self.dev
+        g = torch.Generator(device=dev).manual_seed(1101)
+        msg = []
+        if self.batch:
+            mod = self.st[0].mod
+            b0, pitch, six = stager2.rows(mod)
+            R, RL = self.layout["record_bytes"], self.RL
+            recs = [(torch.randint(0, 256, (R,), dtype=torch.uint8, device=dev, generator=g),
+                     torch.randint(0, 256, (RL,), dtype=torch.uint8, device=dev, generator=g)) for _ in range(2)]
+            ref = [[torch.full((p,), 0xA5, dtype=torch.uint8, device=dev) for p in pitch] for _ in range(2)]
+            new = [[torch.full((p,), 0xA5, dtype=torch.uint8, device=dev) for p in pitch] for _ in range(2)]
+            for (hi, lo), rows in zip(recs, ref):                    # (the same fill: bytes neither kernel writes agree)
+                stager2.merge_to(hi.data_ptr(), lo.data_ptr(), [t.data_ptr() for t in rows], six, self.layout,
+                                 blocks=MERGE_BLOCKS)
+            stager2.merge_rows([(hi.data_ptr(), lo.data_ptr(), [t.data_ptr() for t in rows])
+                                for (hi, lo), rows in zip(recs, new)], self.layout, six, blocks=MERGE_BLOCKS)
+            same = all(torch.equal(a, b) for ra, rb in zip(ref, new) for a, b in zip(ra, rb)) and \
+                all(bool((rows[0] != 0xA5).any()) for rows in ref)  # (and the reference wrote the codes)
+            if not same:
+                raise RuntimeError("K31_RES_TICK_BATCH: stager2.merge_rows wrote other bytes than stager2.merge on two "
+                                   "random records: refused (K31_RES_TICK_BATCH=0 serves as before)")
+            msg.append(f"merge_rows matches merge on 2 random records ({'6-bit' if six else 'int32'} scales, "
+                       f"{sum(pitch) / 2**20:.1f} MiB a row)")
+            del recs, ref, new
+        if self.batch_maps is not None:
+            L = 3
+            want = [torch.randint(-1, 400, (L, 896), dtype=torch.int32, device=dev, generator=g) for _ in range(2)]
+            got = [w.clone() for w in want]
+            ups = []
+            rng = np.random.default_rng(1101)
+            for k in range(2):
+                ix = rng.permutation(L * 896)[:300 + 200 * k]               # (distinct entries, as _last leaves them)
+                val = rng.integers(-1, 900, size=ix.size)
+                ups.append([(int(i // 896), int(i % 896), int(v)) for i, v in zip(ix, val)])
+                a = torch.tensor(np.asarray(ups[-1], dtype=np.int64), device=dev)
+                want[k][a[:, 0], a[:, 1]] = a[:, 2].to(torch.int32)          # (the reference: _write's indexed write)
+            gs = torch.cuda.current_stream(dev)
+            self._write_many(gs, ((got[0], ups[0]), (got[1], ups[1])))
+            torch.cuda.current_stream(dev).synchronize()
+            if not all(torch.equal(a, b) for a, b in zip(want, got)):
+                raise RuntimeError("K31_RES_TICK_BATCH: stager2.scatter_maps wrote other values than the reference on "
+                                   "scratch tables: refused (K31_RES_TICK_BATCH=0 serves as before)")
+            msg.append(f"scatter_maps matches the reference on {sum(len(u) for u in ups)} entries in 2 tables")
+            del want, got
+        torch.cuda.current_stream(dev).synchronize()
+        torch.cuda.empty_cache()
+        _LOG("K31_RES_TICK_BATCH: start-up check passed: " + "; ".join(msg))
+
+    def _check_merge(self, item) -> None:
+        """K31_RES_TICK_CHECK: the batch's first record merged again by stager2.merge into scratch rows, compared byte for
+        byte with its row on the GPU (after the batch, on the same stream; counted, not waited for)."""
+        from . import stager2
+        buf, mod, row = item
+        b0, pitch, six = stager2.rows(mod)
+        sc = getattr(self, "chk_rows", None)
+        if sc is None or [t.numel() for t in sc] != list(pitch):
+            sc = self.chk_rows = [torch.empty(p, dtype=torch.uint8, device=self.dev) for p in pitch]
+            self.chk_bad = torch.zeros(1, dtype=torch.int64, device=self.dev)
+        d_hi, d_lo = self.bufs[buf]
+        rt = stager2.row_tensors(mod)
+        for t, s in zip(rt, sc):                                     # (bytes the merge does not write: the row's own)
+            s.copy_(stager2.row_view(t, row))
+        stager2.merge_to(d_hi.data_ptr(), d_lo.data_ptr(), [t.data_ptr() for t in sc], six, self.layout,
+                         blocks=MERGE_BLOCKS)
+        for t, s in zip(rt, sc):
+            self.chk_bad += (stager2.row_view(t, row) != s).sum()
+        self.n_chk_merge = getattr(self, "n_chk_merge", 0) + 1
+
+    def _check_maps(self, gs, pairs) -> None:
+        """K31_RES_TICK_CHECK: the tick's map entries read back from the tables on the GPU against the values written."""
+        bad = getattr(self, "chk_map_bad", None)
+        if bad is None:
+            bad = self.chk_map_bad = torch.zeros(1, dtype=torch.int64, device=self.dev)
+        with torch.cuda.stream(gs):
+            for table, upd in pairs:
+                if table is None or not upd or not self._map_ok(table):
+                    continue
+                a = torch.tensor(np.asarray(upd, dtype=np.int64).reshape(-1, 3), device=self.dev)
+                bad += (table[a[:, 0], a[:, 1]] != a[:, 2].to(torch.int32)).sum()
+        self.n_chk_maps = getattr(self, "n_chk_maps", 0) + 1
+
+    def _check_hash(self) -> None:
+        """K31_RES_TICK_CHECK with the native plan hash: the plan's step recomputes every N-th decision's hash by the
+        Python loop (owner.fnv64's fallback) on the same state and counts what differs (owner.Plan.check_py, set here
+        before the decisions). A comparison after step() returns reads the next tick's count, which the hash includes:
+        RESTK's a4fTq (12-19) made it there and every one of 758 differed."""
+        from . import owner as _ow
+        if self.plan is None or getattr(self.plan, "check_py", 0) or not _ow.native_on():
+            return
+        self.plan.check_py = max(1, TICK_CHECK)
 
     def _score_copy(self, main, slot: int) -> None:
         """K31_RES_DET: this tick's scores, stats and credit counter into ring slot `slot` for a later decision: first a
@@ -1781,6 +2331,9 @@ class Residency:
         if self.cpu_merge:                                           # (the row is written already)
             gs.wait_event(res)
             merged.append(buf)
+        elif self.merge_ok and getattr(self, "_mq", None) is not None and self._batchable(st.mod):
+            self._mq.append((buf, st.mod, row))                      # K31_RES_TICK_BATCH: merged after the loop, in one
+            merged.append(buf)                                       # launch (_merge_flush); no wait: done has completed
         elif self.merge_ok:
             from .stager import merge
             gs.wait_event(res)
@@ -2312,11 +2865,13 @@ class Residency:
         K31_RES_PLAN_FLIGHT swaps behind the plan, what holds them. nt: forward ticks since the last line; nsub: prompt
         sub-ticks since the last line; pl: the plan."""
         S0, dl = getattr(self, "det_log_S", -1), getattr(self, "det_log", [])
-        per = []
+        per, perd = [], []
         for x in reversed(dl):                                       # (the new entries only: this runs in a tick)
             if x[0] <= S0:
                 break
             per.append(x[1])
+            if len(x) > 5 and x[5]:                                  # (a decode decision tick's: K31_LAND_DEC)
+                perd.append(x[1])
         if dl:
             self.det_log_S = dl[-1][0]
         cap = LAND_MAX if LAND_MAX > 0 else 16
@@ -2325,7 +2880,17 @@ class Residency:
                f"{sum(1 for v in per if 0 < v < cap)}, {cap} in {sum(1 for v in per if v == cap)}, more in "
                f"{sum(1 for v in per if v > cap)} (most {max(per, default=0)})")
         nd, nd0 = getattr(self, "n_defer", [0, 0]), getattr(self, "n_defer_log", [0, 0])
-        msg += f", put off a tick: {nd[0] - nd0[0]} not read yet, {nd[1] - nd0[1]} by K31_LAND_MAX={LAND_MAX}"
+        if LAND_DEC or LAND_DEC_BAND:                                # (K31_LAND_DEC: the caps by tick phase)
+            c0, b0 = self._land_caps(True)
+            c1, _b1 = self._land_caps(False)
+            nb = getattr(self, "n_defer_band", 0)
+            msg += (f", put off a tick: {nd[0] - nd0[0]} not read yet, {nd[1] - nd0[1]} by the caps (K31_LAND_MAX="
+                    f"{LAND_MAX}, K31_LAND_DEC={LAND_DEC}: {c0} a decision tick, {c1} the others), "
+                    f"{nb - getattr(self, 'n_defer_band_log', 0)} band entries by K31_LAND_DEC_BAND={b0}; decode "
+                    f"decision ticks landed {sum(perd) / max(len(perd), 1):.1f} promotions a tick")
+            self.n_defer_band_log = nb
+        else:
+            msg += f", put off a tick: {nd[0] - nd0[0]} not read yet, {nd[1] - nd0[1]} by K31_LAND_MAX={LAND_MAX}"
         self.n_defer_log = list(nd)
         wait = getattr(self, "plan_wait", [])
         if len(wait) > PLAN_FLIGHT:
@@ -2417,6 +2982,42 @@ class Residency:
         if nt and sect:
             msg += " (" + ", ".join(f"{k} {1e6 * (v - self.sect_log.get(k, 0.0)) / nt:.0f}" for k, v in sect.items()) + " us)"
             self.sect_log = dict(sect)
+        ndt = getattr(self, "n_tick_dec", 0) - getattr(self, "n_tick_dec_log", 0)
+        sd = getattr(self, "sect_dec", {})
+        if ndt and sd:                                               # (the decision ticks' own sections, a decision tick)
+            sdl = getattr(self, "sect_dec_log", {})
+            msg += (f", decision ticks {ndt} (" + ", ".join(f"{k} {1e6 * (v - sdl.get(k, 0.0)) / ndt:.0f}"
+                                                         for k, v in sd.items()) + " us a decision tick)")
+            self.sect_dec_log = dict(sd)
+        self.n_tick_dec_log = getattr(self, "n_tick_dec", 0)
+        msg += f", landings hash {getattr(self, 'land_hash', 0) & 0xFFFFFFFFFFFFFFFF:016x}"
+        if SCORE_WAIT_LATE or SCORE_AGE != 1:
+            msg += f" (K31_RES_SCORE_WAIT={'late' if SCORE_WAIT_LATE else 'early'}, K31_RES_SCORE_AGE={SCORE_AGE})"
+        if getattr(self, "batch", False):                            # (K31_RES_TICK_BATCH)
+            nb, nr = getattr(self, "n_batch", 0), getattr(self, "n_batch_rows", 0)
+            msg += (f", K31_RES_TICK_BATCH: {nb - getattr(self, 'n_batch_log', 0)} merge launches of "
+                    f"{nr - getattr(self, 'n_batch_rows_log', 0)} rows")
+            self.n_batch_log, self.n_batch_rows_log = nb, nr
+        if TICK_CHECK:                                               # (K31_RES_TICK_CHECK: what differed, since start)
+            mb = int(self.chk_bad.item()) if getattr(self, "chk_bad", None) is not None else 0
+            pb = int(self.chk_map_bad.item()) if getattr(self, "chk_map_bad", None) is not None else 0
+            msg += (f", K31_RES_TICK_CHECK: {getattr(self, 'n_chk_merge', 0)} merges checked, {mb} bytes differ; "
+                    f"{getattr(self, 'n_chk_maps', 0)} ticks' map entries checked, {pb} differ; "
+                    f"{getattr(self.plan, 'n_py_checked', 0)} plan hashes checked, "   # (owner.Plan.check_py's counts)
+                    f"{getattr(self.plan, 'n_py_bad', 0)} differ")
+        if SPLIT:                                                    # (K31_RES_SPLIT: since the last line)
+            st = getattr(self, "split_stats", None) or [0, 0, 0.0, 0, 0, 0.0, 0.0]
+            s0 = getattr(self, "split_stats_log", None) or [0, 0, 0.0, 0, 0, 0.0, 0.0]
+            d = [a - b for a, b in zip(st, s0)]
+            n = max(d[0], 1)
+            msg += (f", K31_RES_SPLIT{' (helper)' if SPLIT_HELPER else ''}: {d[0]} decisions made at the next tick, "
+                    f"{d[1]} of them waited for {'the helper' if SPLIT_HELPER else 'their scores'} "
+                    f"({d[2] / max(d[1], 1):.2f} ms each), the step {d[5] / n:.2f} ms"
+                    + (f", ready {d[6] / max(d[0] - d[1], 1):.2f} ms before the join" if SPLIT_HELPER else "") +
+                    f", {getattr(self, 'n_split_drop', 0)} dropped since start")
+            if SPLIT_CHECK:
+                msg += f"; K31_RES_SPLIT_CHECK: {st[3]} decisions stepped again, {st[4]} differ (since start)"
+            self.split_stats_log = list(st)
         self.tick_s_log, self.n_tick_log = self.tick_s, self.n_tick
         if BANK_OWN:
             msg += f", the station's own {int((self.bank_slot >= 0).sum())} experts in the bank for good (K31_BANK_OWN)"

@@ -80,6 +80,10 @@ check("lockstep.py: word mode refused with more than two stations (a word holds 
 check("lockstep.py: the RDMA write ordering check runs on two stations as well as on more (K31_LS_REQUIRE_ORDER)",
       re.search(r"self\.qs, self\.rems = \[self\.q\], \[self\.rem\]\n\s+_order_check\(lnk, self\.qs, ", ls) is not None
       and len(re.findall(r"^\s+_order_check\(lnk, self\.qs, ", ls, re.M)) == 2)
+vsp = src("engine/k31_engine/vsplit.py")
+check("2.0: every queue pair asked too: the second cable's (lockstep.py), the head's on two stations and on more "
+      "(vsplit.py)", re.search(r"_order_check\(lnk, \[self\.q2\], ", ls) is not None
+      and re.search(r"_order_check\(lnk, \[q\], ", vsp) is not None and re.search(r"_order_check\(lnk, qs, ", vsp) is not None)
 check("lockstep.py: the late tier (K31_LATE) refused with word mode (validated without it: its channel's RING_ARG is RING_K)",
       re.search(r"if LATE and WORD:\n\s+raise RuntimeError", ls) is not None)
 

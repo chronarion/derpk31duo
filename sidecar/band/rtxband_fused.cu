@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <cstddef>
 
 #include "band_gb300.cuh"
 #include "band_prior.cuh"
@@ -376,7 +377,7 @@ struct LsSend {
   const unsigned long long* cks;       // [2] the call's checksums of h (null: zeros, not checked)
   const unsigned long long* plan;      // the plan word (owner-table checksum xor the residency plan's hash)
   const unsigned long long* seq_ctr;   // the lockstep's forward counter
-  unsigned long long* stamps;          // the call's phase-stamp row, 16 words (or null)
+  unsigned long long* stamps;          // the call's phase-stamp row, lockstep.py PCOLS words (or null)
   unsigned* status;                    // the lockstep's status words (mapped host): [3] rings that gave up, [4] waited
   unsigned long long dst_base;         // the slot's offset in the peer's region (the descriptor's destination)
   unsigned long long timeout_ns;       // how long a ring waits for the proxy's ack
@@ -909,6 +910,7 @@ __global__ void __launch_bounds__(FTHREADS, 4) band_finish_parts(const FusedArgs
   finish_enter(a);
   __shared__ int st_s;
   __shared__ unsigned long long known_s, tag_s;
+  __shared__ unsigned long long rtx_s[2];            // stamped runs, part 0: the RTX's own times of the call (below)
   constexpr int CLOSER = 32;
   const int tid = threadIdx.x, part = blockIdx.x, parts = gridDim.x, i = part * FTHREADS + tid;
   const bool word = (a.flags & 4) != 0, flow = (a.flags & 32) != 0;
@@ -969,6 +971,7 @@ __global__ void __launch_bounds__(FTHREADS, 4) band_finish_parts(const FusedArgs
     }
     st_s = status;
     known_s = globaltimer();
+    rtx_s[0] = rtx_s[1] = 0ull;
   }
   __syncthreads();
   const unsigned long long tag = tag_s;
@@ -983,9 +986,23 @@ __global__ void __launch_bounds__(FTHREADS, 4) band_finish_parts(const FusedArgs
     r0 = ld_volatile_u4(res + RES_ROWS + 32 * (size_t)i);
     r1 = ld_volatile_u4(res + RES_ROWS + 32 * (size_t)i + 16);
     if (tid == 0) {
+      // stamped runs (part 0): the service's times of this call (band_mailbox.h RES_TIMES, RTX timer: [0] tag seen,
+      // [1] released, [2] done, [3] first worker at work, [4] last unit's sum stored), from the status word's line: no
+      // round trip of their own. Only differences of one clock leave here: [30] released | first worker << 32, [31]
+      // sum stored | done << 32, ns after the tag was seen
+      unsigned long long rt[5] = {0ull, 0ull, 0ull, 0ull, 0ull};
+      const bool times = part == 0 && ls.stamps != nullptr;
+      if (times) {
+#pragma unroll
+        for (int k = 0; k < 5; k++) rt[k] = *(const volatile unsigned long long*)(res + RES_TIMES + 8 * k);
+      }
       const unsigned long long rs = ld_acquire_sys_u64(res + RES_STATUS);
       if (rs & RES_ERROR) st_s = (int)ST_ERROR;
       else if (rs & RES_EMPTY) st_s = (int)ST_EMPTY;
+      if (times) {
+        rtx_s[0] = ((rt[1] - rt[0]) & 0xFFFFFFFFull) | ((rt[3] - rt[0]) << 32);
+        rtx_s[1] = ((rt[4] - rt[0]) & 0xFFFFFFFFull) | ((rt[2] - rt[0]) << 32);
+      }
     }
     __syncthreads();
     added = st_s == (int)ST_ADDED;
@@ -1030,7 +1047,11 @@ __global__ void __launch_bounds__(FTHREADS, 4) band_finish_parts(const FusedArgs
       ls_st64(ls.bell + 64 + (size_t)ls.ring_k * 16 + 8 * part, prev + 1);
     }
     if (lstamp) {
-      if (part == 0) ls.stamps[2] = known_s;
+      if (part == 0) {
+        ls.stamps[2] = known_s;
+        ls.stamps[30] = rtx_s[0];                    // (0, 0: no rows came)
+        ls.stamps[31] = rtx_s[1];
+      }
       atomicMax(&ls.stamps[3], globaltimer());       // ([3], [12]: the last part's flag)
       atomicMax(&ls.stamps[12], globaltimer());
     }
@@ -2045,8 +2066,27 @@ struct FrontWait {
   unsigned long long tag;
   const unsigned long long* xword;      // K31_HQ: the latent rows are out once this word holds the sequence too (null:
                                         // after griddepcontrol.wait)
+  unsigned long long* stamps;           // K31_LS_STAMPS: the call's phase-stamp row (lockstep.py PCOLS), or null. The send's
+                                        // points, GB300 timer: [24] the front's word seen, [25] the plan's side done (the
+                                        // header made), [26] the latent rows' word seen, [27] the two sides joined, [28] the
+                                        // header and rows stored and fenced, [29] the tag published
+  unsigned long long stamp_mask;        // stamps only on forwards with (forward & mask) == 0 (0: every forward)
+  const unsigned long long* rword;      // K31_FRONT_EARLY: word is the front's early word (the picks are out after its step
+                                        // 3a) and this its own word (the picks' rows are out after step 4, the same
+                                        // sequence): the plan goes from word; the cut picks' rows (SendMean.rows) are read
+                                        // after the tag, once rword holds the sequence. null: word is the front's word
+  unsigned long long rflags;            // bit 0, K31_BAND_ROWS_EARLY (1.10 items M1 + M3): the quantizing threads store
+                                        // the rows into the request slot, fence them and announce them (DOOR_ROWS) as
+                                        // soon as they are made; the plan's side then stores the work list alone, its
+                                        // pad0 carrying the announcement's key (band_mailbox.h rows_key)
 };
-static_assert(sizeof(FrontWait) == 32, "FrontWait: k31_engine/band.py _FrontWait has the same 32 bytes");
+static_assert(sizeof(FrontWait) == 64, "FrontWait: k31_engine/band.py _FrontWait has the same 64 bytes");
+
+// whether this call's send stamps its points (a latched forward of a stamped run): read once by each stamping thread
+__device__ __forceinline__ bool fw_stamp(const FrontWait& fw) {
+  return fw.stamps != nullptr &&
+         (fw.stamp_mask == 0ull || (*(const volatile unsigned long long*)fw.seq_ctr & fw.stamp_mask) == 0ull);
+}
 constexpr unsigned long long FRONT_NS = 20000000ull;     // a front that never comes (20 ms): the call sends nothing
 
 // K31_FIN_WORD: the send also makes the call's cut picks' mean sum (defer.cut_mean_pre's: the picks of an expert with no
@@ -2066,22 +2106,65 @@ __device__ __forceinline__ bool front_poll(const unsigned long long* word, const
   return true;
 }
 
+// K31_BAND_ROWS_EARLY (fw.rflags bit 0; 1.10 item M1): the quantizing threads put the rows straight into the request slot
+// the call will have (the last send's seq + 1), fence them and announce them in the doorbell line (DOOR_ROWS: the tag the
+// call will have, the forward counter's low 16 bits << 48) while the plan's side still plans; the RTX can copy them
+// before the tag (M3). A call that then sends nothing leaves them unused (the next call takes its seq and announces its
+// own). okx: the latent rows' word came (tid NPMAX's own value: only it announces)
+static_assert(ROW_IN % 16 == 0, "rows in 16-byte stores");
+__device__ __forceinline__ void s1_rows_early(const FusedArgs& a, const FrontWait& fw, const uint8_t* rows_s, int T,
+                                              int okx) {
+  const int tid = threadIdx.x;
+  asm volatile("bar.sync 2, 384;" ::: "memory");     // every quantizing thread's rows are in rows_s
+  const unsigned long long seq = a.st->seq + 1;
+  uint8_t* rq = a.seg + OFF_REQ + (seq % NSLOT) * REQ_BYTES;
+  const int n16 = T * (ROW_IN / 16);
+  const uint4* src = reinterpret_cast<const uint4*>(rows_s);
+  uint4* dst = reinterpret_cast<uint4*>(rq + REQ_ROWS);
+  for (int i = tid - NPMAX; i < n16; i += THREADS - NPMAX) dst[i] = src[i];
+  fence_sys();
+  asm volatile("bar.sync 2, 384;" ::: "memory");     // every row stored and fenced
+  if (tid == NPMAX && okx) {
+    const unsigned long long fwd = *(const volatile unsigned long long*)fw.seq_ctr;
+    const unsigned long long tg = make_tag(seq, (uint32_t)a.layer, (uint32_t)T) & ROWS_TAG_MASK;   // (seq's low 32 bits)
+    st_release_sys_u64(a.seg + OFF_DOOR + DOOR_ROWS, ((fwd & 0xFFFFull) << 48) | tg);
+    if (fw_stamp(fw)) fw.stamps[14] = globaltimer();
+  }
+}
+
+// K31_BAND_ROWS_EARLY: the work list alone into the request slot (the rows are there, fenced: s1_rows_early)
+__device__ __forceinline__ void s1_out_list(uint8_t* rq, const int* call_s) {
+  const int tid = threadIdx.x;
+  if (tid < CALL_BYTES / 16) {
+    reinterpret_cast<uint4*>(rq + REQ_CALL)[tid] = reinterpret_cast<const uint4*>(call_s)[tid];
+    fence_sys();
+  }
+  __syncthreads();
+}
+
 // s1w_core behind the front's word: the kernel is the latent down's programmatic dependent, so it holds its SM before
 // MegaMoE takes them all; the plan's threads wait for the picks (nothing else orders this kernel behind the front),
-// the others for the latent rows. 0 (nothing to send) also when the word never came
+// the others for the latent rows. 0 (nothing to send) also when the word never came. stp (thread 0): this call stamps
+// its points (fw.stamps; [24] - [26] here, the rest in band_qsend_s1f)
 __device__ __forceinline__ int s1f_core(const FusedArgs& a, const FrontWait& fw, const SendMean& sm, uint8_t* rows_s,
-                                        int* call_s, int* cut_s, float* cw_s) {
+                                        int* call_s, int* cut_s, float* cw_s, int& stp) {
   __shared__ WPlan P;
   __shared__ int cnt_s[3], ok_s, okx_s;
   const int tid = threadIdx.x, T = min(max(a.T, 1), MT), NP = T * 16;
   const int cap = (a.flags >> 16) & 0xFF;
   const int ne = (cap > 0 && cap < NE) ? cap : NE;
   if (tid < NPMAX) {
-    if (tid == 0) ok_s = front_poll(fw.word, fw);
+    if (tid == 0) {
+      ok_s = front_poll(fw.word, fw);
+      stp = fw_stamp(fw) ? 1 : 0;
+      if (stp) fw.stamps[24] = globaltimer();
+    }
     s1_bar();
     if (ok_s) {
       wplan<true>(a, NP, ne, P);
       w_header(a, NP, ne, P, call_s);
+      if (tid == 0 && (fw.rflags & 1ull) != 0ull)     // (K31_BAND_ROWS_EARLY: the key of the rows' announcement)
+        call_s[6] = rows_key(*(const volatile unsigned long long*)fw.seq_ctr);
       if (a.served != nullptr || a.stats != nullptr) {
         if (tid < 3) cnt_s[tid] = 0;
         s1_bar();
@@ -2094,14 +2177,20 @@ __device__ __forceinline__ int s1f_core(const FusedArgs& a, const FrontWait& fw,
     }
     if (sm.mean != nullptr) {
       const int e = ok_s && tid < NP ? P.e[tid] : -1;
-      const bool cut = e >= 0 && e < 896 && __ldcg(sm.rows + tid) < 0 && !(P.b[tid] >= 0 && wplace(P, tid) < ne);
+      // (K31_FRONT_EARLY: the rows may not be out yet; band_qsend_s1f drops the picks with a row after the tag)
+      const bool cut = e >= 0 && e < 896 && (fw.rword != nullptr || __ldcg(sm.rows + tid) < 0) &&
+                       !(P.b[tid] >= 0 && wplace(P, tid) < ne);
       cut_s[tid] = cut ? e : -1;
       cw_s[tid] = P.w[tid];
     }
     if (fw.xword == nullptr) pdl_enter();
+    if (tid == 0 && stp) fw.stamps[25] = globaltimer();
   } else {
     if (fw.xword != nullptr) {
-      if (tid == NPMAX) okx_s = front_poll(fw.xword, fw);
+      if (tid == NPMAX) {
+        okx_s = front_poll(fw.xword, fw);
+        if (fw_stamp(fw)) fw.stamps[26] = globaltimer();
+      }
       static_assert(THREADS - NPMAX == 384, "the quantizing threads' barrier");
       asm volatile("bar.sync 2, 384;" ::: "memory");
     } else {
@@ -2109,6 +2198,7 @@ __device__ __forceinline__ int s1f_core(const FusedArgs& a, const FrontWait& fw,
       pdl_enter();
     }
     s1_quant(a, rows_s, T);
+    if ((fw.rflags & 1ull) != 0ull) s1_rows_early(a, fw, rows_s, T, okx_s);   // (K31_BAND_ROWS_EARLY, M1)
   }
   __syncthreads();
   return okx_s ? min(P.n, ne) : 0;
@@ -2205,20 +2295,34 @@ __global__ void __launch_bounds__(THREADS) band_qsend_s1f(const FusedArgs a, con
   __shared__ __align__(16) int call_s[CALL_INTS];
   __shared__ int cut_s[NPMAX];
   __shared__ float cw_s[NPMAX];
+  __shared__ int okr_s;                // (K31_FRONT_EARLY: the front's own word came)
   const int tid = threadIdx.x, T = min(max(a.T, 1), MT);
-  const int n_exp = s1f_core(a, fw, sm, rows_s, call_s, cut_s, cw_s);
+  int stp = 0;                         // (thread 0: this call stamps its points)
+  const int n_exp = s1f_core(a, fw, sm, rows_s, call_s, cut_s, cw_s, stp);
+  if (tid == 0 && stp) fw.stamps[27] = globaltimer();
   unsigned long long tag = 0;
   if (n_exp != 0) {
     const unsigned long long seq = a.st->seq + 1;
     uint8_t* rq = a.seg + OFF_REQ + (seq % NSLOT) * REQ_BYTES;
-    s1_out(rq, rows_s, call_s, T);
+    if ((fw.rflags & 1ull) != 0ull) s1_out_list(rq, call_s);      // (K31_BAND_ROWS_EARLY: the rows are there already)
+    else s1_out(rq, rows_s, call_s, T);
     if (tid == 0) {
+      if (stp) fw.stamps[28] = globaltimer();
       tag = make_tag(seq, (uint32_t)a.layer, (uint32_t)T);
       st_release_sys_u64(a.seg + OFF_DOOR + DOOR_REQ + 8 * (seq % NSLOT), tag);
-      a.st->seq = seq; a.st->tag = tag; a.st->t_pub = globaltimer();
+      const unsigned long long tp = globaltimer();
+      a.st->seq = seq; a.st->tag = tag; a.st->t_pub = tp;
+      if (stp) fw.stamps[29] = tp;
     }
   } else if (tid == 0) {               // nothing goes out; the finish sees tag 0 (status empty)
     a.st->tag = 0;
+    if (stp) fw.stamps[28] = fw.stamps[29] = 0ull;
+  }
+  if (sm.mean != nullptr && fw.rword != nullptr) {   // K31_FRONT_EARLY: the picks' rows, once the front's own word is out
+    if (tid == 0) okr_s = front_poll(fw.rword, fw);
+    __syncthreads();
+    if (tid < NPMAX && cut_s[tid] >= 0 && (!okr_s || __ldcg(sm.rows + tid) >= 0)) cut_s[tid] = -1;
+    __syncthreads();
   }
   if (sm.mean != nullptr) {
 #pragma unroll 1
@@ -2436,6 +2540,14 @@ int rtxband_fused_qsend_v(const RtxBandFused* a, void* stream, int variant) {
 // K31_BAND_SEND_AUX: variant 4 waiting for the routing front's word (fw: a FrontWait); sm: a SendMean or null. It leaves
 // its completion in the 16 bytes behind the state block (send_word_set), for the finish by rows with flags bit 2
 int rtxband_fused_send_word(void) { return (int)sizeof(SendMean); }
+
+// the size of the FrontWait this build reads (64 since K31_BAND_ROWS_EARLY, 56 since K31_FRONT_EARLY, 48 since the send's stamps 12-17, 32 before: band.py checks it)
+int rtxband_fused_front_wait_bytes(void) { return (int)sizeof(FrontWait); }
+// K31_FRONT_EARLY: where FrontWait.rword lies (band.py _FrontWait.rword.offset; tests/test_front_early_cpu.py)
+int rtxband_fused_front_rword_offset(void) { return (int)offsetof(FrontWait, rword); }
+// K31_BAND_ROWS_EARLY: where FrontWait.rflags lies, and the doorbell word of the rows (tests/test_rows_early_cpu.py)
+int rtxband_fused_front_rflags_offset(void) { return (int)offsetof(FrontWait, rflags); }
+int rtxband_fused_door_rows(void) { return (int)DOOR_ROWS; }
 
 int rtxband_fused_qsend_fm(const RtxBandFused* a, const void* fw, const void* sm, void* stream) {
   cudaLaunchConfig_t cfg = {};

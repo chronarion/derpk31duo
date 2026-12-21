@@ -129,6 +129,12 @@ void duo_dd_counts(long long *dd, long long *plain, int *last_errno);
 void duo_dereg(duo_mr *m);
 
 duo_qp *duo_qp_create(duo_dev *d, int max_wr);
+// 1.9.1: ibv_query_qp_data_in_order's answer for RDMA writes into this queue pair, read at RTS (-1: not offered there)
+int duo_qp_in_order(duo_qp *q);
+// 2.0 (G, information only): the card's own answer, read through DEVX: *qpc the queue pair context's data_in_order bit,
+// *cap the device's qp_data_in_order capability (1 / 0; -1 not read); how: where they were read (this queue pair, or a
+// probe queue pair of the same port on a DEVX context), or why not. Returns 1 when *qpc was read
+int duo_qp_card_order(duo_qp *q, int *qpc, int *cap, char *how, int len);
 // exchange queue pair and region info over a connected TCP socket and move the queue pair to RTS. `local` is the
 // region the peer may write into and read from (NULL: none); the peer's comes back in *remote.
 int duo_qp_connect(duo_qp *q, int sock, const duo_mr *local, duo_remote *remote);
@@ -154,6 +160,10 @@ duo_proxy *duo_proxy_start_fanout(const duo_chan2 *chans, int nchans, int core);
 int duo_chan2_size(void);
 uint64_t duo_proxy_posts(duo_proxy *p);   // writes posted so far
 int duo_proxy_failed(duo_proxy *p);       // 1 after a failed post (the proxy then stops)
+// 2.0, tests only: the n-th message from now on to the peer's region offset dst_off leaves without its first skip bytes
+// (a torn landing made on purpose; n 0 disarms; arm while the channel is quiet); duo_proxy_tears: how many were made
+void duo_proxy_tear(duo_proxy *p, uint64_t dst_off, uint32_t skip, uint64_t n);
+uint64_t duo_proxy_tears(duo_proxy *p);
 void duo_proxy_stop(duo_proxy *p);
 
 // TCP helpers: listen on addr:port (addr NULL: any) and accept one peer within timeout_s, or connect to host:port

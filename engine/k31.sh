@@ -247,6 +247,23 @@ if [ -n "${KV_BYTES:-}" ] && { [ "${CONTEXT:-}" = 1M ] || [ "${CONTEXT:-}" = 1m 
   fi
 fi
 log() { echo "[k31 $(date +%T)] $*"; }
+startline() {   # (round 32 A2) at ready: the start-up's phases in one line from the engine's log (startline.awk; TIMELINE=0: none)
+  [ "${TIMELINE:-1}" = 0 ] && return 0
+  local _s _l
+  _s=$(docker inspect -f '{{.State.StartedAt}}' $NAME 2> /dev/null)
+  _l=$(timeout 60 docker logs -t $NAME 2>&1 | awk -v t0="$_s" -v t1="$(date +%s.%N)" -f "$D/startline.awk" 2> /dev/null)
+  [ -n "$_l" ] && log "$_l"
+  return 0
+}
+apipin() {   # (2.0) K31_API_CPUS=CORES, off unless set: at ready, vLLM's API server in the container pinned to CORES with all
+  # its threads (engine/apipin.py, run inside the container; the engine's own process untouched). One line either way;
+  # a pin that fails is said and the engine serves on, unpinned
+  [ -n "${K31_API_CPUS:-}" ] || return 0
+  local _o
+  _o=$(timeout -s KILL 60 docker exec -i $NAME python3 -I - "$K31_API_CPUS" < "$D/apipin.py" 2>&1 | tail -n 1)
+  log "K31_API_CPUS=$K31_API_CPUS: ${_o:-no answer from the container}"
+  return 0
+}
 [ -n "${CONTEXT_NOTE:-}" ] && [ "${1:-}" = up ] && log "$CONTEXT_NOTE"
 [ -n "${PRICE_NOTE:-}" ] && [ "${1:-}" = up ] && log "$PRICE_NOTE"      # (duo.env: the price order off by default)
 [ -n "${ROWS_NOTE:-}" ] && [ "${1:-}" = up ] && log "$ROWS_NOTE"        # (duo.env: the KDA layers' rows split off by default)
@@ -297,7 +314,7 @@ band_up() {
     -e BAND_READAHEAD=${BAND_READAHEAD:-0} -e K31_FADV_RANDOM=${K31_FADV_RANDOM:-0} -e K31_ODIRECT=${K31_ODIRECT:-1} \
     -e K31_BAND_RING=${K31_BAND_RING:-0} -e K31_BAND_PIPE=${K31_BAND_PIPE:-0} -e K31_BAND_AHEAD=${K31_BAND_AHEAD:-0} \
     -e K31_BAND_AHEAD_MODE=${K31_BAND_AHEAD_MODE:-0} -e K31_BAND_AHEAD_DEPTH=${K31_BAND_AHEAD_DEPTH:-8} \
-    -e K31_BAND_AHEAD_DECAY=${K31_BAND_AHEAD_DECAY:-614} \
+    -e K31_BAND_AHEAD_DECAY=${K31_BAND_AHEAD_DECAY:-614} -e K31_BAND_ROWS_EARLY=${K31_BAND_ROWS_EARLY:-0} \
     -e K31_BAND_BULK=${K31_BAND_BULK:-0} -e K31_BAND_BULK_ROWS=${K31_BAND_BULK_ROWS:-4096} \
     -e K31_BAND_BULK2=${K31_BAND_BULK2:-0} -e K31_BAND_BULK_LOG=${K31_BAND_BULK_LOG:-0} \
     --device nvidia.com/gpu=$RTX -v $REPO/sidecar:/work/code:ro -v $SIDECAR_BUILD:/work/build:ro \
@@ -346,6 +363,9 @@ except Exception as e:
   return 0
 }
 up() {
+  if [ -n "${K31_API_CPUS:-}" ] && ! [[ "$K31_API_CPUS" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
+    log "K31_API_CPUS=$K31_API_CPUS: a list of cores, such as 56-69 or 56-59,64"; return 1
+  fi
   mkdir -p $STATE/{vllm,flashinfer,triton,dg,nv,torch_ext}
   SPEC_ARGS=()
   [ -n "${SPEC:-}" ] && SPEC_ARGS=(--speculative-config "$SPEC")
@@ -690,6 +710,28 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     fi
     log "images on (VISION=1): up to $VISION_IMAGES a request${VISION_PATCHES:+, $VISION_PATCHES patches an image at most}; ${VISION_GB} GiB of GPU memory for the vision tower and its encoder, taken from the keys and values (KV_BYTES ${KV_BYTES:-unset}${KV_BYTES:+, MAXLEN $MAXLEN})"
   fi
+  # JIT_CACHE=1 (round 32 A2, a trial; off unless set here, in config.env or by the window): the compile caches that live
+  # in the container's /tmp, and so die with it, kept in JIT_CACHE_DIR (an absolute folder; default
+  # $STATE/jitcache/IMAGE, one a serving image), mounted at /jitcache: CuTe DSL's file cache (CUTE_DSL_CACHE_DIR; kernels
+  # built by an explicit cute.compile, as the DSA indexer's and chain's, do not use it) and FlashAttention 4's compiled
+  # kernels (FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED: each exported once, loaded by later starts; FlashAttention keys them
+  # by its sources, the DSL's version and each kernel's compile key). The ready line counts its files
+  JIT_ARGS=""; _jd=""
+  if [ "${JIT_CACHE:-0}" = 1 ]; then
+    _jd=${JIT_CACHE_DIR:-}
+    if [ -z "$_jd" ]; then
+      _ji=$(docker image inspect -f '{{.Id}}' $IMG 2> /dev/null | sed 's/^sha256://' | cut -c1-12)
+      [ -n "$_ji" ] && _jd=$STATE/jitcache/$_ji
+    fi
+    if [[ "$_jd" == /* ]] && mkdir -p "$_jd/cute" "$_jd/fa4"; then
+      _jn0=$(find "$_jd" -type f ! -name '*.lock' 2> /dev/null | wc -l)
+      JIT_ARGS="-v $_jd:/jitcache -e CUTE_DSL_CACHE_DIR=/jitcache/cute -e FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=1 -e FLASH_ATTENTION_CUTE_DSL_CACHE_DIR=/jitcache/fa4"
+      log "JIT cache (JIT_CACHE=1): $_jd, $_jn0 files, at /jitcache (CuTe DSL's file cache, FlashAttention 4's kernels)"
+    else
+      log "JIT cache (JIT_CACHE=1): no folder ('${_jd}': JIT_CACHE_DIR must be absolute, or the image id unknown): started without it"
+      _jd=""
+    fi
+  fi
   log "starting: profile $PROFILE, model $MODEL, mode ${K31_MODE:-hbm}, port $PORT${K31_LOAD_STRATEGY:+, load strategy $K31_LOAD_STRATEGY}"
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
@@ -708,6 +750,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
     ${K31_KV_HOST:+-e VLLM_USE_SIMPLE_KV_OFFLOAD=1} \
     ${K31_INDEXER_LOGITS_MB:+-e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=$K31_INDEXER_LOGITS_MB} \
+    $JIT_ARGS \
     $(env | grep -o "^K31_[A-Z0-9_]*" | grep -vxE "K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)" | sed "s/^/-e /" | tr "\n" " ") \
     --entrypoint /usr/bin/numactl $IMG --membind=0 \
     vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code "${VISION_ARGS[@]}" \
@@ -721,13 +764,21 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
     --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \
     --host ${HOST:-127.0.0.1} --port $PORT ${SERVE_EXTRA:+"$SERVE_EXTRA_FLAG"} ${SERVE_EXTRA:+"$SERVE_EXTRA"} >/dev/null || return 1
-  for i in $(seq 1 360); do
+  # (round 32 A2) the health poll every HEALTH_S seconds (2; it was 10, HEALTH_S=10 gives it back), up to 60 min; "ready
+  # after" is the time since the container started (it was the polls' count times 10)
+  local _t_up _hs
+  _t_up=$(date +%s); _hs=${HEALTH_S:-2}
+  [[ "$_hs" =~ ^[1-9][0-9]?$ ]] || _hs=2
+  for i in $(seq 1 $((3600 / _hs))); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://$HERE:$PORT/health)" = 200 ]; then
       # (K31_LS: no warm-up requests to one engine alone: the twin engines take every request together, from the mirror;
       # K31_NO_WARMUP=1: none either, for runs whose request history must repeat exactly, e.g. a determinism test of the
       # step-indexed residency: the warm-up's two requests overlap by timing; the first real request compiles instead)
       if [ "$RECOVER_ON" = 1 ] && [ -z "${K31_LS:-}" ] && [ "${K31_NO_WARMUP:-0}" != 1 ]; then recover_warmup || return 1; fi
-      log "ready on :$PORT after $((i * 10)) s"
+      log "ready on :$PORT after $(( $(date +%s) - _t_up )) s"
+      startline
+      apipin
+      [ -n "$_jd" ] && log "JIT cache: $(find "$_jd" -type f ! -name '*.lock' 2> /dev/null | wc -l) files in $_jd ($_jn0 before this start)"
       if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)
         _kvl=$(docker logs $NAME 2>&1 | grep -aE "K31_KV_HOST (KV store in host memory|the KV store in host memory is off)" | tail -1)
         [ -n "$_kvl" ] && log "${_kvl#*K31_KV_HOST }"
@@ -743,7 +794,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     if [ "$(docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null)" != running ]; then
       log "server died"; docker logs $NAME 2>&1 | grep -vE "^\s*$" | tail -40; return 1
     fi
-    sleep 10
+    sleep $_hs
   done
   log "not ready after 60 min"; return 1
 }

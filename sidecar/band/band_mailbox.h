@@ -52,6 +52,46 @@ static_assert(DOOR_REPACK + 8 <= 64, "the poller reads eight words");
 // stores need no order.
 constexpr uint64_t DOOR_HINT2 = 64;                    // u64[HINT2_WORDS], GB300 -> RTX
 constexpr int HINT2_WORDS = 6;
+// K31_BAND_ROWS_EARLY (1.10 items M1 + M3): the call whose rows are in their request slot already, stored and fenced
+// before its work list is made: the low 48 bits of the tag it will have (its seq's low 32 bits; the RTX takes the rest
+// from its own count), with the GB300 forward counter's low 16 bits << 48 (a call that sends nothing leaves its seq to
+// the next one: the forward bits keep two such announcements apart). The RTX poller copies the rows into the slot's
+// input buffer as soon as it sees this word (lane 31 of its doorbell read), and at the tag only the work list, whose
+// pad0 carries the same forward bits | 1 << 16 (else it copies the rows then).
+constexpr uint64_t DOOR_ROWS = DOOR_HINT2 + 8 * HINT2_WORDS;   // u64, GB300 -> RTX
+static_assert(DOOR_ROWS + 8 <= 128, "the doorbell line");
+constexpr uint64_t ROWS_TAG_MASK = (1ull << 48) - 1;   // the tag part of a DOOR_ROWS word
+BANDMB_FN constexpr int rows_key(uint64_t fwd) { return int((fwd & 0xFFFF) | 0x10000); }   // BandCall.pad0's form
+// The door words' map (settled 12-19 on duo-110-rtx, after the design review of that day). M1 + M3's DOOR_ROWS and
+// B2's first Z door (late/B2-design.md 1.2) both claimed byte 112, and word 6 is not free: DOOR_HINT, the hint list's
+// tag, is still written by the hint without K31_BAND_HINT_DOOR and by the joint calls' hint of two and more
+// conversations (rtxband_fused.cu band_hint_joint -> band_gb300.cuh hint_body). Lane: the poller warp's lane that loads
+// the word.
+// [r]: reserved, nothing reads or writes it yet. Every word is written by one side and read by the RTX.
+//   line 1, OFF_DOOR (128): read every poll turn
+//     word  0      DOOR_CTRL         service host   lane 0
+//     words 1-5    DOOR_REQ          GB300          lanes 1-5     the calls' tags, one for each request slot
+//     word  6      DOOR_HINT         GB300          lane 6        the hint list's tag (the list at OFF_HINT)
+//     word  7      DOOR_REPACK       service host   lane 7
+//     words 8-13   DOOR_HINT2        GB300          lanes 8-13    a hint in the line itself (K31_BAND_HINT_DOOR)
+//     word  14     DOOR_ROWS         GB300          lane 31       K31_BAND_ROWS_EARLY (M1 + M3)
+//     word  15     DOOR_Z [r]        GB300          lane 19       B2's Z door (late_coef, behind zreq and a fence)
+//     (lanes 14-18 read the pipe's slot words in device memory; lanes 20-30 load nothing)
+//   line 2, OFF_DOOR2 (512): read only by the items that use it, its loads issued in the same turn as line 1's
+//     word  0      DOOR2_NOCALL [r]  GB300                        B2's "no call" beat (the band send of a layer with no
+//                                                                 band expert); it matters only while a Z waits for
+//                                                                 that layer's call, so only then is it read
+//     words 1-15   DOOR2_PLAN [r]    GB300                        round 30's #5, the RTX planning its own call (5.1):
+//                                                                 the tag the call will have, the count with a sum of
+//                                                                 the pick words, then 13 pick words; read every turn
+//                                                                 while it is on
+//   lines 3-4, OFF_PICKS (640, 256 B) [r]  GB300                  #5's next 32 pick words, read when the count asks
+//   (bytes 896-4095 stay free)
+// Line 1 stays what every poll turn reads: B2's poller must see its Z door while a band call runs (it copies zreq
+// during the call), so the door takes the line's last word, where it costs the turn no second line. The no-call beat
+// and #5's words take line 2. VERSION stays 1 until a build reads or writes a reserved word (nothing checks it today).
+constexpr uint64_t DOOR_Z = DOOR_ROWS + 8;             // u64, GB300 -> RTX [r]: B2's Z door
+static_assert(DOOR_Z == 120 && DOOR_Z + 8 == 128, "the doorbell line's last word");
 // What the RTX reports to the hosts.
 constexpr uint64_t OFF_STATE = 256;
 constexpr uint64_t STATE_RUNNING = 0;                  // u64: launcher sets 1, the kernel 0 when it leaves
@@ -65,7 +105,18 @@ constexpr uint64_t STATE_POLL_NS = 56;                 // u64: the idle time the
 constexpr uint64_t STATE_AHEAD_HITS = 64;              // u64: K31_BAND_AHEAD: experts of calls that were read ahead, of
 constexpr uint64_t STATE_AHEAD_ALL = 72;               // u64: the experts of the calls that had a list
 constexpr uint64_t OFF_HINT = 384;                     // int32 n, int32 slot[HINT_MAX]
+// The second doorbell line and #5's pick lines (the door words' map above): after the hint list (the poller copies
+// 16 B pieces of it: 80 bytes), before the request slots.
+constexpr uint64_t OFF_DOOR2 = 512;
+constexpr uint64_t DOOR2_NOCALL = 0;                   // u64, GB300 -> RTX [r]: B2's no-call beat
+constexpr uint64_t DOOR2_PLAN = 8;                     // u64[DOOR2_PLAN_WORDS], GB300 -> RTX [r]: round 30's #5
+constexpr int DOOR2_PLAN_WORDS = 15;
+constexpr uint64_t OFF_PICKS = OFF_DOOR2 + 128;        // u64[PICKS_WORDS], GB300 -> RTX [r]: #5's next pick words
+constexpr int PICKS_WORDS = 32;
+static_assert(OFF_DOOR2 % 128 == 0 && OFF_DOOR2 >= OFF_HINT + 16 * ((4 + 4 * HINT_MAX + 15) / 16) &&
+              DOOR2_PLAN == DOOR2_NOCALL + 8 && DOOR2_PLAN + 8 * DOOR2_PLAN_WORDS == 128, "the second doorbell line");
 constexpr uint64_t OFF_REQ = 4096;                     // NSLOT request slots
+static_assert(OFF_PICKS % 128 == 0 && OFF_PICKS + 8 * PICKS_WORDS <= OFF_REQ, "the pick lines before the requests");
 constexpr uint64_t REQ_BYTES = 32768;
 constexpr uint64_t REQ_CALL = 0;                       //   the work list (CALL_BYTES)
 constexpr uint64_t REQ_ROWS = 1024;                    //   rows [T][ROW_IN]

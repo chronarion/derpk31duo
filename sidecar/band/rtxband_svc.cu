@@ -65,6 +65,7 @@ using namespace bandmb;
 constexpr int RING = 8;
 constexpr int ITEM_CALL = 1, ITEM_HINT = 2, ITEM_RANGE = 3, ITEM_PACK = 4, ITEM_EXIT = 5;
 constexpr int ACT_AHEAD = 6;           // (the poller's own: it makes a hint of the next layer's last calls)
+constexpr int ACT_ROWS = 7;            // (the poller's own, K31_BAND_ROWS_EARLY: a call's rows into its slot's input before its tag)
 constexpr int HINT_ISSUERS = 8;        // workers whose thread 0 issues prefetch pieces (more lose pieces)
 constexpr int HINT_BURST = 4;          // pieces between two looks for something newer (a look is a round trip to the
                                        // memory: at one piece a look the 8 issuers ask for 0.8 TB/s)
@@ -136,6 +137,7 @@ struct SvcParams {
   unsigned long long ahead_decay;      // g x 1024 (0: 614, g = 0.6)
   uint32_t* fol;                       // mode 2: [n_slots][AH_FOL] follower words, and
   uint32_t* foln;                      //   [n_slots] the times each slot was learned from
+  unsigned long long rows_early;       // K31_BAND_ROWS_EARLY (1.10 item M3): copy a call's rows when DOOR_ROWS announces them
 };
 
 // A worker's shared memory beyond the linears' work area: its copy of the work list, the item, the hint's slot
@@ -166,6 +168,30 @@ __device__ __forceinline__ bool poller_wait(const int* word, int want, unsigned 
   }
 }
 
+// K31_BAND_ROWS_EARLY (1.10 item M3): a call's T rows (the rest of MAXT zero) from its request slot rq into its slot's
+// input xf in the step records' order, with every thread of the poller: the loads and stores of the call's copy in
+// poller() below, without the work list (every load issued before any is used: one PCIe round trip)
+__device__ __forceinline__ void rows_into(const uint8_t* rq, uint8_t* xf, int T) {
+  constexpr int PER = MAXT * KQ1 * 8 / THREADS;
+  const int tid = threadIdx.x;
+  uint4 v[PER];
+  uint32_t sc = 0u;
+  const int sg = tid / KQ1, skq = tid % KQ1;           // this thread's scale code: token sg, step skq
+#pragma unroll
+  for (int j = 0; j < PER; j++) {
+    const int idx = tid + j * THREADS, g = idx / (KQ1 * 8), r = idx % (KQ1 * 8);
+    v[j] = make_uint4(0, 0, 0, 0);
+    if (g < T) v[j] = ld_volatile_u4(rq + REQ_ROWS + g * ROW_IN + r * 16);
+  }
+  if (sg < T && sg < MAXT) sc = ld_volatile_u32(rq + REQ_ROWS + sg * ROW_IN + H + 4 * skq);
+#pragma unroll
+  for (int j = 0; j < PER; j++) {
+    const int idx = tid + j * THREADS, g = idx / (KQ1 * 8), r = idx % (KQ1 * 8);
+    *reinterpret_cast<uint4*>(xf + (r >> 3) * BREC + g * 128 + (r & 7) * 16) = v[j];
+  }
+  if (sg < MAXT) *reinterpret_cast<uint32_t*>(xf + skq * BREC + 1024 + 4 * sg) = sc;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // CTA 0
 // ---------------------------------------------------------------------------------------------------------------
@@ -184,6 +210,10 @@ struct PState {
   unsigned char la_seen[128], la_run[128], la_cnt[128][4];   // per layer: calls seen (mod 256, 0 = none yet: then 4),
   __align__(16) int la_buf[4 * MAXE];                        // calls in its last run, experts of its last four calls
   int slot[3 * HINT2_WORDS];           // a hint of the doorbell line: its slots (-1: none)
+  unsigned long long rows_tag[NSLOT];   // K31_BAND_ROWS_EARLY: per slot, the tag of the announced rows its input holds (0:
+  unsigned rows_fwd[NSLOT];            // none) and the announcement's forward bits; rows_fwd_new: the look's to ACT_ROWS
+  unsigned rows_fwd_new;
+  int rows_ok;                         // the call's work list carries that announcement's key (its rows need no copy)
   // K31_BAND_AHEAD_MODE >= 1 (band_ahead.h): per layer the calls seen (mod 256, 248 after 255; 0 = none yet) and the
   // experts of its last AH_DEPTH calls; the last call's slots (fl_*: the keys of mode 2's followers and the previous
   // call of its learning); the candidates of a list, their weights and keys; the recency weights
@@ -320,6 +350,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
   uint8_t* state = p.seg + OFF_STATE;
   unsigned long long next_seq = 0, hint_seen = 0, rep_seen = 0, calls = 0, hints = 0, turns = 0, idle_ns = 0;
   unsigned hint2_seen = 0;             // warp 0: the sequence of the last hint of the doorbell line
+  unsigned long long rows_seen = 0;    // warp 0, K31_BAND_ROWS_EARLY: the last DOOR_ROWS word acted on
   unsigned long long t_done = 0;       // warp 0: when the last call ended
   unsigned long long t_pub = 0;        // warp 0, pipe: when the last call was released
   bool was_busy = false;               // warp 0, pipe: calls were running at the last look
@@ -335,6 +366,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
     }
 #pragma unroll
     for (int s = 0; s < NSLOT; s++) ps->pub[s] = 0;
+    for (int s = 0; s < NSLOT; s++) ps->rows_tag[s] = 0ull;
     if (p.ahead_mode != 0) {           // (K31_BAND_AHEAD_MODE: the follower table outlives a launch; nothing else does)
       for (int i = 0; i < 128; i++) {
         ps->h_seen[i] = 0;
@@ -346,12 +378,14 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
   }
   __syncthreads();
   if (tid < 32) {                      // where the previous launch stopped; requests older than this launch's start
-    unsigned long long a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+    unsigned long long a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0;
     if (lane == 0) {
       a = ld_acquire_sys_u64(state + STATE_SERVED); b = ld_acquire_sys_u64(door + DOOR_HINT);
       c = ld_acquire_sys_u64(door + DOOR_REPACK); d = ld_acquire_sys_u64(state + STATE_CALLS);
       e = ld_acquire_sys_u64(state + STATE_HINTS); f = ld_acquire_sys_u64(door + DOOR_HINT2);
+      g = p.rows_early ? ld_acquire_sys_u64(door + DOOR_ROWS) : 0ull;
     }
+    rows_seen = __shfl_sync(0xffffffffu, g, 0);
     next_seq = __shfl_sync(0xffffffffu, a, 0) + 1; hint_seen = __shfl_sync(0xffffffffu, b, 0);
     rep_seen = __shfl_sync(0xffffffffu, c, 0); calls = __shfl_sync(0xffffffffu, d, 0);
     hints = __shfl_sync(0xffffffffu, e, 0); hint2_seen = (unsigned)(__shfl_sync(0xffffffffu, f, 0) >> 48);
@@ -361,7 +395,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
       const unsigned long long idle0 = __shfl_sync(0xffffffffu, globaltimer(), 0);
       int act = 0;
       unsigned long long word = 0, w = 0;
-      unsigned n = 1;
+      unsigned n = 1, rfwd = 0;        // (rfwd: ACT_ROWS's forward bits)
       for (;; n++) {
         constexpr int LB = 8 + HINT2_WORDS;              // (lanes 8 .. LB - 1: the words of a hint in the doorbell line)
         static_assert(DOOR_HINT2 == 64 && LB + NSLOT <= 32, "the poller's lanes");
@@ -369,6 +403,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
         bool mine = false;             // pipe: this lane's mailbox slot has a call running
         if (lane < LB) w = ld_acquire_sys_u64(door + 8 * lane);
         else if (p.pipe && lane < LB + NSLOT) mine = (int)ld_acquire_gpu_u32(&C->s_done[lane - LB]) != ps->pub[lane - LB];
+        else if (lane == 31 && p.rows_early) w = ld_acquire_sys_u64(door + DOOR_ROWS);   // (K31_BAND_ROWS_EARLY)
         const bool busy = p.pipe && __any_sync(0xffffffffu, mine);
         if (was_busy && !busy) {       // pipe: every call taken is done
           t_done = __shfl_sync(0xffffffffu, globaltimer(), 0);
@@ -388,6 +423,21 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
         const unsigned long long hint = __shfl_sync(0xffffffffu, w, (int)(DOOR_HINT / 8)), rep = __shfl_sync(0xffffffffu, w, (int)(DOOR_REPACK / 8));
         if (ctrl != 0 && !busy) { act = ITEM_EXIT; break; }
         if (req != 0) { act = ITEM_CALL; word = req; break; }
+        const unsigned long long rows = __shfl_sync(0xffffffffu, w, 31);     // (0 without K31_BAND_ROWS_EARLY)
+        if (rows != rows_seen) {        // a call's rows announced: into its slot's input now, unless that slot's last call
+          const unsigned long long rt = rows & ROWS_TAG_MASK;       // still runs (pipe: then at a later turn)
+          unsigned long long fs = (next_seq & ~0xFFFFFFFFull) | tag_seq(rt);   // its seq: the word has the low 32 bits,
+          if (fs + 0x80000000ull < next_seq) fs += 0x100000000ull;             // the rest are next_seq's (or one more)
+          const int rs = (int)(fs % NSLOT);
+          const bool rbusy = __shfl_sync(0xffffffffu, mine ? 1 : 0, LB + rs) != 0;
+          if (!rbusy) {
+            rows_seen = rows;
+            const unsigned T_ = tag_rows(rt);
+            if (fs >= next_seq && T_ >= 1 && T_ <= (unsigned)MAXT) {
+              act = ACT_ROWS; word = (fs << 16) | (rt & 0xFFFFull); rfwd = (unsigned)(rows >> 48); break;   // (the tag)
+            }
+          }
+        }
         if (busy) {
           if ((n & 255) == 0 && p.wait_limit_ns != 0 &&
               __shfl_sync(0xffffffffu, globaltimer(), 0) - t_pub > p.wait_limit_ns) {        // a call never ends
@@ -414,6 +464,7 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
       if (lane == 0) {
         const unsigned long long now = globaltimer();
         ps->act = act; ps->word = word; ps->t_seen = now; ps->n_exp = 1; ps->bad = 0; ps->gen = gen;
+        ps->rows_fwd_new = rfwd;
         ps->turns = n; ps->idle_ns = now - idle0;
       }
       if (act == ITEM_HINT && lane >= 8 && lane < 8 + HINT2_WORDS) {
@@ -431,6 +482,18 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
       }
       return;
     }
+    if (act == ACT_ROWS) {             // K31_BAND_ROWS_EARLY: the announced call's rows into its slot's input now; its
+      const int T = (int)tag_rows(word), ms = (int)(tag_seq(word) % NSLOT);    // tag (word) will find them there
+      rows_into(p.seg + OFF_REQ + (unsigned long long)ms * REQ_BYTES, p.xf + (unsigned long long)ms * XF_BYTES, T);
+      __threadfence();
+      __syncthreads();
+      if (tid == 0) {
+        ps->rows_tag[ms] = word;
+        ps->rows_fwd[ms] = ps->rows_fwd_new;
+      }
+      __syncthreads();
+      continue;
+    }
     if (act == ITEM_CALL) {
       const int T = (int)tag_rows(word), ms = (int)(tag_seq(word) % NSLOT);
       const uint8_t* rq = p.seg + OFF_REQ + (unsigned long long)ms * REQ_BYTES;
@@ -445,6 +508,8 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
       int* keep = p.ahead ? C->last[layer][ps->la_seen[layer] & 3] : nullptr;      // (ahead: the layer's calls)
       int* keep8 = p.ahead && p.ahead_mode ? C->hist[layer][ps->h_seen[layer] & (bandah::AH_DEPTH - 1)] : nullptr;
       uint8_t* xf = p.xf + (unsigned long long)ms * XF_BYTES;
+      // K31_BAND_ROWS_EARLY: this call's rows were announced and copied before its tag (ACT_ROWS): the work list alone
+      const bool pre = p.rows_early && ps->rows_tag[ms] == word;
       {                                // the request in one PCIe round trip: every load is issued before any is used
         constexpr int PER = MAXT * KQ1 * 8 / THREADS;
         static_assert(PER * THREADS == MAXT * KQ1 * 8 && MAXT * KQ1 <= THREADS && CALL_BYTES / 16 <= THREADS,
@@ -453,16 +518,20 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
         uint32_t sc = 0u;
         const int sg = tid / KQ1, skq = tid % KQ1;       // this thread's scale code: token sg, step skq
         if (tid < CALL_BYTES / 16) w = ld_volatile_u4(rq + REQ_CALL + 16 * tid);       // the work list
+        if (!pre) {
 #pragma unroll
-        for (int j = 0; j < PER; j++) {                  // the rows
-          const int idx = tid + j * THREADS, g = idx / (KQ1 * 8), r = idx % (KQ1 * 8);
-          v[j] = make_uint4(0, 0, 0, 0);
-          if (g < T) v[j] = ld_volatile_u4(rq + REQ_ROWS + g * ROW_IN + r * 16);
+          for (int j = 0; j < PER; j++) {                // the rows
+            const int idx = tid + j * THREADS, g = idx / (KQ1 * 8), r = idx % (KQ1 * 8);
+            v[j] = make_uint4(0, 0, 0, 0);
+            if (g < T) v[j] = ld_volatile_u4(rq + REQ_ROWS + g * ROW_IN + r * 16);
+          }
+          if (sg < T && sg < MAXT) sc = ld_volatile_u32(rq + REQ_ROWS + sg * ROW_IN + H + 4 * skq);
         }
-        if (sg < T && sg < MAXT) sc = ld_volatile_u32(rq + REQ_ROWS + sg * ROW_IN + H + 4 * skq);
         if (tid < CALL_BYTES / 16) {
           *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(list) + 16 * tid) = w;
           if (tid == 0) ps->n_exp = (int)w.x;
+          if (tid == 1 && pre)                           // (ints 4 .. 7: pad0 carries the announcement's key)
+            ps->rows_ok = (int)w.z == rows_key(ps->rows_fwd[ms]) ? 1 : 0;
           if (tid >= 2 && tid < 2 + MAXE / 4) {          // its slots (ints 8 .. 8 + MAXE): all inside the store,
             const unsigned long long ns = (unsigned long long)p.n_slots;     // whether the call uses them or not
             if (w.x >= ns || w.y >= ns || w.z >= ns || w.w >= ns) ps->bad = 1;
@@ -473,13 +542,20 @@ __device__ __forceinline__ void poller(const SvcParams& p, uint8_t* smem) {
             if (keep8 != nullptr) reinterpret_cast<uint4*>(keep8)[tid - 2] = w;
           }
         }
+        if (!pre) {
 #pragma unroll
-        for (int j = 0; j < PER; j++) {                  // token g's 128 B of step kq -> lanes 4g .. 4g + 3 of the
-          const int idx = tid + j * THREADS, g = idx / (KQ1 * 8), r = idx % (KQ1 * 8);       // step record
-          *reinterpret_cast<uint4*>(xf + (r >> 3) * BREC + g * 128 + (r & 7) * 16) = v[j];
+          for (int j = 0; j < PER; j++) {                // token g's 128 B of step kq -> lanes 4g .. 4g + 3 of the
+            const int idx = tid + j * THREADS, g = idx / (KQ1 * 8), r = idx % (KQ1 * 8);     // step record
+            *reinterpret_cast<uint4*>(xf + (r >> 3) * BREC + g * 128 + (r & 7) * 16) = v[j];
+          }
+          if (sg < MAXT) *reinterpret_cast<uint32_t*>(xf + skq * BREC + 1024 + 4 * sg) = sc;
         }
-        if (sg < MAXT) *reinterpret_cast<uint32_t*>(xf + skq * BREC + 1024 + 4 * sg) = sc;
       }
+      if (pre) {                       // the rows copied were another call's (a call that sent nothing left its seq and
+        __syncthreads();               // its announcement to this one: the forward key tells): this call's now
+        if (!ps->rows_ok) rows_into(rq, xf, T);
+      }
+      if (tid == 0) ps->rows_tag[ms] = 0ull;            // (the slot's input is this call's from here on)
       __threadfence();
       __syncthreads();
       if (tid == 0) {
@@ -901,7 +977,10 @@ struct RtxSvc {
   unsigned long long repack_after_ns, repack_idle_ns, pipe, ahead, hint_issuers, hint_burst;
   unsigned long long ahead_mode, ahead_depth, ahead_decay;   // K31_BAND_AHEAD_MODE (0: today's list), its depth and g
   void* fol; void* foln;               // mode 2: the follower table (uint32 [n_slots][8], [n_slots]; zero at first)
+  unsigned long long rows_early;       // K31_BAND_ROWS_EARLY (1.10 item M3; service.py: the environment)
 };
+// the RtxSvc this build reads (service.py checks it: a library without this export reads no rows_early)
+int rtxband_svc_args_bytes(void) { return (int)sizeof(RtxSvc); }
 
 // K31_BAND_AHEAD_MODE's log of lists in the control block: [byte offset of the count word, of the lists, lists kept,
 // words a list] (the lists: int32 [64][2 + 16]: layer, count, slots; the count word: lists made since the launch)
@@ -943,7 +1022,7 @@ int rtxband_svc_launch(const RtxSvc* h, int grid) {
   SvcParams p{(uint8_t*)h->seg, (uint8_t*)h->store, (uint8_t*)h->sbase, (uint8_t*)h->xf, (uint8_t*)h->aq,
               (float*)h->ypart, (Ctl*)h->ctl, (const uint8_t*)h->landing, h->idle_limit_ns, h->wait_limit_ns,
               h->n_slots, h->repack_after_ns, h->repack_idle_ns, h->pipe, h->ahead, h->hint_issuers, h->hint_burst,
-              h->ahead_mode, h->ahead_depth, h->ahead_decay, (uint32_t*)h->fol, (uint32_t*)h->foln};
+              h->ahead_mode, h->ahead_depth, h->ahead_decay, (uint32_t*)h->fol, (uint32_t*)h->foln, h->rows_early};
   if (h->ahead_mode > 2 || (h->ahead_mode != 0 && h->ahead == 0) || (h->ahead_mode == 2 && (h->fol == nullptr ||
       h->foln == nullptr || h->n_slots >= 65535)))
     return (int)cudaErrorInvalidValue;           // (mode 1 / 2 need a list size; mode 2 its table and 16-bit slots)

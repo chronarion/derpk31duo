@@ -20,6 +20,14 @@ RING8 = int(os.environ.get("K31_HQ_RING8", "0"))
 # 15 us for one of the merged kernel's SMs (tests/test_hq_gpu.py)
 CARVEOUT = os.environ.get("K31_CARVEOUT", "0") == "1"
 EARLY = ON and os.environ.get("K31_HQ_EARLY", "0") == "1"
+# K31_HQ_EARLY_DSA=1 (2.0, off until measured; with K31_HQ_EARLY): the DSA chain's layers (dsachain.run, K31_DSA_CHAIN) mark
+# their routing front too, after the value kernel's launch and before o_proj's, as kdaheads.forward and dsa_fused do, so
+# the front of the 24 full-attention layers starts beside o_proj instead of with the layer's h (its dry pass then runs
+# beside o_proj, not beside the merged kernel). The same picks and bits; only the front's start moves. 0: as 1.9.1.
+EARLY_DSA_ENV = os.environ.get("K31_HQ_EARLY_DSA", "0")              # (0 by default until measured; duo.env sets it)
+if EARLY_DSA_ENV not in ("0", "1"):
+    raise RuntimeError(f"K31_HQ_EARLY_DSA={EARLY_DSA_ENV}: 0 (as 1.9.1) or 1")
+EARLY_DSA = EARLY and EARLY_DSA_ENV == "1"
 # K31_HQ_PIECES=1 (docs/hq.md, "h in pieces"; 0, the default: as 1.9): the merged kernel takes h in two copies, first the
 # words its blocks' first rounds read, and makes h's f16 pairs as each lane reads them instead of in a pass over h before
 # its first round. The same bits (unit HQSTEP's variant 2 and tests/test_hq_pieces.py); form 2 only

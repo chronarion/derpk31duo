@@ -130,6 +130,20 @@ typedef struct ibv_mr *(*dv_reg_fn)(struct ibv_pd *pd, uint64_t offset, size_t l
 typedef int (*dv_path_fn)(struct ibv_context *context, char *buf, size_t buf_len);
 static dv_reg_fn dv_reg = nullptr;
 static dv_path_fn dv_path = nullptr;
+// 2.0 (G): DEVX, looked up the same way (rdma-core 21 and later), for the card's own answer to the ordering question
+// (duo_qp_card_order). mlx5dv_context_attr: flags, comp_mask, then (rdma-core 58) fds, read only under its comp_mask bit
+struct k31_dv_ctx_attr {
+  uint32_t flags;
+  uint64_t comp_mask;
+  void *fds;
+};
+static const uint32_t K31_DV_CTX_DEVX = 1u << 0;            // MLX5DV_CONTEXT_FLAGS_DEVX (mlx5dv.h)
+typedef struct ibv_context *(*dv_open_fn)(struct ibv_device *device, struct k31_dv_ctx_attr *attr);
+typedef int (*dv_gcmd_fn)(struct ibv_context *context, const void *in, size_t inlen, void *out, size_t outlen);
+typedef int (*dv_qpq_fn)(struct ibv_qp *qp, const void *in, size_t inlen, void *out, size_t outlen);
+static dv_open_fn dv_open = nullptr;
+static dv_gcmd_fn dv_gcmd = nullptr;
+static dv_qpq_fn dv_qpq = nullptr;
 static pthread_once_t dv_once = PTHREAD_ONCE_INIT;
 static const int DV_DATA_DIRECT = 1 << 0;                 // MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT (mlx5_api.h)
 static std::atomic<long long> g_dd_regs{0}, g_plain_regs{0};
@@ -146,6 +160,9 @@ static void dv_load_once() {
   if (!h) return;
   dv_reg = (dv_reg_fn)dlsym(h, "mlx5dv_reg_dmabuf_mr");
   dv_path = (dv_path_fn)dlsym(h, "mlx5dv_get_data_direct_sysfs_path");
+  dv_open = (dv_open_fn)dlsym(h, "mlx5dv_open_device");
+  dv_gcmd = (dv_gcmd_fn)dlsym(h, "mlx5dv_devx_general_cmd");
+  dv_qpq = (dv_qpq_fn)dlsym(h, "mlx5dv_devx_qp_query");
 }
 
 static void dv_load() { pthread_once(&dv_once, dv_load_once); }   // (two stations' threads in one test process)
@@ -392,6 +409,146 @@ extern "C" void duo_qp_destroy(duo_qp *q) {
   delete q;
 }
 
+// ------------------------------------------------------------------------------------ 2.0 (G): the card's answer
+// ibv_query_qp_data_in_order answers 0 on any non-x86 host before rdma-core 60 without asking the card (libibverbs/
+// verbs.c: "only supported for x86 architectures"), so the start-up line reads "no guarantee" on Grace whatever the card
+// does. mlx5 itself answers from two bits read through DEVX, which this reads directly (information only: nothing in
+// the exchanges depends on it): the device's qp_data_in_order capability (QUERY_HCA_CAP, general capabilities,
+// current) and the queue pair context's data_in_order bit (QUERY_QP), the two rdma-core's mlx5_query_qp_data_in_order
+// reads. QUERY_QP needs a context opened with DEVX: when this queue pair's is not, a probe queue pair of the same
+// device, port and GID index is made on a DEVX context, moved to RTS on the card's loopback, read and torn down again.
+// The layouts are the PRM's (rdma-core providers/mlx5/mlx5_ifc.h): big-endian words, bit offsets counted from a
+// structure's first byte, most significant bit first.
+static const uint16_t PRM_OP_QUERY_HCA_CAP = 0x100, PRM_OP_QUERY_QP = 0x50b;
+static const size_t PRM_IN = 16;                        // query_hca_cap_in, query_qp_in
+static const size_t PRM_CAP_OUT = 16 + 4096;            // query_hca_cap_out: 16 bytes, then the capability union
+static const size_t PRM_QP_OUT = 272;                   // query_qp_out without its pas (0x880 bits)
+static const uint32_t PRM_CAP_AT = 0x80;                // query_hca_cap_out.capability
+static const uint32_t PRM_CAP_QP_DATA_IN_ORDER = 0x62;  // cmd_hca_cap: reserved_at_60[0x2], qp_data_in_order[0x1]
+static const uint32_t PRM_QPC_AT = 0xc0;                // query_qp_out.qpc (after opt_param_mask and reserved_at_a0)
+static const uint32_t PRM_QPC_DATA_IN_ORDER = 0x5a;     // qpc: ... reserved_at_55[0x3], ts_format[0x2], data_in_order[0x1]
+
+static int prm_bit(const uint8_t *p, uint32_t off) { return (p[off >> 3] >> (7 - (off & 7))) & 1; }
+
+static void prm_query_cap_in(uint8_t *in) {    // the opcode; op_mod (MLX5_CAP_GENERAL << 1) | HCA_CAP_OPMOD_GET_CUR
+  memset(in, 0, PRM_IN);
+  in[0] = (uint8_t)(PRM_OP_QUERY_HCA_CAP >> 8);
+  in[1] = (uint8_t)(PRM_OP_QUERY_HCA_CAP & 0xff);
+  in[7] = 1;
+}
+
+static void prm_query_qp_in(uint8_t *in, uint32_t qpn) {   // the opcode; qpn in bits 0x48-0x5f
+  memset(in, 0, PRM_IN);
+  in[0] = (uint8_t)(PRM_OP_QUERY_QP >> 8);
+  in[1] = (uint8_t)(PRM_OP_QUERY_QP & 0xff);
+  in[9] = (uint8_t)(qpn >> 16);
+  in[10] = (uint8_t)(qpn >> 8);
+  in[11] = (uint8_t)qpn;
+}
+
+// a command's outcome: 0 done; else -1, the call's errno or the firmware's status and syndrome in why
+static int prm_done(int rc, const uint8_t *out, const char *what, char *why, size_t len) {
+  if (rc != 0) {
+    snprintf(why, len, "%s: %s", what, strerror(rc > 0 ? rc : errno));
+    return -1;
+  }
+  if (out[0] != 0) {
+    snprintf(why, len, "%s: status 0x%x, syndrome 0x%08x", what, out[0],
+             (unsigned)out[4] << 24 | (unsigned)out[5] << 16 | (unsigned)out[6] << 8 | (unsigned)out[7]);
+    return -1;
+  }
+  return 0;
+}
+
+// the capability (on ctx) and the queue pair's bit (qp); 1 when QUERY_QP was read
+static int card_read(struct ibv_context *ctx, struct ibv_qp *qp, int *qpc, int *cap, char *why, size_t len) {
+  static uint8_t out[PRM_CAP_OUT];                      // (4 KiB: off the stack; callers hold card_mu)
+  uint8_t in[PRM_IN];
+  char w[160] = "";
+  prm_query_cap_in(in);
+  memset(out, 0, sizeof out);
+  if (prm_done(dv_gcmd(ctx, in, sizeof in, out, sizeof out), out, "QUERY_HCA_CAP", w, sizeof w) == 0)
+    *cap = prm_bit(out, PRM_CAP_AT + PRM_CAP_QP_DATA_IN_ORDER);
+  prm_query_qp_in(in, qp->qp_num);
+  memset(out, 0, PRM_QP_OUT);
+  if (prm_done(dv_qpq(qp, in, sizeof in, out, PRM_QP_OUT), out, "QUERY_QP", why, len) != 0) {
+    if (w[0]) {                                         // (both refused: say both)
+      const size_t n = strlen(why);
+      snprintf(why + n, len > n ? len - n : 0, "; %s", w);
+    }
+    return 0;
+  }
+  *qpc = prm_bit(out, PRM_QPC_AT + PRM_QPC_DATA_IN_ORDER);
+  return 1;
+}
+
+// a probe queue pair on a DEVX context of q's device (its port, GID index and MTU, the attributes duo_qp_create and
+// duo_qp_loopback give every queue pair), moved to RTS on the card's loopback, read, then torn down
+static int card_probe(duo_qp *q, int *qpc, int *cap, char *why, size_t len) {
+  struct k31_dv_ctx_attr at;
+  memset(&at, 0, sizeof at);
+  at.flags = K31_DV_CTX_DEVX;
+  struct ibv_context *ctx = dv_open(q->d->ctx->device, &at);
+  if (ctx == nullptr) {
+    snprintf(why, len, "no DEVX context (mlx5dv_open_device: %s)", strerror(errno));
+    return 0;
+  }
+  duo_dev probe;
+  probe.ctx = ctx;
+  probe.port = q->d->port;
+  probe.gid_index = q->d->gid_index;
+  probe.gid = q->d->gid;                                // (the port's GID table is the device's, alike on every context)
+  probe.mtu = q->d->mtu;
+  probe.pd = ibv_alloc_pd(ctx);
+  int got = 0;
+  if (probe.pd == nullptr) {
+    snprintf(why, len, "the probe's ibv_alloc_pd: %s", strerror(errno));
+  } else {
+    duo_qp *p = duo_qp_create(&probe, 4);
+    if (p == nullptr || duo_qp_loopback(p) != 0)
+      snprintf(why, len, "the probe queue pair: %s", g_err);
+    else
+      got = card_read(ctx, p->qp, qpc, cap, why, len);
+    duo_qp_destroy(p);
+    ibv_dealloc_pd(probe.pd);
+  }
+  ibv_close_device(ctx);
+  return got;
+}
+
+static pthread_mutex_t card_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// *qpc the queue pair context's data_in_order bit, *cap the device's qp_data_in_order capability (1 or 0; -1 not read);
+// how: where they were read, or why not. 1 when *qpc was read
+extern "C" int duo_qp_card_order(duo_qp *q, int *qpc, int *cap, char *how, int len) {
+  *qpc = *cap = -1;
+  if (how == nullptr || len <= 0) return 0;
+  how[0] = 0;
+  if (q == nullptr || q->qp == nullptr || q->d == nullptr || q->d->ctx == nullptr) {
+    snprintf(how, (size_t)len, "no queue pair");
+    return 0;
+  }
+  dv_load();
+  if (dv_gcmd == nullptr || dv_qpq == nullptr) {
+    snprintf(how, (size_t)len, "this libmlx5 has no DEVX");
+    return 0;
+  }
+  pthread_mutex_lock(&card_mu);
+  char why[200] = "", why2[200] = "";
+  int got = card_read(q->d->ctx, q->qp, qpc, cap, why, sizeof why);
+  if (got) {
+    snprintf(how, (size_t)len, "read on this queue pair through DEVX");
+  } else if (dv_open == nullptr) {
+    snprintf(how, (size_t)len, "this queue pair's context refused DEVX (%s); this libmlx5 has no mlx5dv_open_device", why);
+  } else if ((got = card_probe(q, qpc, cap, why2, sizeof why2)) != 0) {
+    snprintf(how, (size_t)len, "read on a probe queue pair of this port through DEVX (this queue pair's context: %s)", why);
+  } else {
+    snprintf(how, (size_t)len, "not read (this queue pair's context: %s; the probe: %s)", why, why2);
+  }
+  pthread_mutex_unlock(&card_mu);
+  return got;
+}
+
 extern "C" int duo_poll(duo_qp *q) {
   struct ibv_wc wc[16];
   int got = 0;
@@ -482,6 +639,12 @@ struct duo_proxy {
   std::atomic<int> failed{0};
   std::atomic<uint64_t> posts{0};
   std::atomic<uint64_t> parts{0};   // of them, by their part flags
+  // 2.0, tests only (duo_proxy_tear): the tear_left-th message from now to destination offset tear_off leaves without
+  // its first tear_skip bytes; tears counts those made
+  std::atomic<uint64_t> tear_left{0};
+  std::atomic<uint64_t> tear_off{~0ull};
+  std::atomic<uint32_t> tear_skip{0};
+  std::atomic<uint64_t> tears{0};
 };
 
 static void *proxy_main(void *arg) {
@@ -505,9 +668,18 @@ static void *proxy_main(void *arg) {
     dead = true;
   };
   auto write_all = [&](const duo_chan2 &c, uint32_t src_off, uint64_t dst_off, uint32_t len, bool is_part) -> bool {
+    uint32_t skip = 0;                                          // (tests only: duo_proxy_tear; one load when unarmed)
+    if (__builtin_expect(p->tear_left.load(std::memory_order_acquire) != 0, 0) &&
+        dst_off == p->tear_off.load(std::memory_order_relaxed) && p->tear_left.fetch_sub(1) == 1) {
+      const uint32_t s = p->tear_skip.load(std::memory_order_relaxed);
+      if (s > 0 && s < len) {
+        skip = s;
+        p->tears.fetch_add(1);
+      }
+    }
     for (int j = 0; j < c.ndests; j++) {
       const duo_dest &t = c.dests[j];
-      if (duo_write(t.qp, t.src, src_off, t.dst_addr + dst_off, t.rkey, len, 0)) {
+      if (duo_write(t.qp, t.src, src_off + skip, t.dst_addr + dst_off + skip, t.rkey, len - skip, 0)) {
         fail_proxy();
         return false;
       }
@@ -672,6 +844,19 @@ extern "C" duo_proxy *duo_proxy_start(const duo_chan *chans, int nchans, int cor
 
 extern "C" uint64_t duo_proxy_posts(duo_proxy *p) { return p->posts.load(); }
 extern "C" uint64_t duo_proxy_parts(duo_proxy *p) { return p->parts.load(); }
+
+// 2.0, tests only (the forced-fault units, K31_LS_TEAR): the n-th message this proxy posts from now on to destination
+// offset dst_off (in the peer's region, any channel) leaves without its first `skip` bytes, so the peer's landing slot
+// keeps its earlier bytes there under a fresh trailer: a torn landing, made on purpose. n 0 disarms; a skip of the whole
+// message or more tears nothing. duo_proxy_tears: how many it made
+extern "C" void duo_proxy_tear(duo_proxy *p, uint64_t dst_off, uint32_t skip, uint64_t n) {
+  if (p == nullptr) return;
+  p->tear_left.store(0, std::memory_order_release);
+  p->tear_off.store(dst_off, std::memory_order_relaxed);
+  p->tear_skip.store(skip, std::memory_order_relaxed);
+  p->tear_left.store(n, std::memory_order_release);
+}
+extern "C" uint64_t duo_proxy_tears(duo_proxy *p) { return p != nullptr ? p->tears.load() : 0; }
 extern "C" int duo_proxy_failed(duo_proxy *p) { return p->failed.load(); }
 
 extern "C" void duo_proxy_stop(duo_proxy *p) {

@@ -129,6 +129,44 @@ HINT_ASIDE = os.environ.get("K31_BAND_HINT", "0") == "2"
 # after it (L13c, where MegaMoE's blocks are placed as soon as the routing is done)
 SEND_AUX = os.environ.get("K31_BAND_SEND_AUX", "0") == "1" and os.environ.get("K31_FRONT_HINT", "0") == "1"
 _FWORD: list = [None]
+# K31_FRONT_EARLY=1 (1.10 item M4, off by default; with K31_BAND_SEND_AUX; docs/rtx-answer.md 16): the routing front
+# publishes the call's picks and weights on a word of their own right after its step 3a (warp 12, idle there: k31front.cu
+# front_early), the second word of the call's _FWORD slot, and the band's send plans from that word instead of the front's
+# own, which comes after the staging slots, the rows and MegaMoE's index half (~3.5 us later at 5 rows: TR19's stamps
+# [20] -> [21]). Only the send's cut picks' mean sum (K31_FIN_WORD) needs the rows: it reads them after the tag, behind the
+# front's own word (rtxband_fused.cu FrontWait.rword). The stager and MegaMoE keep the front's word. The same bits.
+FRONT_EARLY = SEND_AUX and os.environ.get("K31_FRONT_EARLY", "0") == "1"
+
+
+def _early_of(done):
+    """K31_FRONT_EARLY: the early word's address for a call's done word (done: _front_word's tuple or None), or None."""
+    return done[0] + 8 if FRONT_EARLY and done is not None else None
+
+
+def _send_wait(fsaid, early):
+    """The send's FrontWait fields: fsaid (said()'s word, counter and tag, with K31_HQ's latent rows' word and the stamps
+    row), early (said_early()'s address or None). With the early word the send waits for it and reads the cut picks' rows
+    behind the front's own word (rword)."""
+    if early is None:
+        return fsaid
+    f = tuple(fsaid) + (None, None, 0)[len(fsaid) - 3:] if len(fsaid) < 6 else tuple(fsaid)
+    return (early,) + f[1:6] + (f[0],)
+
+
+# K31_BAND_ROWS_EARLY=1 (1.10 items M1 + M3, off by default; with K31_BAND_SEND_AUX; docs/rtx-answer.md 17): the send's
+# quantizing threads store the rows into their request slot, fence them and announce them in the doorbell line
+# (band_mailbox.h DOOR_ROWS) while its plan still runs; the RTX's poller copies them then, and at the tag only the work
+# list (rtxband_svc.cu ACT_ROWS; the sidecar takes the same variable: k31.sh). The same request bytes and the same bits.
+ROWS_EARLY = SEND_AUX and os.environ.get("K31_BAND_ROWS_EARLY", "0") == "1"
+
+
+def _send_rows(fsaid):
+    """K31_BAND_ROWS_EARLY: the send's FrontWait fields with rflags bit 0 (fsaid: 3, 6 or 7 of them, _send_wait's)."""
+    if not ROWS_EARLY:
+        return fsaid
+    f = tuple(fsaid)
+    f = f + (None, None, 0, None)[len(f) - 3:] if len(f) < 7 else f      # (xword, stamps, mask, rword)
+    return f[:7] + (1,)
 # K31_FIN_MEAN=1 (docs/tail.md): the finish of a lockstep call launched ahead (K31_LS_UP_AHEAD, K31_BAND_FIN_ROWS) makes
 # the cut picks' mean sum itself: the kernel that did could seldom get on an SM before MegaMoE ended, and the finish waited
 FIN_MEAN = os.environ.get("K31_FIN_MEAN", "0") == "1"
@@ -1379,12 +1417,17 @@ def _forward(self, hidden_states, topk_weights, topk_ids, shared_experts=None):
             send_aux = fsaid is not None
             if hqc is not None:                          # behind the front and the stager, on their stream (below); the
                 bs = hqc["stream"]                       # latent rows by the merged kernel's word
-                if fsaid is not None:
-                    fsaid = (*fsaid, hqc["word"])
+                if fsaid is not None:                    # (K31_LS_STAMPS: the send stamps its points in the call's row)
+                    srow = _LS[0].stamp_row(st.idx) if _LS[0] is not None else None
+                    fsaid = (*fsaid, hqc["word"], *(srow if srow is not None else (None, 0)))
             elif send_aux:
                 bs = _LD["stream"]
             else:
                 bs.wait_stream(main)
+            if send_aux and FRONT_EARLY:                 # K31_FRONT_EARLY: the plan from the early word (when the front
+                fsaid = _send_wait(fsaid, _nop().said_early(st.idx, T))   # made one), the rows behind the front's
+            if send_aux and ROWS_EARLY:                  # K31_BAND_ROWS_EARLY: the rows into their slot as they are made
+                fsaid = _send_rows(fsaid)
             if BAND_HINT and fz is not None and fz.has_hint:   # the plan + hint before the latent down's wait
                 hs = bs
                 fhint = FRONT_HINT and NOPREP and _nop().hinted(st.idx, T)   # the front kernel made them
@@ -2304,6 +2347,19 @@ def _bind_band(dev) -> None:
         # band finish loads all of a thread's result rows before it adds them, one host round trip instead of ~5)
         _BAND["fused"] = band.Fused(os.path.join(os.path.dirname(BAND_LIB),
                                                  os.environ.get("K31_BAND_FUSED_LIB", "librtxband_fused.so")), gb)
+        if FRONT_EARLY and not (_BAND["fused"].has_front and
+                                hasattr(_BAND["fused"].lib, "rtxband_fused_front_wait_bytes")):
+            raise RuntimeError("K31_FRONT_EARLY=1: the fused band library has no send that reads the front's own word "
+                               "after the early one (FrontWait.rword; rebuild it: ./build.sh)")
+        if FRONT_EARLY:
+            _LOG("K31_FRONT_EARLY: the band's send plans from the routing front's early word (its picks after step 3a), "
+                 "the cut picks' rows after the tag behind the front's own word")
+        if ROWS_EARLY and not hasattr(_BAND["fused"].lib, "rtxband_fused_front_rflags_offset"):
+            raise RuntimeError("K31_BAND_ROWS_EARLY=1: the fused band library has no send that stores the rows early "
+                               "(FrontWait.rflags; rebuild it: ./build.sh)")
+        if ROWS_EARLY:
+            _LOG("K31_BAND_ROWS_EARLY: the band's send stores its rows and announces them (DOOR_ROWS) as soon as they are "
+                 "made, the work list at the tag; the RTX copies the rows before the tag (the sidecar takes the same switch)")
     if band.BAND_PRIOR:
         _bind_prior()
     _BAND["stats"] = torch.zeros((max(LAYERS) + 1, 3), dtype=torch.int32, device=dev)
@@ -2480,7 +2536,7 @@ def _hq_call(moe, h, side, box):
     done = _front_word(ls, st, T)
     with torch.cuda.stream(aux):                         # the routing front beside it
         r = _nop().front(moe, None, mine=ls.mine[ls.j[st.idx]], psrc=_RESP.PLAN, band=_front_band(st, T),
-                         done=done, acc=(acc, hq.layout()), stamps=ls.stamp_row(st.idx))
+                         done=done, acc=(acc, hq.layout()), stamps=ls.stamp_row(st.idx), early=_early_of(done))
         if r is None:
             raise RuntimeError("K31_HQ: the routing front did not take a call it was ready for")
         fev.record(aux)
@@ -3621,7 +3677,7 @@ def _patch_model(module) -> None:
                 ls, st_ = _ls(), moe.experts._k31
                 r = _nop().front(moe, logits, mine=ls.mine[ls.j[st_.idx]] if ls is not None else None,
                                  psrc=ls is not None and _RESP.PLAN, band=_front_band(st_, h.shape[0]),
-                                 done=_front_word(ls, st_, h.shape[0])) \
+                                 done=_front_word(ls, st_, h.shape[0]), early=_early_of(_front_word(ls, st_, h.shape[0]))) \
                     if _RCAP[0] is None and _RPRI[0] is None and _RRES[0] is None else None
             else:
                 r = _nop().route(moe, h, logits, LAM) if nop else None   # top-k + unitk + MegaMoE's routing inputs

@@ -71,16 +71,67 @@ TAG_G, TAG_S1, TAG_S1B, TAG_S2, TAG_D, TAG_M = 240, 241, 242, 243, 244, 245
 MLP0 = os.environ.get("K31_LS_MLP0", "0") == "1"   # the dense layer's MLP by halves (mlp0.py)
 TAG_L = (246, 247, 248, 249, 250)
 TAG_V = (251, 252)                                 # K31_VERIFY1=3's two messages
+# 2.0 (B, the head's last unchecked messages): between two stations path G's message carries the payload's digests
+# and the sender's head input checksums by chunk, and a tail with its invalid flag (vsx.cu ring_chunks / gather_chunks:
+# compared chunk by chunk where the receiver copies them), and a step whose head neither station splits (one logits
+# row, more than K31_LS_VSPLIT_ROWS) exchanges a verdict word of its own (TAG_W, vsx.cu ring_chk / verdict_check, with
+# verify1.cu's 48-byte trailer): a torn last message of a step is counted before its tokens are taken.
+# K31_LS_VSPLIT_CHECK=0: 1.9.1's forms (no verdict, path G's 16-byte trailer); the handshake's magic says which, so
+# both stations run the same
+CHECK = os.environ.get("K31_LS_VSPLIT_CHECK", "1") != "0"
+TAG_W = 253
 TAGS = (TAG_G, TAG_S1, TAG_S1B, TAG_S2) + ((TAG_D,) if DRAFT else ()) + ((TAG_M,) if MLP0 else ()) + \
-    (TAG_L if DRAFT_MLP else ()) + (TAG_V if VERIFY else ())
-RING_TAGS = ((TAG_G, TAG_D, TAG_M) if RINGS else ()) + TAG_L + TAG_V
+    (TAG_L if DRAFT_MLP else ()) + (TAG_V if VERIFY else ()) + ((TAG_W,) if CHECK else ())
+RING_TAGS = ((TAG_G, TAG_D, TAG_M) if RINGS else ()) + TAG_L + TAG_V + ((TAG_W,) if RING else ())
+TR_BYTES = 48                                      # (2.0) the verdict's trailer, K31_VERIFY1=2's path G's (vsx.cu VSX_TR)
+W_BYTES = 16                                       # the verdict's payload: {rows, 0, 0, 0}
+# (2.0, B192U2's +11 us) path G's checked message by chunks (vsx.cu k_vsx_ring_chunks / k_vsx_assemble_chunks): the
+# payload's and the head input's sums by chunks of VSX_CH 16-byte units, carried after the payload and compared by
+# chunk where the receiver copies them; the slots are sized for head inputs up to HEAD_K_MAX wide, and a station keeps
+# its own head checksums for up to HCKS_CHUNKS chunks
+VSX_CH = 1024
+HEAD_K_MAX = 8192
+HCKS_CHUNKS = 1024
+
+
+def nch(units: int) -> int:
+    """Chunks of VSX_CH units (vsx.cu vsx_nch)."""
+    return (units + VSX_CH - 1) // VSX_CH
+
+
+def trc_bytes(n: int, hunits: int) -> int:
+    """Path G's checked trailer by chunks after an n-byte payload (vsx.cu vsx_trc_bytes): the payload's chunk digests,
+    the head input's chunk checksums (hunits 16-byte units of its BF16 rows), then meta, mcheck, 0, seq."""
+    return 16 * (nch(n // 16) + nch(hunits)) + 32
+
+
+def _fault(spec: str) -> dict:
+    """2.0 (B), tests only: K31_VSX_FAULT=KIND[@FORWARD][,KIND...] -> {tag: (kind, forward)}. gflip / wflip: a word of
+    this station's path G message / verdict word flipped after its digest; gcks / wcks: its head checksum sent off by
+    one; ginvalid / winvalid: its invalid flag set; at the lockstep forward FORWARD (every forward without @). vsx.cu
+    VSX_FAULT_*; TorchWire applies them to every message of the tag."""
+    kinds = {"flip": 1, "cks": 2, "invalid": 3}
+    out = {}
+    for part in filter(None, (p.strip() for p in spec.split(","))):
+        k, _, fwd = part.partition("@")
+        if len(k) < 2 or k[0] not in "gw" or k[1:] not in kinds or (fwd and not fwd.lstrip("-").isdigit()):
+            raise RuntimeError(f"K31_VSX_FAULT={spec!r}: KIND[@FORWARD] with KIND one of gflip, gcks, ginvalid, wflip, "
+                               "wcks, winvalid (tests only)")
+        out[TAG_G if k[0] == "g" else TAG_W] = (kinds[k[1:]], int(fwd) if fwd else -1)
+    return out
+
+
+VSX_FAULT = _fault(os.environ.get("K31_VSX_FAULT", ""))
 M_BYTES = 8 * 7168 * 2                             # K31_LS_MLP0's largest message
 L_BYTES = 8 * 7168 * 4 + 32                        # K31_LS_DRAFT_MLP's (FP32 rows, shi8.cu's trailer)
 STATS_BLOCK, RESAMPLE_BLOCK = 8192, 1024          # rejection_sampler_utils's VOCAB_BLOCK_SIZE, RESAMPLE_BLOCK_SIZE
 MAX_RANKS = 8
 # "VSP1" (N = 2 wire-compatible handshake); 1.9.1 (H6) changed the sampling messages' trailer (verify1.cu TR_BYTES), so a
-# station of 1.9.1 with K31_VERIFY1=3 and one before it do not connect ("VST1")
-MAGIC = 0x56535431 if os.environ.get("K31_VERIFY1", "0") == "3" else 0x56535031
+# station of 1.9.1 with K31_VERIFY1=3 and one before it do not connect ("VST1"); 2.0 (B) path G's checked message by
+# chunks and the verdict word ("VST3", "VSP4"; "VST2" / "VSP3" were the single digest's, units only;
+# K31_LS_VSPLIT_CHECK=0 keeps 1.9.1's magic and forms)
+MAGIC = (0x56535433 if os.environ.get("K31_VERIFY1", "0") == "3" else 0x56535034) if CHECK else \
+    (0x56535431 if os.environ.get("K31_VERIFY1", "0") == "3" else 0x56535031)
 # the wire's status words (16, mapped host memory; vsx.cu ST_*, verify1.cu WS_*): [0] receive timeouts, [1] rings that
 # waited, [2] rings that gave up, [3] sent, [4] received, [5] / [6] the last timeout's expected / found seq, and since 1.9.1
 # (H6) [7] head input mismatches, [8] payload or meta mismatches, [9] messages marked invalid by their sender, [12] / [13]
@@ -263,10 +314,82 @@ def ref_unpack_peer(buf, parts, rows, tok, peer_lo: int, peer_hi: int) -> None:
 
 
 # --------------------------------------------------------------------------------------------------------- the wires
+def ref_words(t) -> np.ndarray:
+    """A message's payload as vsx.cu digests it: its 32-bit words (little-endian), uint32."""
+    return t.detach().contiguous().view(-1).view(torch.int32).cpu().numpy().view(np.uint32).copy()
+
+
+def ref_digest_words(w: np.ndarray, meta: int) -> tuple:
+    """vsx.cu's (and verify1.cu's) digest of a payload's 32-bit words w_i: (sum w_i, sum (i + 1) w_i) mod 2^64, then the
+    meta word added in (dig0 += meta, dig1 += (n + 1) meta)."""
+    u = w.astype(np.uint64)
+    i1 = np.arange(1, u.size + 1, dtype=np.uint64)
+    d0 = int(u.sum(dtype=np.uint64))
+    d1 = int((u * i1).sum(dtype=np.uint64))                  # (uint64 arrays wrap: mod 2^64, as the kernels' sums)
+    return (d0 + meta) % 2**64, (d1 + (u.size + 1) * meta) % 2**64
+
+
+def ref_cks(h) -> tuple:
+    """k_cksum's two sums (duok.cu; vsx.cu ring_chk's head input checksum) over the BF16 words of rows h: (sum w_i,
+    sum (i + 1) w_i) mod 2^64."""
+    u = h.detach().contiguous().view(-1).view(torch.int16).cpu().numpy().view(np.uint16).astype(np.uint64)
+    i1 = np.arange(1, u.size + 1, dtype=np.uint64)
+    return int(u.sum(dtype=np.uint64)), int((u * i1).sum(dtype=np.uint64))
+
+
+def ref_meta(n: int, tag: int, flags: int = 0) -> int:
+    """A checked message's meta word: len | tag << 32 | flags << 48."""
+    return n | tag << 32 | flags << 48
+
+
+def _by_chunks(u: np.ndarray, per: int) -> list:
+    """(sum u_i, sum (i + 1) u_i) mod 2^64 for every `per` values of u (uint64), i the index in the whole of u."""
+    i1 = np.arange(1, u.size + 1, dtype=np.uint64)
+    return [(int(u[s:s + per].sum(dtype=np.uint64)), int((u[s:s + per] * i1[s:s + per]).sum(dtype=np.uint64)))
+            for s in range(0, u.size, per)]
+
+
+def ref_chunk_digests(w: np.ndarray) -> list:
+    """Path G's digests by chunk (vsx.cu k_vsx_ring_chunks): for every VSX_CH 16-byte units of the payload's 32-bit
+    words w_i, the chunk's share of ref_digest_words' sums (before the meta): its words at their index in the payload."""
+    return _by_chunks(w.astype(np.uint64), 4 * VSX_CH)
+
+
+def ref_chunk_cks(h) -> list:
+    """The head input checksum by chunk (k_vsx_ring_chunks' head items): for every VSX_CH 16-byte units of rows h, the
+    chunk's share of ref_cks' sums (its BF16 words at their index in the whole rows)."""
+    return _by_chunks(h.detach().contiguous().view(-1).view(torch.int16).cpu().numpy().view(np.uint16).astype(np.uint64),
+                      8 * VSX_CH)
+
+
+def ref_mcheck(meta: int, seq: int) -> int:
+    """The tail's tie of meta to the message's seq (vsx.cu vsx_mcheck), mod 2^64."""
+    return ((meta ^ 0x9E3779B97F4A7C15) * (seq | 1) + seq) % 2**64
+
+
+def _rows16(h):
+    """h contiguous and 16-byte aligned (vsx.cu's ring_chk reads the head's rows in 16-byte units)."""
+    h = h.contiguous()
+    return h if h.data_ptr() % 16 == 0 else h.clone()
+
+
+def _tail(s) -> str:
+    """The head's checks in a wire's line (s: its 16 status words): since 1.9.1 the sampling messages', since 2.0 path
+    G's and the verdict words' too."""
+    if not (s[WS_HEAD] or s[WS_PAYLOAD] or s[WS_PEER]):
+        return ""
+    q = s[WS_FIRST_SEQ] & 0xFFFFFFFF
+    return (f"; the head's checks (sampling messages, path G, verdict words): head inputs differed {s[WS_HEAD]}, "
+            f"payloads differed {s[WS_PAYLOAD]}, marked invalid by the other station {s[WS_PEER]} (the first: step "
+            f"{q >> 8} tag {q & 255}, kind {s[WS_FIRST_KIND]})")
+
+
 class TorchWire:
     """Two or more stations in one process (tests): each exchange hands this station's message to the peer's thread
     through a queue per tag and takes the peer's; GPU tensors carry an event, so the receiving stream waits for the
-    sender's."""
+    sender's. Two stations' path G and verdict words take vsx.cu's checks in their reference form (2.0, B:
+    _checked_chunks, _checked), counted into status words as CudaWire's; K31_VSX_FAULT's faults apply to every message
+    of their tag."""
 
     def __init__(self, n_ranks: int = 2, me: int = 0, V: int = 163840):
         self.n_ranks = int(n_ranks)
@@ -279,6 +402,11 @@ class TorchWire:
         self.peer = None
         self.peers = []
         self.sent = self.received = 0
+        self.meta = {t: queue.Queue() for t in TAGS}      # (2.0, B) a checked message's trailer fields
+        self.status = [0] * WS_WORDS                       # (... and its checks, counted as CudaWire's status words)
+        self.seen = (0, 0, 0, 0, 0)
+        self.fault = dict(VSX_FAULT)
+        self.nchk = 0                                      # checked messages so far (their "seq" in the first failure)
 
     @staticmethod
     def pair():
@@ -351,10 +479,95 @@ class TorchWire:
     def g_slot(self, T, H2, device):
         return torch.empty(T, H2, dtype=torch.bfloat16, device=device)
 
-    def g_exchange(self, T, mine, out, lo, plo=None) -> None:
+    def _checked(self, tag, payload, head, rows: int):
+        """2.0 (B): vsx.cu's checked message with the single digest (k_vsx_ring_chk) in reference form: the verdict
+        word's (payload None: its 16 bytes {rows, 0, 0, 0}); a payload tensor gives the single digest's path G, which
+        only K31_VERIFY1=2's g_post sends now (path G's own: _checked_chunks); head: the rows this station's head reads
+        (its checksum crosses), or None. The peer's fields are checked as the kernels check them, a failure counted into
+        the status words;
+        returns the peer's payload as it arrived (None for the verdict). A fault of the tag (K31_VSX_FAULT) changes
+        what the peer receives, not this station's own copy (a torn landing's shape)."""
+        kind = self.fault.get(tag, (0, -1))[0]
+        words = ref_words(payload) if payload is not None else np.array([rows, 0, 0, 0], dtype=np.uint32)
+        c = ref_cks(head) if head is not None else (0, 0)
+        flags = 1 if kind == 3 else 0
+        meta = ref_meta(4 * words.size, tag, flags)
+        d = ref_digest_words(words, meta)
+        send, sent_rows = payload, rows
+        if kind == 1:                                      # a word of what the peer receives changed after the digest
+            if payload is not None:
+                send = payload.clone()
+                send.view(-1).view(torch.int16)[1] ^= 1    # (bit 16 of word 0, as the kernel's flip)
+            else:
+                sent_rows = rows ^ 0x10000
+        sent_c = ((c[0] + 1) % 2**64, c[1]) if kind == 2 and head is not None else c
+        self.peer.meta[tag].put((sent_rows, sent_c, d, meta))
+        if payload is not None:
+            self._put(tag, send)
+        else:
+            self.sent += 1
+        rows_p, c_p, d_p, meta_p = self.meta[tag].get(timeout=600)
+        theirs = self._get(tag) if payload is not None else None
+        if theirs is None:
+            self.received += 1
+        w_p = ref_words(theirs) if theirs is not None else np.array([rows_p & 0xFFFFFFFF, 0, 0, 0], dtype=np.uint32)
+        n_p = 4 * w_p.size
+        bad = 0
+        if (meta_p & 0xFFFFFFFF) != n_p or (meta_p >> 32 & 0xFFFF) != tag or ref_digest_words(w_p, meta_p) != d_p or \
+                (theirs is None and rows_p != rows):
+            bad = WS_PAYLOAD
+        elif head is not None and c_p[0] != 0 and c_p != c:
+            bad = WS_HEAD
+        elif meta_p >> 48 & 1:
+            bad = WS_PEER
+        self.nchk += 1
+        if bad:
+            self.status[bad] += 1
+            if self.status[WS_FIRST_SEQ] == 0:
+                self.status[WS_FIRST_SEQ], self.status[WS_FIRST_KIND] = self.nchk * 256 + tag, bad
+        return theirs
+
+    def _checked_chunks(self, payload, head):
+        """2.0 (B): path G's message by chunks (vsx.cu k_vsx_ring_chunks / k_vsx_assemble_chunks) in reference form:
+        the payload's sums and the head input's by chunk cross with it, the receiver compares each chunk, the tail's
+        len, tag and invalid flag (its tie to seq, mcheck, guards a torn landing, which cannot happen here). A failure
+        is counted once a message, the payload's first, then the head input's, then the flag. Faults as _checked's,
+        the head checksum's on its first chunk."""
+        kind = self.fault.get(TAG_G, (0, -1))[0]
+        dg = ref_chunk_digests(ref_words(payload))
+        hc = ref_chunk_cks(head) if head is not None else []
+        meta = ref_meta(4 * ref_words(payload).size, TAG_G, 1 if kind == 3 else 0)
+        send = payload
+        if kind == 1:                                      # a word of what the peer receives changed after the digests
+            send = payload.clone()
+            send.view(-1).view(torch.int16)[1] ^= 1        # (bit 16 of word 0, as the kernel's flip)
+        sent_hc = [((hc[0][0] + 1) % 2**64, hc[0][1])] + hc[1:] if kind == 2 and hc else hc
+        self.peer.meta[TAG_G].put((dg, sent_hc, meta))
+        self._put(TAG_G, send)
+        dg_p, hc_p, meta_p = self.meta[TAG_G].get(timeout=600)
+        theirs = self._get(TAG_G)
+        w_p = ref_words(theirs)
+        bad = 0
+        if (meta_p & 0xFFFFFFFFFFFF) != (4 * w_p.size | TAG_G << 32) or ref_chunk_digests(w_p) != dg_p:
+            bad = WS_PAYLOAD
+        elif head is not None and hc_p and hc_p != hc:
+            bad = WS_HEAD
+        elif meta_p >> 48 & 1:
+            bad = WS_PEER
+        self.nchk += 1
+        if bad:
+            self.status[bad] += 1
+            if self.status[WS_FIRST_SEQ] == 0:
+                self.status[WS_FIRST_SEQ], self.status[WS_FIRST_KIND] = self.nchk * 256 + TAG_G, bad
+        return theirs
+
+    def g_exchange(self, T, mine, out, lo, plo=None, head=None) -> None:
         if self.n_ranks == 2:
-            self._put(TAG_G, mine)
-            theirs = self._get(TAG_G)
+            if CHECK:                                      # 2.0 (B): the checked form, by chunks
+                theirs = self._checked_chunks(mine, head)
+            else:
+                self._put(TAG_G, mine)
+                theirs = self._get(TAG_G)
             H2 = mine.shape[1]
             out[:, lo:lo + H2] = mine
             out[:, plo:plo + H2] = theirs
@@ -385,11 +598,25 @@ class TorchWire:
             plo_r, phi_r = self.ranges[r]
             out[:, plo_r:phi_r] = theirs[p]
 
+    # 2.0 (B): the verdict word of a step whose head is not split (CudaWire's: posted before the full head, checked
+    # after it; here the exchange and its checks happen at w_check)
+    def w_post(self, T, head=None) -> None:
+        pass
+
+    def w_check(self, T, head=None) -> None:
+        self._checked(TAG_W, None, head, int(T))
+
     def line(self) -> str:
-        return f"{self.sent} sent, {self.received} received"
+        return f"{self.sent} sent, {self.received} received" + _tail(self.status)
 
     def failure(self):
-        return None
+        """As CudaWire's: the head's checks counted since the last call (a message), else None."""
+        s = self.status
+        cur = (s[WS_TIMEOUT], s[WS_LOST], s[WS_HEAD], s[WS_PAYLOAD], s[WS_PEER])
+        if cur == self.seen:
+            return None
+        self.seen = cur
+        return self.line()
 
 
 class _Dev:
@@ -432,12 +659,14 @@ class CudaWire:
         a slot only two messages later, after the peer has answered the message in between, so the NIC has long read
         the slot's last message (one slot let a station that ran ahead rewrite a payload and trailer the NIC was still
         sending)."""
-        cap = {TAG_G: rows * H2 * 2 + 16,
+        cap = {TAG_G: rows * H2 * 2 + max(TR_BYTES, trc_bytes(rows * H2 * 2, rows * HEAD_K_MAX // 8)),   # (2.0:
+               # the checked trailer by chunks, K31_VERIFY1=2's 48 bytes; 16 bytes in 1.9.1's form)
                TAG_S1: rows * ((H2 // STATS_BLOCK) * 16 + 4) + 16,
                TAG_S1B: rows * (H2 // STATS_BLOCK) * 4 + 16,
                TAG_S2: rows * (H2 // RESAMPLE_BLOCK) * 16 + 16,
                TAG_D: DRAFT_ROWS * H2 * 2 + 16,
-               TAG_M: M_BYTES + 16, **{t: L_BYTES for t in TAG_L}, **{t: rows * 24 + 64 for t in TAG_V}}
+               TAG_M: M_BYTES + 16, **{t: L_BYTES for t in TAG_L}, **{t: rows * 24 + 64 for t in TAG_V},
+               TAG_W: W_BYTES + TR_BYTES}
         off, o = {}, 0
         for tag in TAGS:
             a = (cap[tag] + (1 << 16) - 1) >> 16 << 16
@@ -482,6 +711,17 @@ class CudaWire:
         # K31_LS_VSPLIT_FUSED: per tag, ns summed over its exchanges (start to ring, to the peer's trailer, to the end)
         # and their number, in mapped host memory
         self.spans_h, self.spans_d = lnk.host_alloc(len(TAGS) * 32) if FUSED else (0, 0)
+        # 2.0 (B): the checked messages' sums ([0:5] the sender's, [8:11] the receiver's; zero between messages), this
+        # station's own head input checksum, the lockstep's status words (the invalid flag), the tests' faults
+        self.acc = torch.zeros(16, dtype=torch.int64, device=device)
+        self.hcks = torch.zeros(2, dtype=torch.int64, device=device)
+        self.ls_status = None
+        self.fault = dict(VSX_FAULT)
+        # path G by chunks: the sender's blocks done, the invalid flag, the doorbell's last ring and whether the proxy
+        # had read it (ctl); this station's own head checksums by chunk (hcks_c); the receiver's count-once word (rflag)
+        self.ctl = torch.zeros(4, dtype=torch.int64, device=device)
+        self.hcks_c = torch.zeros(2 * HCKS_CHUNKS, dtype=torch.int64, device=device)
+        self.rflag = torch.zeros(1, dtype=torch.int64, device=device)
 
     @classmethod
     def connect(cls, ls, rows: int, H2: int, device, core: int = CORE, devname: str = DEVNAME, port_off: int = 1,
@@ -515,6 +755,10 @@ class CudaWire:
                 raise RuntimeError(f"K31_LS_VSPLIT: the peer's configuration {th} is not this station's {want} (version, "
                                    f"rows, half width, role, region)")
             q, rem = lnk.qp(d, sock, mr)
+            from .lockstep import _order_check             # (2.0: every queue pair's answer, this one's too)
+            from . import owner as _owner
+            _order_check(lnk, [q], [_owner.rank_name(1 - ls.me)], _owner.rank_name(ls.me), "the head's queue pair",
+                         devname or ls.devname)
             P = duolink.ctypes.pointer(mr)
             chans = [duolink.Chan(q, P, rem.addr + region, rem.rkey, bells_h + i * BB, RING if tag in RING_TAGS else 0)
                      for i, tag in enumerate(TAGS)]
@@ -527,6 +771,7 @@ class CudaWire:
             w = cls(lnk, mod, arena, arena + region, 0, region, off, cap,
                     {tag: bells_d + i * BB for i, tag in enumerate(TAGS)}, status, ls.seq.data_ptr(),
                     proxy, device, n_ranks=2, me=ls.me, V=V)
+            w.ls_status = getattr(ls, "status_d", None)    # (2.0: path G's and the verdict's invalid flag)
             w.keep = (d, mr, q, rem, sock, chans)
             w.moved, w.connect_s, w.core = moved, time.time() - t0, core
             return w
@@ -571,6 +816,10 @@ class CudaWire:
             ls._run_peers(lambda p: lnk.check(
                 lnk.lk.duo_qp_connect(qs[p], ls.socks[p], ctypes.byref(land_views[p]), ctypes.byref(rems[p])),
                 f"connect vsplit queue pair to peer rank {ls.peer_ranks[p]}"))
+            from .lockstep import _order_check             # (2.0: every queue pair's answer)
+            from . import owner as _owner
+            _order_check(lnk, qs, [_owner.rank_name(r) for r in ls.peer_ranks], _owner.rank_name(ls.me),
+                         "the head's queue pair")
         mr_ptrs = {key: ctypes.pointer(mr_) for key, mr_ in mrs.items()}
         dests = [duolink.Dest(qs[p], mr_ptrs[dev_keys[p]], rems[p].addr, rems[p].rkey) for p in range(n_peers)]
         chans2 = [duolink.make_chan2(dests, bells_h + i * BB, RING if tag in RING_TAGS else 0)
@@ -786,18 +1035,84 @@ class CudaWire:
              self.n_ranks, self.me, tag, self.seq_ptr, TIMEOUT_NS, self.status_d, ok.data_ptr())
         return self.mod.gather_fast_n(*a) if tag in RING_TAGS else self.mod.gather_n(*a, 0)
 
-    def g_exchange(self, T, mine, out, lo, plo=None) -> None:
+    def _kring(self, tag) -> int:
+        return RING if tag in RING_TAGS else 0
+
+    def _ring_chk(self, tag, off, n, head=None, verdict=-1) -> int:
+        """2.0 (B): the checked message of n bytes in the send slot at `off` (verdict >= 0: the verdict word of that
+        many rows, its 16 bytes written by the kernel), with the 48-byte trailer: the payload's digest, the head input
+        checksum of `head` (the rows this station's head reads, BF16, 16-byte aligned; None: none) and the invalid flag.
+        The same kernel keeps this station's own checksum (hcks) for its receive."""
+        _outside(tag)
+        hin, hw = (0, 0) if head is None else (head.data_ptr(), head.numel())
+        kind, fwd = self.fault.get(tag, (0, -1))
+        return self.mod.ring_chk(self.send_base + off, n, verdict, tag, self.seq_ptr, self.bell[tag], self._kring(tag),
+                                 self.ringst.data_ptr() + 16 * TAGS.index(tag), self.src_off0 + off, off, TIMEOUT_NS,
+                                 self.status_d, hin, hw, self.hcks.data_ptr(), self.ls_status or 0, self.acc.data_ptr(),
+                                 kind, fwd)
+
+    def _gather_chk(self, tag, off, out, T, half_bytes, first, head) -> int:
+        """2.0 (B): the wait for the peer's checked half, the whole rows and the checks (the head input checksum
+        compared with this station's own when `head` was given)."""
+        return self.mod.gather_chk(self.send_base + off, self.land_base + off, out.data_ptr(), T, half_bytes, first, tag,
+                                   self.seq_ptr, TIMEOUT_NS, self.status_d, self.ok.data_ptr(),
+                                   self.hcks.data_ptr() if head is not None else 0, self.acc.data_ptr() + 64)
+
+    def _ring_chunks(self, tag, off, n, head=None) -> int:
+        """2.0 (B): path G's checked message of n bytes in the send slot at `off`, by chunks (vsx.cu
+        k_vsx_ring_chunks): the payload's and the head input's (`head`: the rows this station's head reads, BF16,
+        16-byte aligned; None: none) sums by chunk after the payload, then the tail; this station's own head sums kept
+        (hcks_c) for its receive."""
+        _outside(tag)
+        hin, hw = (0, 0) if head is None else (head.data_ptr(), head.numel())
+        if n + trc_bytes(n, hw // 8) > self.cap[tag] or nch(hw // 8) > HCKS_CHUNKS:
+            raise RuntimeError(f"K31_LS_VSPLIT: a checked message of {n} B and a head of {hw} words for tag {tag} "
+                               f"(slot {self.cap[tag]} B, own head sums for {HCKS_CHUNKS} chunks)")
+        kind, fwd = self.fault.get(tag, (0, -1))
+        return self.mod.ring_chunks(self.send_base + off, n, tag, self.seq_ptr, self.bell[tag], self._kring(tag),
+                                    self.ringst.data_ptr() + 16 * TAGS.index(tag), self.src_off0 + off, off, TIMEOUT_NS,
+                                    self.status_d, hin, hw, self.hcks_c.data_ptr(), HCKS_CHUNKS, self.ls_status or 0,
+                                    self.ctl.data_ptr(), kind, fwd)
+
+    def _gather_chunks(self, tag, off, out, T, half_bytes, first, head) -> int:
+        """2.0 (B): the wait for the peer's message by chunks, the whole rows and the checks by chunk (the head input
+        compared with this station's own sums when `head` was given; its shape gives the message's layout, as the
+        sender's)."""
+        return self.mod.gather_chunks(self.send_base + off, self.land_base + off, out.data_ptr(), T, half_bytes, first,
+                                      tag, self.seq_ptr, TIMEOUT_NS, self.status_d, self.ok.data_ptr(),
+                                      self.hcks_c.data_ptr() if head is not None else 0,
+                                      head.numel() if head is not None else 0, self.rflag.data_ptr())
+
+    def g_exchange(self, T, mine, out, lo, plo=None, head=None) -> None:
         H2 = mine.shape[1]
         n = T * H2 * 2
         off = self.off[TAG_G][self.n[TAG_G] & 1]
         self.n[TAG_G] += 1
-        rc = self._ring(TAG_G, off, n)
-        if self.n_ranks == 2:
+        if self.n_ranks == 2 and CHECK:                    # 2.0 (B): the checked form, by chunks
+            rc = self._ring_chunks(TAG_G, off, n, head)
+            rc |= self._gather_chunks(TAG_G, off, out, T, H2 * 2, 1 if lo < plo else 0, head)
+        elif self.n_ranks == 2:
+            rc = self._ring(TAG_G, off, n)
             rc |= self._gather(TAG_G, off, out, T, H2 * 2, 1 if lo < plo else 0, self.ok)
         else:
+            rc = self._ring(TAG_G, off, n)
             rc |= self._gather_n(TAG_G, off, out, T, self.ok)
         if rc:
             raise RuntimeError(f"K31_LS_VSPLIT: the logits exchange failed to launch ({rc})")
+
+    # 2.0 (B): the verdict word of a step whose head neither station splits: posted before the full head (it crosses
+    # beside the head's GEMM), checked after it, before the sampler takes the logits
+    def w_post(self, T, head=None) -> None:
+        off = self.off[TAG_W][self.n[TAG_W] & 1]
+        if self._ring_chk(TAG_W, off, W_BYTES, head, verdict=int(T)):
+            raise RuntimeError("K31_LS_VSPLIT: the verdict word failed to launch")
+
+    def w_check(self, T, head=None) -> None:
+        off = self.off[TAG_W][self.n[TAG_W] & 1]
+        self.n[TAG_W] += 1
+        if self.mod.verdict_check(self.land_base + off, int(T), TAG_W, self.seq_ptr, TIMEOUT_NS,
+                                  self.hcks.data_ptr() if head is not None else 0, self.status_d):
+            raise RuntimeError("K31_LS_VSPLIT: the verdict word's check failed to launch")
 
     def g_post(self, T, lo, plo=None) -> dict:
         """g_exchange without the wait and the whole rows (K31_VERIFY1=2): this station's shard on its way; where the
@@ -806,14 +1121,16 @@ class CudaWire:
             n = T * self.H2 * 2
             off = self.off[TAG_G][self.n[TAG_G] & 1]
             self.n[TAG_G] += 1
-            if self._ring(TAG_G, off, n):
+            if (self._ring_chk(TAG_G, off, n) if CHECK else self._ring(TAG_G, off, n)):
                 raise RuntimeError("K31_LS_VSPLIT: the logits' message failed to launch")
             mine, theirs = self.send_base + off, self.land_base + off
 
             def finish(out):
-                if self._gather(TAG_G, off, out, T, self.H2 * 2, 1 if lo < plo else 0, self.ok):
+                if (self._gather_chk(TAG_G, off, out, T, self.H2 * 2, 1 if lo < plo else 0, None) if CHECK else
+                        self._gather(TAG_G, off, out, T, self.H2 * 2, 1 if lo < plo else 0, self.ok)):
                     raise RuntimeError("K31_LS_VSPLIT: the logits exchange failed to launch")
-            return {"half": (mine, theirs) if lo < plo else (theirs, mine), "trailer": theirs + n,
+            # (the kernel polls the seq: 2.0's checked trailer holds it at +40, 1.9.1's at +0)
+            return {"half": (mine, theirs) if lo < plo else (theirs, mine), "trailer": theirs + n + (40 if CHECK else 0),
                     "seq_ptr": self.seq_ptr, "status": self.status_d, "timeout_ns": TIMEOUT_NS, "tag": TAG_G,
                     "finish": finish}
         w_me = self.ranges[self.me][1] - self.ranges[self.me][0]
@@ -852,10 +1169,13 @@ class CudaWire:
                                  ringst=self.ringst.data_ptr() + 16 * TAGS.index(tag), dst=o, src=self.src_off0 + o,
                                  tag=tag))
 
-            def finish(out):
-                self.g_exchange(T, out[:, :self.H2], out, lo, plo)
-            return {"half": (mine, mine), "me": me, "msg": msgs, "ring_k": RING, "seq_ptr": self.seq_ptr,
-                    "status": self.status_d, "timeout_ns": TIMEOUT_NS, "finish": finish}
+            fin = {"half": (mine, mine), "me": me, "msg": msgs, "ring_k": RING, "seq_ptr": self.seq_ptr,
+                   "status": self.status_d, "timeout_ns": TIMEOUT_NS}
+
+            def finish(out):                               # (2.0: with the head's rows, if logits_G gave them)
+                self.g_exchange(T, out[:, :self.H2], out, lo, plo, head=fin.get("head"))
+            fin["finish"] = finish
+            return fin
         mine = self.send_base + off
         w_me = self.ranges[self.me][1] - self.ranges[self.me][0]
         msgs = []
@@ -998,12 +1318,7 @@ class CudaWire:
             sp = "".join(f", {name} {v[4 * i] / n / 1e3:.1f} + {v[4 * i + 1] / n / 1e3:.1f} + {v[4 * i + 2] / n / 1e3:.1f} us"
                          for i, name in ((1, "S1"), (2, "S1b"), (3, "S2")) for n in (v[4 * i + 3],) if n)
         out = "".join(f", {k} with tag {t}" for t, k in sorted(OUTSIDE.items()))
-        tail = ""
-        if s[WS_HEAD] or s[WS_PAYLOAD] or s[WS_PEER]:      # (1.9.1, H6)
-            q = s[WS_FIRST_SEQ] & 0xFFFFFFFF
-            tail = (f"; the sampling messages' checks: head inputs differed {s[WS_HEAD]}, payloads differed {s[WS_PAYLOAD]}, "
-                    f"marked invalid by the other station {s[WS_PEER]} (the first: step {q >> 8} tag {q & 255}, kind "
-                    f"{s[WS_FIRST_KIND]})")
+        tail = _tail(s)                                    # (1.9.1, H6; 2.0, B: path G and the verdict too)
         return (f"{s[3]} sent, {s[4]} received, {s[0]} timeouts{last}, rings that waited for the proxy {s[1]} (gave up "
                 f"{s[2]}), proxy failures {self.lnk.lk.duo_proxy_failed(self.proxy)}{sp}{tail}"
                 + (f"; launched while this station ran alone (HOME){out}" if out else ""))
@@ -1143,7 +1458,10 @@ class VSplit:
         if isinstance(self.wire, CudaWire):
             log(f"K31_LS_VSPLIT: the head across {self.n_ranks} ranks{' in int8' if self.i8 is not None else ''}, "
                 f"this station [{self.lo}, {self.hi}) ({self.w} tokens) of {V}; mode {MODE}; "
-                f"rows {MIN_ROWS}-{rows}; proxy on core {self.wire.core} "
+                f"rows {MIN_ROWS}-{rows}"
+                + ("; path G's messages and the verdict word of the steps not split checked (2.0: digests and head "
+                   "input checksums, path G's by chunk)" if CHECK and self.n_ranks == 2 else "")
+                + f"; proxy on core {self.wire.core} "
                 f"({self.wire.moved} threads moved off it), connected in {self.wire.connect_s:.1f} s; slots: "
                 f"{self.wire.region / 2**20:.1f} MiB per side")
             threading.Thread(target=self._monitor, name="k31-vsplit-monitor", daemon=True).start()
@@ -1157,7 +1475,9 @@ class VSplit:
     def logits_G(self, h):
         h = self._normed(h)
         T = h.shape[0]
-        cks = self._head_cks(h) if (VERIFY and self.lazy and self.wire.n_ranks == 2) else None   # (1.9.1, H6)
+        two = self.wire.n_ranks == 2
+        cks = self._head_cks(h) if (VERIFY and self.lazy and two) else None   # (1.9.1, H6)
+        head = _rows16(h) if (two and CHECK) else None    # 2.0 (B): the rows path G's message checks (its checksum)
         mine = self.wire.g_slot(T, self.H2, h.device)
         if self.i8 is not None and (T <= I8_ROWS or self.Wh is None):
             self.i8(h, out=mine, gemv=True)
@@ -1168,10 +1488,11 @@ class VSplit:
         out = torch.empty(T, self.V, dtype=torch.bfloat16, device=h.device)
         if self.lazy:                                      # (K31_VERIFY1=2, 3: the sampler's kernel reads the halves in place)
             out._k31_halves = (self.wire.v_slots if VERIFY else self.wire.g_post)(T, self.lo, self.plo)
-            if VERIFY and self.wire.n_ranks == 2:          # 1.9.1 (H6): its messages carry the head's input checksum
-                out._k31_halves.update(cks=cks, ls_status=getattr(self.ls, "status_d", None))
+            if VERIFY and two:                             # 1.9.1 (H6): its messages carry the head's input checksum
+                out._k31_halves.update(cks=cks, ls_status=getattr(self.ls, "status_d", None),
+                                       head=head)          # (2.0: for path G after all, the finish)
         else:
-            self.wire.g_exchange(T, mine, out, self.lo, self.plo)
+            self.wire.g_exchange(T, mine, out, self.lo, self.plo, head=head)
         return out
 
     def _head_cks(self, h):
@@ -1326,6 +1647,49 @@ class VSplit:
             return "draft vocabulary"
         return None
 
+    # --- 2.0 (B): the verdict word of a step whose head neither station splits
+    def verdict_for(self, runner, input_batch) -> bool:
+        """Whether this step, which keeps the full head on both stations, exchanges the verdict word: one logits row (a
+        prompt's first token) or more than the split's rows, while the engine serves, between two stations. Replicated
+        state only, as mode_for: both stations decide alike."""
+        if not CHECK or self.wire.n_ranks != 2 or not hasattr(self.wire, "w_post"):
+            return False
+        if not getattr(self.ls, "serving", True) or getattr(runner, "batch_sharder", None) is not None:
+            return False
+        T = int(input_batch.logits_indices.shape[0])
+        return T >= 1 and (T < MIN_ROWS or T > self.rows)
+
+    def with_verdict(self, runner, orig, hidden_states, input_batch, grammar_output):
+        """The step as vLLM samples it, its model's compute_logits wrapped for this one step: the verdict word with the
+        checksum of the rows the head reads goes out before the full head, and the peer's is checked after it, before
+        the sampler reads the logits. A failed check counts in the wire's status words, which duomode's watch reads
+        before the step's tokens are taken. (Only the step's first compute_logits: one a step.)"""
+        model = runner.model
+        had = "compute_logits" in vars(model)
+        prev = vars(model).get("compute_logits")
+        stock = model.compute_logits
+        vs, calls = self, [0]
+
+        def logits_W(h):
+            calls[0] += 1
+            if calls[0] > 1:
+                return stock(h)
+            head = _rows16(h)
+            vs.wire.w_post(h.shape[0], head)
+            out = stock(h)
+            vs.wire.w_check(h.shape[0], head)
+            return out
+        model.compute_logits = logits_W
+        try:
+            out = orig(hidden_states, input_batch, grammar_output)
+        finally:
+            if had:
+                model.compute_logits = prev
+            else:
+                del model.compute_logits
+        self.counts["verdict"] = self.counts.get("verdict", 0) + 1
+        return out
+
     def bind(self, runner) -> None:
         """runner.sample wrapped (on the instance): a split step's logits come from this station's half (S) or from both
         halves (G); the sampler runs unchanged."""
@@ -1342,6 +1706,8 @@ class VSplit:
                                    f"stations' sampled tokens may differ from there on. Wire: {bad}")
             mode = vs.mode_for(runner, input_batch, grammar_output)
             if mode is None:
+                if vs.verdict_for(runner, input_batch):    # 2.0 (B): the full head, with the verdict word
+                    return vs.with_verdict(runner, orig, hidden_states, input_batch, grammar_output)
                 return orig(hidden_states, input_batch, grammar_output)
             model = runner.model
             had = "compute_logits" in vars(model)
@@ -1372,7 +1738,8 @@ class VSplit:
         c = self.counts
         why = ", ".join(f"{k} {v}" for k, v in sorted(self.why_g.items(), key=lambda kv: -kv[1]))
         return (f"vsplit: steps S {c['S']}, G {c['G']}{f' ({why})' if why else ''}, full head: one row {c['one']}, "
-                f"over {self.rows} rows {c['big']}; wire: {self.wire.line()}")
+                f"over {self.rows} rows {c['big']}" + (f" (verdict words {c.get('verdict', 0)})" if CHECK else "")
+                + f"; wire: {self.wire.line()}")
 
     def _monitor(self) -> None:
         last = None

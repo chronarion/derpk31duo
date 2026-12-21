@@ -22,6 +22,7 @@
 // Built without fast math (vLLM's _moe_C is: IEEE division, no flush to zero; FMA contraction on).
 #include <cuda/std/cmath>
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 #include "band_gb300.cuh"     // (sidecar/band: the mailbox, the band's state block)
@@ -83,7 +84,10 @@ struct FrontArgs {           // (noprep.py _Front: the same fields in the same o
   int hint2;                 // K31_BAND_HINT_DOOR: the hint as six words in the doorbell's line (band_mailbox.h DOOR_HINT2)
   unsigned long long* stamps;        // the call's row of the lockstep's phase stamps (lockstep.py PCOLS; null: none), on the
   unsigned stamp_mask, pad2;         // forwards with (*seq_ctr & stamp_mask) == 0: [19] the sums seen, [20] the picks, [21]
-                                     // the word, [22] the band's hint out
+                                     // the word, [22] the band's hint out, [23] the early word (K31_FRONT_EARLY)
+  // K31_FRONT_EARLY (with done; null: none): this word gets the same sequence as done once the picks (out_ids, out_w)
+  // are out, right after step 3a, by warp 12 (front_early): the band's send plans from them before steps 3c-4 end
+  unsigned long long* early;
 };
 
 // where the dry pass (K31_HQ) puts what the real one gives out: nothing reads it
@@ -213,6 +217,31 @@ __device__ __forceinline__ void front_band(const FrontArgs& a, const int* ids_s,
   }
 }
 
+// K31_FRONT_EARLY (a.early): warp 12, idle after the picks, gives the band's send the call's picks as soon as step 3a has
+// them: the ids after the owner mask and the weights into out_ids / out_w (the same values step 4 writes again), then the
+// early word with the call's sequence (seq: thread 0's, through shared memory). The send's plan needs nothing of steps 3c-4
+// (the slots, the rows, MegaMoE's index half); its cut picks' rows wait for the word itself (rtxband_fused.cu
+// FrontWait.rword). real: as in the kernel below (the dry pass's go to front_dry, its word too)
+__device__ __forceinline__ void front_early(const FrontArgs& a, const int* ids_s, const float* w_s, const int8_t* own_s,
+                                            bool real, unsigned long long seq) {
+  const int lane = threadIdx.x & 31, NP = a.T * K;
+  int* const dry = reinterpret_cast<int*>(front_dry);
+#pragma unroll 1
+  for (int p = lane; p < NP; p += 32) {
+    const int id = ids_s[p];
+    const bool in = id >= 0 && id < E;
+    const bool valid = in && own_s[in ? id : 0] != 0;  // (as step 3a: a pick of an expert this station does not own: -1)
+    *(real ? a.out_ids + p : dry + 2 * p) = valid ? id : -1;
+    *(real ? a.out_w + p : reinterpret_cast<float*>(dry + 2 * p)) = w_s[p];
+  }
+  __syncwarp();
+  if (lane == 0) {
+    if (real) __threadfence();
+    bandmb::st_release_gpu_u64(real ? a.early : front_dry + 8 * 16 + 1, a.done_tag + 256ull * seq);
+    if (real && a.stamps != nullptr && (seq & a.stamp_mask) == 0ull) a.stamps[23] = bandmb::globaltimer();
+  }
+}
+
 // Steps, each behind a barrier of the block (T rows, K = 16 picks):
 //   a lane's 10 or 14 logits of a row's 896 (2 or 3 warps a row), in registers, and a quick score of each (sigmoid within 1e-6,
 //   plus the bias); each warp's 6th or 8th largest of its lanes' largest: at least 16 of the row's are no smaller than the
@@ -244,6 +273,7 @@ __device__ __forceinline__ void front_body(const FrontArgs& a, int pt_rows) {
   __shared__ int stage_s[SLOTS], hold_s[SLOTS];  // per slot: bank index, expert
   __shared__ int cnt_s[3];                       // resident, staged, valid picks
   __shared__ int any_s;                          // a pick is to be staged
+  __shared__ unsigned long long seq_s;           // thread 0's forward counter, for the early word (K31_FRONT_EARLY)
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int T = a.T, NE = T * SP;
   constexpr int wpr = WPR, MAXV = (CHUNKS + WPR - 1) / WPR;      // a lane's logits
@@ -462,6 +492,7 @@ __device__ __forceinline__ void front_body(const FrontArgs& a, int pt_rows) {
       fin_s[p] = cs != -INFINITY;
     }
   }
+  if (tid == 0) seq_s = seq;                     // (K31_FRONT_EARLY: warp 12 publishes the early word with it)
   __syncthreads();
   STAMP(0, 4);
   if (stp) a.stamps[20] = bandmb::globaltimer();
@@ -525,6 +556,7 @@ __device__ __forceinline__ void front_body(const FrontArgs& a, int pt_rows) {
       if (ACC && tid == 256 && real && a.stamps != nullptr && (*(const volatile unsigned long long*)a.seq_ctr & a.stamp_mask) == 0ull)
         a.stamps[22] = bandmb::globaltimer();
     }
+    if (warp == STEP_WARPS + 4 && a.early != nullptr) front_early(a, ids_s, w_s, own_s, real, seq_s);   // warp 12
     if (real) return;
     __syncthreads();                             // (the dry pass's end)
     continue;
@@ -673,6 +705,8 @@ void (*const KERNELS[8])(const FrontArgs) = {                                   
 extern "C" {
 
 int k31_front_args_bytes() { return (int)sizeof(FrontArgs); }
+// K31_FRONT_EARLY: where FrontArgs.early lies (noprep.py _Front.early.offset; tests/test_front_early_cpu.py)
+int k31_front_early_offset() { return (int)offsetof(FrontArgs, early); }
 
 // the share of an SM's memory (%) the kernels ask to have as shared memory (duo/hq.cu hq_carveout)
 int k31_front_carveout(int pct) {
@@ -693,6 +727,7 @@ int k31_front(const void* args, int pdl, cudaStream_t st) {
     return -1;
   if (a->seg && (!a->gst || !a->band_map || a->ne < 1 || a->ne > bandplan::NE)) return -1;
   if (a->done && !a->seq_ctr) return -1;
+  if (a->early && (!a->done || a->early == a->done)) return -1;    // (K31_FRONT_EARLY: a word of its own, with done's tag)
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(1);
   cfg.blockDim = dim3(THREADS);
@@ -716,7 +751,7 @@ int k31_front_joint(const void* args, int nb, int pt_rows, int pdl, cudaStream_t
   for (int k = 0; k < nb; ++k) {
     const FrontArgs& a = j.a[k] = static_cast<const FrontArgs*>(args)[k];
     T = a.T > T ? a.T : T;
-    if (a.T < 1 || a.T > MAXT || a.strong > SP || a.cap < 0 || a.cap > SLOTS || a.seg || a.done || a.acc) return -1;
+    if (a.T < 1 || a.T > MAXT || a.strong > SP || a.cap < 0 || a.cap > SLOTS || a.seg || a.done || a.acc || a.early) return -1;
     if (!a.logits || !a.bias || !a.row_map || !a.bank_map || !a.rows || !a.stage || !a.out_w || !a.out_ids ||
         (a.mm_idx && !a.mm_w) || (a.stats && (!a.pid || !a.pw)))
       return -1;

@@ -66,6 +66,13 @@ class Mailbox:
             self.host.bandhost_trace2.argtypes = [V, V, V, V, V, ctypes.c_int, ctypes.c_int, U, ctypes.c_int, L, L, L, L,
                                                   V, V, U]
 
+    def rows_early(self, mode: int, lead_us: float = 30.0) -> None:
+        """K31_BAND_ROWS_EARLY's sender for the RTX's tests (band_host.cpp bandhost_rows_early): 1 each call's rows
+        lead_us ahead, announced (DOOR_ROWS), the work list with the key at the call; 2 other bytes under the announcement,
+        the call's own rows and another key at the call; 0 off."""
+        self.host.bandhost_rows_early.argtypes = [ctypes.c_int, ctypes.c_longlong]
+        self.host.bandhost_rows_early(int(mode), int(lead_us * 1000))
+
     def get(self, off: int) -> int:
         return int(self.host.bandhost_get(self.addr, off))
 
@@ -141,7 +148,8 @@ class _RtxSvc(ctypes.Structure):
                 ("repack_idle_ns", ctypes.c_ulonglong), ("pipe", ctypes.c_ulonglong), ("ahead", ctypes.c_ulonglong),
                 ("hint_issuers", ctypes.c_ulonglong), ("hint_burst", ctypes.c_ulonglong),
                 ("ahead_mode", ctypes.c_ulonglong), ("ahead_depth", ctypes.c_ulonglong), ("ahead_decay", ctypes.c_ulonglong),
-                ("fol", ctypes.c_void_p), ("foln", ctypes.c_void_p)]
+                ("fol", ctypes.c_void_p), ("foln", ctypes.c_void_p),
+                ("rows_early", ctypes.c_ulonglong)]          # K31_BAND_ROWS_EARLY (1.10 item M3)
 
 
 class Service:
@@ -171,6 +179,12 @@ class Service:
         self.ahead_mode = int(os.environ.get("K31_BAND_AHEAD_MODE", "0") or 0)
         self.ahead_depth = int(os.environ.get("K31_BAND_AHEAD_DEPTH", "8") or 8)
         self.ahead_decay = int(os.environ.get("K31_BAND_AHEAD_DECAY", "614") or 614)
+        # K31_BAND_ROWS_EARLY=1 (1.10 item M3; rtxband_svc.cu ACT_ROWS): the poller copies a call's rows into its slot's
+        # input as soon as the GB300 announces them (band_mailbox.h DOOR_ROWS, item M1), and at its tag the work list alone
+        self.rows_early = os.environ.get("K31_BAND_ROWS_EARLY", "0") == "1"
+        if self.rows_early and not (hasattr(self.lib, "rtxband_svc_args_bytes") and
+                                    self.lib.rtxband_svc_args_bytes() == ctypes.sizeof(_RtxSvc)):
+            raise RuntimeError("K31_BAND_ROWS_EARLY=1: this service library does not read it (rebuild: build.sh)")
         n_slots = band.store.shape[0]
         if self.ahead_mode not in (0, 1, 2) or (self.ahead_mode and self.ahead <= 0) or not 1 <= self.ahead_depth <= 8 \
                 or not 1 <= self.ahead_decay <= 1024 or (self.ahead_mode == 2 and n_slots >= 65535):
@@ -193,7 +207,7 @@ class Service:
                               0, 0,                      # (hint_issuers, hint_burst: the build's)
                               self.ahead_mode, self.ahead_depth, self.ahead_decay,
                               self.fol.data_ptr() if self.ahead_mode == 2 else None,
-                              self.foln.data_ptr() if self.ahead_mode == 2 else None)
+                              self.foln.data_ptr() if self.ahead_mode == 2 else None, int(self.rows_early))
         self.lib.rtxband_svc_launch.argtypes = [ctypes.POINTER(_RtxSvc), ctypes.c_int]
         self.lib.rtxband_svc_copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_longlong]
         self.lib.rtxband_svc_pin.argtypes = [ctypes.c_void_p, ctypes.c_longlong]
