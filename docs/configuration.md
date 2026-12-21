@@ -213,7 +213,8 @@ Quality mode (opt-in, since 1.9) is `duo.env` and the late tier. An expert that 
 in GPU memory, or on its RTX in time, is replaced by its average output, as in the default mode; meanwhile each
 station's CPU cores compute the strongest of its own such experts from their 2-bit copies, and the difference from the
 average lands a layer and a half later. Start both stations with it, `PROFILE=duo-quality ./duo.sh up`: a station in
-quality mode refuses to pair with one that is not. The [README](../README.md) gives what it costs and what it gains.
+quality mode refuses to pair with one that is not. The [README](../README.md#quality-mode) gives what it costs and
+what it gains.
 
 | variable | value | meaning |
 |---|---|---|
