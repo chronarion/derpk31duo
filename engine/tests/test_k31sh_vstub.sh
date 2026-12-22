@@ -10,7 +10,7 @@ SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=${1:-$(mktemp -d)}
 mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "$W/native" "$W/hi2" "$W/hi2b" "$W/draft" "$W/state"
 for L in 01 02 03; do : > "$W/hi2/L$L.hi2"; : > "$W/hi2/L$L.lo2"; : > "$W/hi2b/L$L.hi2"; done; : > "$W/hi2b/L01.lo2"
-cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
+cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo/engine/"
 config() { { echo "MODEL=$W/model"; echo "HI2_DIR=${HI:-$W/hi2}"; echo "DRAFT=$W/draft"; echo "STATE=$W/state"
              echo "KLD_DIR=$W/state/kl"; echo "PORT=8199"; echo "KV_HOST_GB=0"; echo "KDA_RECOVER=0"; echo "${1:-}"; } > "$W/$2/config.env"; }
 cat > "$W/bin/docker" <<'EOS'
@@ -39,7 +39,7 @@ fail() { echo "FAIL $*"; FAIL=1; }
 config "NATIVE=$W/native" repo
 if git -C "$SRC" cat-file -e HEAD:engine/k31.sh 2>/dev/null; then
   mkdir -p "$W/head/engine" "$W/head/tools/runner/universes"
-  git -C "$SRC" show HEAD:engine/k31.sh > "$W/head/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$W/head/engine/"
+  git -C "$SRC" show HEAD:engine/k31.sh > "$W/head/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/head/engine/"
   config "NATIVE=$W/native" head
   for p in fast default; do
     run h-$p head $p; A=$(echo "$RUN" | sed "s#$W/head#TREE#g")

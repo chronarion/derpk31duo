@@ -11,6 +11,14 @@
 #ifndef DRP_K2D
 #define DRP_K2D 0
 #endif
+// K31_MM_GATE_LATE: the pairs of SMs that the fair first wave (fair_gate) does not wait for; 0: every pair, as K2
+#ifndef DRP_GATE_LATE
+#define DRP_GATE_LATE 0
+#endif
+// K31_MM_LEAN: a call's start without the round trips it does not need (bits: overlay/make_k2d.py); 0: as K2
+#ifndef DRP_LEAN
+#define DRP_LEAN 0
+#endif
 // <<K2D
 // K2>> K31_MM_K2
 // DerpK31Duo K2 (round 8, design 1): the kernel header of overlay/megamoe_k31_k2 sets DRP_K2 before it includes
@@ -228,6 +236,10 @@ struct MegaMoEScheduler {
     static constexpr bool kK2DDecode = BLOCK_M <= 32;
     static constexpr bool kK2DRoll = (DRP_K2D & 1) != 0 and kK2DDecode;
     static constexpr bool kK2DScan = (DRP_K2D & 2) != 0 and kK2DDecode;
+#endif
+#if DRP_GATE_LATE
+    DG_STATIC_ASSERT(DRP_GATE_LATE > 0 and DRP_GATE_LATE < kNumSMs / 2, "DRP_GATE_LATE: pairs of SMs, fewer than the grid's");
+    static constexpr uint32_t kGateLate = BLOCK_M <= 32 ? DRP_GATE_LATE : 0;
 #endif
 // <<K2D
     static constexpr uint32_t SHARED_L1_SHAPE_N = L1_SHAPE_N * kNumSharedExperts;
@@ -506,6 +518,20 @@ struct MegaMoEScheduler {
     // derpk31pro: only with one locality domain (mainloop sets fair_on). The gate counts claims on one queue per
     // task kind and waits for min(clusters, tasks) of them; with a queue per domain a cluster claims only its
     // domain's tasks (stealing is off in small calls), so that count can stay out of reach and the gate would spin
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 4
+    // K31_MM_LEAN start: this scheduler's first routed up claim, made right after the dependency wait (the kernel's code;
+    // lane 0 holds it) beside the call's other first round trips. The first get_next_task_idx on the up tasks' counter
+    // takes it instead of a new claim; a call without tasks leaves it (SM 0 clears the counters at the end)
+    DG_STATIC_ASSERT((DRP_K2 & 2) == 0, "K31_MM_LEAN: not with K2's static first claims");
+    uint32_t lean_idx = 0;
+    mutable bool lean_pending = false;
+    CUTLASS_DEVICE void lean_first(const uint32_t claim) {
+        lean_idx = claim;
+        lean_pending = true;
+    }
+#endif
+// <<K2D
     uint32_t fair_published = 0;
     bool fair_on = false;
     uint32_t fair_s1 = 0, fair_s2 = 0, fair_r1 = 0, fair_r2 = 0;
@@ -537,6 +563,17 @@ struct MegaMoEScheduler {
             return;
         const uint32_t fair_clusters = kNumSMs / 2 - (drp_active ? drp_lane_n : 0u);
         const uint32_t target = cute::min(fair_clusters, fair_s1 + fair_s2 + (fair_r1 - drp_h1) + (fair_r2 - drp_h2));
+// K2D>> K31_MM_K2D
+#if DRP_GATE_LATE
+        // K31_MM_GATE_LATE: the wave opens once all but kGateLate of the clusters hold a task (or all tasks are taken).
+        // A one-block kernel of another stream (the RTX's request) can hold an SM well past this call's start; the
+        // cluster that comes there enters last, and every other one would wait for its claim before a second task.
+        // It takes what is left when it comes. Only who waits for whom changes: each task is computed as before by
+        // whichever cluster claims it (the claims counted below are this scheduler's own function's plus gate_late)
+        const uint32_t gate_late = target - cute::min(fair_clusters - kGateLate, target);
+        const auto fair_claimed = [&]() { return this->fair_claimed() + gate_late; };
+#endif
+// <<K2D
 // K2>> K31_MM_K2
 #if DRP_K2 & 1
         // K2 fair: with DRP_K2_FAIR_X tasks per cluster or more, a cluster that enters late still finds work, so the
@@ -811,6 +848,17 @@ struct MegaMoEScheduler {
     template <uint32_t kNumClusters>
     CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* task_count_ptr, const uint32_t& num_m_blocks,
                                           uint32_t& m_block_idx, uint32_t& n_cluster_idx) const {
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 4
+        if (lean_pending and task_count_ptr == workspace.get_l1_task_count_ptr()) {   // (one queue per task kind)
+            lean_pending = false;
+            const uint32_t task_idx = ptx::exchange(lean_idx, 0);
+            m_block_idx = task_idx / kNumClusters;
+            n_cluster_idx = task_idx % kNumClusters;
+            return task_idx < num_m_blocks * kNumClusters;
+        }
+#endif
+// <<K2D
         if (get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx, num_m_blocks, m_block_idx, n_cluster_idx))
             return true;
         return kNumLocalityDomains > 1 and num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2) and
@@ -1023,6 +1071,11 @@ struct MegaMoEScheduler {
 
         // Wait dispatch's results (dsv41 E1: under fast dispatch the fetch above already waited for the ready flag; the
         // shared tasks published since may have reached the epilogue, whose smem_d holds the flag above T = 16)
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 4
+        if (BLOCK_M > 32 or kHasShared or fd_counts == nullptr)   // (else: read above, nothing since)
+#endif
+// <<K2D
         fetch_expert_recv_count(fd_counts != nullptr);
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:

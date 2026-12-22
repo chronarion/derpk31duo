@@ -1,7 +1,8 @@
 """CPU checks of K2D (DerpK31Duo 1.6 item 6, MegaMoE's decode code trimmed: overlay/megamoe_k31_k2d, made by
 overlay/make_k2d.py from overlay/megamoe_k31_k2; docs/mm-decode-trim.md), no GPU:
   0. The switch: both K2D headers without their K2D blocks (the lines from "// K2D>> K31_MM_K2D" to "// <<K2D") are
-     overlay/megamoe_k31_k2's byte for byte; every block is closed, non-empty and balances its own #if / #endif; the
+     overlay/megamoe_k31_k2's byte for byte; every block is closed, non-empty and balances its own #if / #endif, but for
+     replacements: a block that ends in "#else" is followed, after the replaced lines, by one that starts with "#endif"; the
      kernel header defaults DRP_K2D to make_k2d.DEFAULT_BITS, the scheduler header to 0 (any other kernel that includes
      it); the K2 headers carry no K2D text; make_k2d.py run again writes the same two files.
   1. The task lookup (bit 2): K2's create_task (an inclusive scan in every 32-expert chunk) and K2D's (one reduction per
@@ -11,7 +12,9 @@ overlay/make_k2d.py from overlay/megamoe_k31_k2; docs/mm-decode-trim.md), no GPU
   2. With nvcc (the image's CUDA 13, sm_103f, the JIT's flags; served instantiations from station B's JIT cache):
      DRP_K2D = 0 compiles to K2's code (the kernel's .text equal byte for byte) at the served decode instantiation
      (E 230, BLOCK_M 16); K2D's default compiles to K2's code at a prompt instantiation (E 230, BLOCK_M 192: the trims
-     are the decode instantiations' alone); every bit compiles; the .text sizes, K2 against K2D. K2D_NVCC=0 skips,
+     are the decode instantiations' alone), and so it does with DRP_GATE_LATE=1 and DRP_LEAN=15 (K31_MM_GATE_LATE,
+     K31_MM_LEAN: the decode instantiation compiles to other code with each); every bit compiles; the .text sizes, K2
+     against K2D. K2D_NVCC=0 skips,
      =1 (default) the three checks above, =full every bit set at E 230 BLOCK_M 16 and K2 / K2D at E 174 / 230 / 388 /
      506 x BLOCK_M 16 / 32 (unit MMTS: its summary line starts "K2D SIZES"); =warm bit 8 (the epilogue's dry pass): K2,
      DRP_K2D 2, 10 and 11 at E 230 BLOCK_M 16, K2 and 10 at E 506 BLOCK_M 16 and at E 230 BLOCK_M 192 (bit 8 must leave a
@@ -78,22 +81,29 @@ def t_switch():
             ok, blocks = False, [str(e)]
         check(f"{rel}: the K2D build without its K2D blocks = overlay/megamoe_k31_k2's, byte for byte", ok,
               f"({len(blocks)} blocks, {sum(len(b) for b in blocks)} lines)")
-        bad = []
+        bad, opened, n_rep = [], False, 0                     # (replacements paired as test_mm_k2_cpu.py checks K2's)
         for b in blocks:
-            depth = 0
-            for x in b:
-                x = x.strip()
+            depth, body = 0, [x.strip() for x in b if x.strip() and not x.strip().startswith("//")]
+            if body and body[0] == "#endif" and opened:
+                opened, n_rep, body = False, n_rep + 1, body[1:]
+            elif opened:
+                bad.append("a block inside a replacement")
+            for x in body:
                 if x.startswith("#if"):
                     depth += 1
                 elif x.startswith("#endif"):
                     depth -= 1
                 if depth < 0:
                     break
+            if depth == 1 and body[-1] == "#else":
+                opened, depth = True, 0
             if depth != 0:
                 bad.append("".join(b[:2])[:60])
+        if opened:
+            bad.append("an open replacement")
         m = re.search(r"#ifndef DRP_K2D\n#define DRP_K2D (\d+)\n#endif\n", dtext)
-        check(f"{rel}: every block balances its own #if / #endif; DRP_K2D defaults to {default}",
-              not bad and m is not None and int(m.group(1)) == default, f"({bad[:3]})")
+        check(f"{rel}: blocks balance, replacements pair up; DRP_K2D defaults to {default}",
+              not bad and m is not None and int(m.group(1)) == default, f"({n_rep} replacements; {bad[:3]})")
         check(f"{rel}: the K2 header has no K2D text", "K2D" not in ktext)
     with tempfile.TemporaryDirectory() as d:
         make_k2d.main(K2INC, d)
@@ -224,13 +234,17 @@ def t_compile():
         print(f"SKIP nvcc checks: no {NVCC} or {DGI} here (run in the kimi-k31 image)", flush=True)
         return
     D = make_k2d.DEFAULT_BITS
-    jobs = [("k2", (230, 16), None), ("k2d0", (230, 16), 0), (f"k2d{D}", (230, 16), D),
-            ("k2", (230, 192), None), (f"k2d{D}", (230, 192), D)]
+    G = f"{D}\n#define DRP_GATE_LATE 1"          # (K31_MM_GATE_LATE=1, K31_MM_LEAN=1 on the default bits)
+    LN = f"{D}\n#define DRP_LEAN 15"
+    jobs = [("k2", (230, 16), None), ("k2d0", (230, 16), 0), (f"k2d{D}", (230, 16), D), (f"k2d{D}g1", (230, 16), G),
+            (f"k2d{D}l", (230, 16), LN), (f"k2d{D}g1l", (230, 16), G + "\n#define DRP_LEAN 15"),
+            ("k2", (230, 192), None), (f"k2d{D}", (230, 192), D), (f"k2d{D}g1l", (230, 192), G + "\n#define DRP_LEAN 15")]
     if mode == "warm":
         jobs = [("k2", (230, 16), None), ("k2d2", (230, 16), 2), ("k2d10", (230, 16), 10), ("k2d11", (230, 16), 11),
                 ("k2", (506, 16), None), ("k2d10", (506, 16), 10), ("k2", (230, 192), None), ("k2d10", (230, 192), 10)]
     if mode == "full":
         jobs += [(f"k2d{b}", (230, 16), b) for b in (1, 3, 6, 7) if b != D]
+        jobs += [(f"k2d{D}l{b}", (230, 16), f"{D}\n#define DRP_LEAN {b}") for b in (1, 2, 4, 7, 8)] + [(f"k2d{D}g1l", (506, 32), G + "\n#define DRP_LEAN 15")]
         for key in ((230, 32), (174, 16), (388, 16), (506, 16), (506, 32)):
             jobs += [("k2", key, None), (f"k2d{D}", key, D)]
     njobs = int(os.environ.get("JOBS", "4"))
@@ -293,6 +307,9 @@ def t_compile():
     check("DRP_K2D = 0: the served decode instantiation's code equals K2's byte for byte (E 230, BLOCK_M 16)", eq0)
     eqp = k("k2", (230, 192)) is not None and k("k2", (230, 192)) == k(f"k2d{D}", (230, 192))
     check(f"DRP_K2D = {D} (the default): a prompt instantiation's code equals K2's byte for byte (E 230, BLOCK_M 192)", eqp)
+    dec = [k(t, (230, 16)) for t in (f"k2d{D}", f"k2d{D}g1", f"k2d{D}l", f"k2d{D}g1l")]
+    check("DRP_GATE_LATE = 1, DRP_LEAN = 15 and both: other code each at the served decode instantiation, K2's byte for byte "
+          "at the prompt one", None not in dec and len(set(dec)) == 4 and k(f"k2d{D}g1l", (230, 192)) == k("k2", (230, 192)))
     rows = []
     for key in sorted({key for _, key in text}):
         base = k("k2", key)

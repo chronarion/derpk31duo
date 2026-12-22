@@ -11,45 +11,44 @@ Station, and of [vLLM](https://github.com/vllm-project/vllm).
 
 | | one station, `default` | one station, `fast` | two stations | two stations, quality mode |
 |---|---|---|---|---|
-| answering, one conversation (tokens per second) | 76 | 103 | 142 | 119 |
-| answering, 2 / 3 / 4 / 8 conversations at once, together | 109 / - / 131 / - | 147 / - / 202 / - | 234 / 278 / 339 / 476 | 206 / - / 337 / - |
-| reading a prompt of 32K / 128K tokens (tokens per second) | 3,830 / 4,066 | 3,821 / 4,049 | 6,984 / 6,958 | - |
+| answering, one conversation (tokens per second) | 90 | 111 | 148 | 128 |
+| answering, 2 / 3 / 4 / 8 conversations at once, together | 118 / - / 138 / - | 158 / - / 191 / - | 225 / 284 / 340 / 480 | 207 / - / 332 / - |
+| reading a prompt of 32K / 128K tokens (tokens per second) | 3,823 / 4,054 | 3,806 / 4,047 | 6,948 / 6,920 | - |
 | GPQA Diamond, of 198 questions | 186.3 | 188 | 188 | - |
 
 These speeds are one run each, right after a start. How many guessed words a step keeps depends on the text a run
 happens to sample, and a single prompt's speed moves by a few percent from start to start, so compare releases by the
 side-by-side figures below.
 
-| distance from the official model (KLD; lower is closer) | one station: derpk31pro 1.9, `default` | two stations | two stations, quality mode |
+| distance from the official model (KLD; lower is closer) | one station: derpk31pro 2.0, `default` | two stations | two stations, quality mode |
 |---|---|---|---|
-| writing answers (32 fixed texts) | 0.0418 | 0.0264 | 0.0204 |
-| six long texts of 32K tokens | 0.0465 | 0.0256 | 0.0212 |
-| of these, the rows read as part of a prompt | 0.0599 | 0.0308 | 0.0264 |
-| of these, the rows produced one at a time | 0.0356 | 0.0214 | 0.0169 |
+| writing answers (32 fixed texts) | 0.0384 | 0.0264 | 0.0203 |
+| six long texts of 32K tokens | 0.0449 | 0.0256 | 0.0214 |
+| of these, the rows read as part of a prompt | 0.0606 | 0.0308 | 0.0269 |
+| of these, the rows produced one at a time | 0.0322 | 0.0214 | 0.0170 |
 
 <details>
 <summary>How these numbers were measured</summary>
 
-The two-station speeds are 2.0's release panel's, of 2026-12-21, with images on: lil-bench through the service
+The two-station speeds are 2.1's release panel's, of 2026-12-22, with images on: lil-bench through the service
 (30-second cells at temperature 1, one run; prompts timed to their first token, read right after the start); quality
-mode's are the same panel's, 30-second cells after a start in quality mode. They are the panel's second run: its first,
-after a long day of engine starts on the same stations, read prompts 5% to 9% slower, and they read as fast as 1.9.1's
-again once the page cache was dropped and memory compacted
-([problems and what to do](docs/operations.md#problems-and-what-to-do)).
+mode's are the same panel's, after a start in quality mode (one conversation: the mean of two cells). The page cache was
+dropped and memory compacted on both stations first: a host that has started the engines many times can read prompts 5% to
+9% slower ([problems and what to do](docs/operations.md#problems-and-what-to-do)).
 
 The two-station KLD column is 1.8's default in one start, side by side with 1.7.1's settings on 2026-12-16, with
 derpk31pro's KLD harness and the same texts and prompts as the one-station column, which is one of the two stations
-alone with derpk31pro 1.9 (2026-12-12). 1.9's, 1.9.1's and 2.0's faster answer steps give the same bits, and 1.9's
-next-turn change kept the KLD within the spread between runs. The quality-mode KLD column is 1.9.1's, from 2026-12-19,
-two starts averaged, with the same harness, texts and prompts: 2.0's changes to quality mode keep its decisions and its
-bits. In the release notes, 1.4's and 1.5's KLD readings are their release panels' and 1.6's and 1.7's their
-side-by-side comparisons', with the same harness; each side-by-side reading (1.8 against 1.7.1's settings, 1.7 against
+alone with derpk31pro 2.0 (2026-12-22, two starts averaged). 1.9's to 2.1's faster answer steps give the same bits in the default mode,
+and 1.9's next-turn change kept the KLD within the spread between runs. The quality-mode KLD column is 2.1's, from
+2026-12-22, two starts averaged, with the same harness, texts and prompts, side by side with 2.0's quality mode. In the release notes,
+1.4's and 1.5's KLD readings are their release panels' and 1.6's and 1.7's their side-by-side comparisons', with the same
+harness; each side-by-side reading (1.8 against 1.7.1's settings, 1.7 against
 1.6's, 1.6 against 1.5's, 1.5 against 1.4.1's: each new setting off) started both stations afresh.
 
-The one-station speeds and GPQA Diamond are derpk31pro 1.8's as released (its README); the two stations' GPQA Diamond
-is 1.2's release panel's (2026-12-12, at the model card's settings with 8 questions at a time), not run again since.
-Older one-station KLD readings, from other trees: 0.0452 for `default` and 0.0896 for `fast` in derpk31pro 1.8's README
-(its own harness, 2026-11-21); 0.041 and 0.071-0.073 with this harness on 2026-12-09.
+The one-station speeds are derpk31pro 2.0's as released, and its GPQA Diamond that of earlier releases (its README); the two
+stations' GPQA Diamond is 1.2's release panel's (2026-12-12, at the model card's settings with 8 questions at a time), not run again since.
+Older one-station KLD readings with this harness: 0.0418 and 0.0465 for derpk31pro 1.9's `default` (2026-12-12), and 0.071-0.073
+while writing answers for `fast` (2026-12-09).
 
 Failover capacity, from 1.0's panel (2026-12-11): after one station's engine was stopped, the other one alone answered
 at 110 / 181 / 269 / 397 tokens per second with 1 / 2 / 4 / 8 conversations, reading the stopped station's half of the
@@ -58,25 +57,22 @@ alone.
 
 </details>
 
-### What's new in 2.0
+### What's new in 2.1
 
-- **Quality mode is faster**, with the same bits: in the release panel it ran 48.9 answer steps a second with one
-  conversation, against 1.9.1's 46.3 (119 tokens a second against 114). Side by side with 1.9.1's quality mode, moving
-  the update of the linear-attention layers' memory back to the end of each step gave 1.4% more steps a second, and a
-  quicker step for deciding which experts move into GPU memory 3.6% and 3.8% more (two pairs of starts).
-- **Every step's last messages are checked**, whatever samples the step. 1.9.1 checked them only where one GPU program
-  sampled it, which left out every request with a sampling setting beyond temperature 0 or 1 (the service's default
-  top-p of 0.95 among them). A failed check parts the stations before that step's words are used. The checks cost
-  about 0.03% of a step in a unit test.
-- **The network card's own answer**, whether it writes each message in order, is logged for every connection: on these
-  stations it does ([how it works](#how-it-works)).
-- **Starting**: each station asks whether its engine is ready every 2 seconds instead of 10, and logs at ready one line
-  with how long each part of its start took. `JIT_CACHE=1` keeps some of the kernels compiled at start for the next
-  start (a trial, off unless set).
-- **The default mode** takes quality mode's quicker step for deciding which experts move, with the same moves; the
-  release panel's numbers above include it.
-- **Upgrading**: both stations must run 2.0, since the format of a step's last messages changed and a 2.0 station does
-  not pair with one of an earlier release. `./duo.sh down`, `git pull`, `./duo.sh up` updates both; no new model data.
+- **Quality mode answers 5.2% faster with one conversation, as close to the official model as before.** Side by side
+  with 2.0's quality mode (2026-12-22, two pairs of starts): 51.5 answer steps a second against 48.9; KLD
+  0.0203 against 0.0205 while writing answers and 0.0214 against 0.0214 over the long texts.
+  - Deciding which experts move into GPU memory no longer holds up the next step. The decision is worked out while the
+    next step runs, from the same scores, and the moves take their place at the same step as before; only the RTX's new
+    experts start a step later.
+  - The CPU cores first compute what counts. Of the five rows of a one-conversation step, the four guesses are often
+    thrown away, so the experts of the rows most likely to be kept now go first.
+- **Both modes**: the program that computes a layer's experts starts with fewer trips to GPU memory and no longer waits for
+  the processor that the RTX's request still holds, and in the 24 full-attention layers the program that picks each token's
+  experts starts earlier, as it already did in the other layers. The same bits. In the release panel the default mode
+  ran 57.7 answer steps a second with one conversation, against 2.0's 56.4.
+- **Upgrading**: `./duo.sh down`, `git pull`, `./duo.sh up` updates both stations; no new model data. The first start compiles
+  the experts' program anew and takes about 6 minutes longer, once.
 
 ### Quality mode
 
@@ -89,12 +85,14 @@ To turn it on, start with `PROFILE=duo-quality ./duo.sh up`. Both stations need 
 it on to the other one.
 
 Its speeds and its distance from the official model are the quality-mode columns of the tables above. Measured beside
-the default mode on the same day (2026-12-19, two starts of each), its KLD was about 26% lower while writing answers and
-about 15% lower over the long texts. With one conversation its answers come about 16% slower than the default mode's
-(119 against 142 tokens a second), with two about 12% slower, and with four about as fast.
+the default mode on one day (2026-12-19, two starts of each), its KLD was about 26% lower while writing answers and
+about 15% lower over the long texts. With one conversation its answers come about 14% slower than the default mode's
+(128 against 148 tokens a second), with two about 8% slower, and with four about as fast.
 
 ### Earlier releases
 
+- **2.0** (2026-12-21): makes quality mode faster, checks the last messages of every answer step whatever samples it, and starts
+  a little sooner.
 - **1.9.1** (2026-12-19): answers two conversations at once faster and parts the stations safely after more kinds of
   faults.
 - **1.9** (2026-12-18): answers faster with one conversation, starts next turns sooner and adds
@@ -261,7 +259,7 @@ layers, a token is worked on by 16 of 896 small networks. Each expert belongs to
 same model on the same tokens with the same arithmetic, so both know which experts a token picked without asking. Each
 then computes the picked experts it owns, sends their sum across, and adds the sum that arrives. Half of the attention
 and half of the output layer are shared out the same way. The stations trade halves some 160 times for every step of a
-few tokens, about 57 steps a second.
+few tokens, about 58 steps a second.
 
 **Why two stations help.** An expert answers exactly, and fastest, when it sits in GPU memory, and one
 station's GPU memory holds only an eighth of the experts. With half of the experts each, the pair keeps twice as many
@@ -421,6 +419,10 @@ Three files; [docs/configuration.md](docs/configuration.md) explains every line.
 | `K31_HQ_RING8` | 2 (since 1.9.1) | at steps of 8 rows that kernel reads its weights two pieces ahead instead of three and runs in one round instead of two: two conversations' answer steps 3.0% more a second, agent sessions' answers 1.7% faster; the same bits; `0`: as 1.9 |
 | `K31_BAND_IDLE_S` | 30 (since 1.9) | seconds without an answer step before the RTX's service kernel rests (it starts again with the next step); `0`: never |
 | `K31_RES_SCORE_WAIT`, `K31_RES_TICK_BATCH`, `K31_FNV_NATIVE` | `late`, 1, 1 (since 2.0, both modes) | the step that decides which experts move into GPU memory puts the moves already due in place before it waits for its scores, puts a step's moves in place with one GPU program, and computes the stations' check sum in native code; the same moves; quality mode's answer steps 3.6% to 3.8% more a second; `early`, 0, 0: as 1.9.1 |
+| `K31_RES_SPLIT` | 1 in quality mode, 0 in the default mode (since 2.1) | the decision which experts move into GPU memory is worked out while the next step runs, from the same scores, instead of before it: the same moves at the same steps, the RTX's new experts one step later; in the default mode it gained 0.8% for 2.9% more KLD while writing answers, so it stays off there; `0`: as 2.0 |
+| `K31_LATE_ROWW` | `1,0.665,0.432,0.266,0.18` in quality mode (since 2.1) | in a one-conversation step the CPU cores compute first the experts of the rows most likely to be kept (the chance of each of the five rows); empty: every row alike, as 2.0 |
+| `K31_MM_LEAN`, `K31_MM_GATE_LATE` | 1, 1 (since 2.1) | the experts' kernel starts an answer step's call without the trips to GPU memory it does not need, and does not wait for the processor that the RTX's request still holds; the same bits; `0`, `0`: as 2.0 |
+| `K31_HQ_EARLY_DSA` | 1 (since 2.1) | in the 24 full-attention layers the kernel that sends each word to its experts starts beside the end of the layer's attention, as in the others; the same bits; `0`: as 2.0 |
 | `K31_LS_VSPLIT_CHECK` | 1 (since 2.0) | a step's last messages, the output layer's halves, carry their own checks in every step, also where vLLM's own sampler takes it; `0`: 1.9.1's forms (both stations must agree: they do not pair otherwise) |
 | `JIT_CACHE`, `JIT_CACHE_DIR` | 0 | `1`: some of the kernels compiled at start, FlashAttention's among them, are kept for the next start in `JIT_CACHE_DIR` (default: a folder for each image under `STATE`); a trial, not measured yet |
 | `HEALTH_S`, `TIMELINE` | 2, 1 (since 2.0) | how often, in seconds, a start asks whether the engine is ready (`10`: as before 2.0); `TIMELINE=0`: no line at ready with the start's parts |

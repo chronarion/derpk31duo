@@ -43,7 +43,11 @@
 // (BLOCK_M <= 32) with less code on their path, the same tasks and bits; BLOCK_M 64 and up are K2's code. DRP_K2D bits
 // (the scheduler header reads them; overlay/make_k2d.py says what each does): 1 the scheduler's per-lane loops not
 // unrolled, 2 the task lookup by chunk totals, 4 the task lookup out of line, 8 (off by default) the epilogue's first
-// up and down tasks run once dry before the real pass, so that their code is warm. The lines between
+// up and down tasks run once dry before the real pass, so that their code is warm. DRP_GATE_LATE N (off by default:
+// the scheduler header's 0): the fair first wave does not wait for the last N pairs of SMs. DRP_LEAN (off by default:
+// 0), bits: 1 what no control block here turns on compiled out, 2 no copies of the host rows' tensor maps in a call
+// without host rows, 4 the first claim and picks asked for beside the control words, 8 their lines prefetched before
+// the wait. The lines between
 // "// K2D>> K31_MM_K2D" and "// <<K2D" are K2D's; without them both headers are overlay/megamoe_k31_k2's
 // (tests/test_mm_k2d_cpu.py).
 #ifndef DRP_K2D
@@ -401,6 +405,12 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
 
+// K2D>> K31_MM_K2D
+#if DRP_LEAN
+    // K31_MM_LEAN: the decode instantiations' start (see overlay/make_k2d.py)
+    constexpr bool kLean = BLOCK_M <= 32 and kNumRanks == 1 and kNumLocalityDomains == 1;
+#endif
+// <<K2D
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
     const uint32_t sm_idx = blockIdx.x;
@@ -610,6 +620,22 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
     }
     cute::cluster_sync();
 
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 8
+    // touch: the claim counters (the grid sync's line), the control block, the first 64 blocks' arrival counts and masks,
+    // asked into the L2 while this CTA waits. No value is taken: each is read where it counts, after the wait
+    if constexpr (kLean) {
+        if (warp_idx == kNumDispatchWarps + kNumMMANonEpilogueWarps and lane_idx < 8) {
+            const void* const line = lane_idx == 0 ? static_cast<const void*>(workspace.get_l1_task_count_ptr()) :
+                lane_idx == 1 ? static_cast<const void*>(cumulative_local_expert_recv_stats) :
+                lane_idx < 4 ? static_cast<const void*>(workspace.get_l1_full_count_ptr((lane_idx - 2) * 32)) :
+                static_cast<const void*>(workspace.get_l2_full_mask_ptr((lane_idx - 4) * 16));
+            if (line != nullptr)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(line));
+        }
+    }
+#endif
+// <<K2D
     // Early shared-weight issue: only B and the scheduling warp may start
     // before the predecessor completes. They access immutable descriptors and
     // CTA-local metadata. Activation, dispatch, epilogue and peer reads wait.
@@ -618,12 +644,35 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
         BLOCK_M == 16 and num_tokens <= 16;
     // dsv41 R1: decode-sized calls whose producer is the W4 router (C11 flag_mode, set by the host) start on its ready
     // flag instead of its grid's completion (w6p3::dep_wait)
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 1
+    const bool r1_flag = not kLean and kNumRanks == 1 and num_tokens <= 16 and w6p3::ld_volatile_u32(&w6c11->flag_mode) == 1u;
+#else
+// <<K2D
     const bool r1_flag = kNumRanks == 1 and num_tokens <= 16 and w6p3::ld_volatile_u32(&w6c11->flag_mode) == 1u;
+// K2D>> K31_MM_K2D
+#endif
+// <<K2D
     if (not early_shared_weights or
         (warp_idx != kNumDispatchWarps + 1 and warp_idx != kNumDispatchWarps + 3))
         w6p3::dep_wait(w6c11, r1_flag, kNumThreads - (early_shared_weights ? 64u : 0u),
                        warp_idx == 0 and ptx::get_lane_idx() == 0);
 
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 4
+    // start: a fast-dispatch call's first round trips asked for together: each dispatch thread's first pick (the counting
+    // below takes it), the scheduler's first up claim (MegaMoEScheduler::lean_first), the control words right after
+    int64_t lean_pick = -1;
+    uint32_t lean_claim = 0u;
+    const bool lean_fast = kLean and num_tokens <= 64;
+    if (lean_fast) {
+        if (thread_idx < kNumDispatchThreads and thread_idx < num_tokens * kNumTopk)
+            lean_pick = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[thread_idx];
+        else if (warp_idx == kNumDispatchWarps + 3 and is_leader_cta and lane_idx == 0)
+            lean_claim = ptx::atomic_add(workspace.get_l1_task_count_ptr(), 1u);
+    }
+#endif
+// <<K2D
     // Derpseek exact Grace tier: the control block (see derpseek_host). With it, the per-row token counts go to words
     // 16.. of the same block (the residency manager reads them to promote host rows into HBM cache rows).
     // derpk31pro: read here, below the dependency wait, not at the kernel's start. vLLM launches DeepGEMM kernels
@@ -688,6 +737,12 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
                     reinterpret_cast<uint32_t*>(&shared_storage.smem_d) + sizeof(shared_storage.smem_d) / 4 - 1;
     if (fast_dispatch)
         scheduler.use_local_counts(fd_counts, fd_ready);
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 4
+    if (lean_fast)
+        scheduler.lean_first(lean_claim);
+#endif
+// <<K2D
     if (r1_flag)  // dsv41 R1: the scheduler's early-shared-weights wait spins on the router's flag too
         scheduler.use_r1(&w6c11->ready, &w6c11->r1_fallbacks);
     // Derpseek host lane: control word 10 = lane clusters (the last ones; 0 = off), words 12-13 = host claim counters
@@ -738,7 +793,15 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
         // W6 peer3 fold: SM 0's cleanup waits and advances for armed calls (has[0] is reset only by that cleanup)
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 1
+        const bool w6p3_armed_d = not kLean and kNumRanks == 1 and w6p3_ctl->seg != 0 and w6p3::ld_volatile_s8(w6p3_ctl->has) != -1;
+#else
+// <<K2D
         const bool w6p3_armed_d = kNumRanks == 1 and w6p3_ctl->seg != 0 and w6p3::ld_volatile_s8(w6p3_ctl->has) != -1;
+// K2D>> K31_MM_K2D
+#endif
+// <<K2D
         const bool w6p3_armed_sm0 = w6p3_armed_d and sm_idx == 0;
         const bool w6p3_hint_d = w6p3_armed_d and w6p3_ctl->hint != 0;
 
@@ -783,7 +846,18 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
                         drp_sf6_w[it] = buffer.input_sf_buffer.get_data_buffer(i / kSf6Words).get_base_ptr<uint32_t>()[i % kSf6Words];
                 }
             }
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 4
+            // (the first pick is here; the loop takes a thread's others, in calls of over 8 rows, loaded together as in K2)
+            if (kLean and lean_pick >= 0)
+                atomicAdd_block(fd_counts + lean_pick, 1);
+            for (uint32_t i = thread_idx + (kLean ? kNumDispatchThreads : 0u); i < num_tokens * kNumTopk; i += kNumDispatchThreads) {
+#else
+// <<K2D
             for (uint32_t i = thread_idx; i < num_tokens * kNumTopk; i += kNumDispatchThreads) {
+// K2D>> K31_MM_K2D
+#endif
+// <<K2D
                 const int64_t e = fd_topk[i];
                 if (e >= 0)
                     atomicAdd_block(fd_counts + e, 1);
@@ -1365,7 +1439,15 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
             if (drp_tbl != 0)
                 drp_desc = reinterpret_cast<cute::TmaDescriptor*>(drp_tbl) + blockIdx.x * 4;
         }
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 2
+        if (drp_host and (not kLean or drp_num_host != 0u)) {
+#else
+// <<K2D
         if (drp_host) {
+// K2D>> K31_MM_K2D
+#endif
+// <<K2D
             DG_STATIC_ASSERT(kNumSMs <= derpseek_host::kMaxSMs, "Invalid Derpseek host-map table");
             DG_STATIC_ASSERT(sizeof(cute::TmaDescriptor) == 128, "Invalid tensor map size");
             const uint32_t lane = ptx::get_lane_idx();
@@ -2251,7 +2333,15 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
         // W6 peer3 fold: has[0..63] -> cold mask, read before the grid sync (SM 0 resets has[] after it)
         uint64_t w6p3_mask = 0;
         bool w6p3_armed = false;
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 1
+        if constexpr (kNumRanks == 1 and not kLean) {
+#else
+// <<K2D
         if constexpr (kNumRanks == 1) {
+// K2D>> K31_MM_K2D
+#endif
+// <<K2D
             __syncwarp();
             if (w6p3_ctl->seg != 0) {
                 const int h0 = w6p3::ld_volatile_s8(w6p3_ctl->has + lane_idx);
@@ -2264,7 +2354,15 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
 
         // W6 v11: every CTA reads skip_combine before the grid sync (SM 0 clears it after); the producer (W4's router)
         // stores 1 before the launch, ordered by this kernel's griddepcontrol.wait
+// K2D>> K31_MM_K2D
+#if DRP_LEAN & 1
+        const bool w6c11_skip = not kLean and kNumRanks == 1 and not w6p3_armed and w6p3::ld_volatile_u32(&w6c11->skip_combine) == 1u;
+#else
+// <<K2D
         const bool w6c11_skip = kNumRanks == 1 and not w6p3_armed and w6p3::ld_volatile_u32(&w6c11->skip_combine) == 1u;
+// K2D>> K31_MM_K2D
+#endif
+// <<K2D
 
         // All local L2 writes are done after this grid sync
         comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(

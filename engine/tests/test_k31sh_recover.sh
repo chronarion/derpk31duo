@@ -12,7 +12,7 @@ set -u
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=${1:-$(mktemp -d)}
 mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "$W/native" "$W/hi2" "$W/draft" "$W/means" "$W/state"
-cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
+cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo/engine/"
 printf 'export K31_MODE=staged\n' > "$W/repo/engine/profiles/nodrafts.env"      # (a profile without drafts)
 config() { cat > "$W/$1/config.env" <<EOC
 NATIVE=$W/native
@@ -75,7 +75,7 @@ run empty repo fast KDA_RECOVER=
 # to compare with)
 if git -C "$SRC" cat-file -e v1.6:engine/k31.sh 2>/dev/null && ! git -C "$SRC" show v1.6:engine/k31.sh | grep -q -- '--use-replayssm'; then
   mkdir -p "$W/repo16/engine" "$W/repo16/tools/runner/universes"
-  git -C "$SRC" show v1.6:engine/k31.sh > "$W/repo16/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$W/repo16/engine/"
+  git -C "$SRC" show v1.6:engine/k31.sh > "$W/repo16/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo16/engine/"
   config repo16
   for p in fast default nortx fast-nortx; do
     run b16-$p repo16 $p; R16=$(echo "$RUN" | sed "s#$W/repo16#TREE#g")

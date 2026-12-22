@@ -218,9 +218,11 @@ def t_walk():
 
 
 # ---------------------------------------------------------------- 3. the claims
-def simulate(B, entry, k2, seed, n_clusters=76, l1_per=24, l2_per=14, depth=2, dt=0.05, fair_x=5):
+def simulate(B, entry, k2, seed, n_clusters=76, l1_per=24, l2_per=14, depth=2, dt=0.05, fair_x=5, late=0, early=False):
     """One call of B pool blocks (one per expert at decode): returns (makespan us, claims per kind ok, problem or None).
-    entry[c]: when cluster c's scheduler starts; k2: bits 1 / 2 as in the header."""
+    entry[c]: when cluster c's scheduler starts; k2: bits 1 / 2 as in the header; late: DRP_GATE_LATE (the K2D build's), the
+    clusters that the fair first wave does not wait for; early: DRP_LEAN's bit 4, a cluster's first up claim made as it
+    enters, before it knows the call's tasks (tests/test_mm_gate_cpu.py)."""
     rng = random.Random(seed)
     n1, n2 = B * l1_per, B * l2_per
     total = n1 + n2
@@ -251,7 +253,9 @@ def simulate(B, entry, k2, seed, n_clusters=76, l1_per=24, l2_per=14, depth=2, d
         while True:
             if not s["done_l1"] and s["waves"]:
                 s["waves"] -= 1
-                if s["first"]:
+                if s.get("pend") is not None:
+                    idx, s["pend"] = s["pend"], None
+                elif s["first"]:
                     idx = c
                     s["first"] = False
                 else:
@@ -282,9 +286,12 @@ def simulate(B, entry, k2, seed, n_clusters=76, l1_per=24, l2_per=14, depth=2, d
             s = S[c]
             if t < entry[c] or s["finished"]:
                 continue
+            if early and "pend" not in s:
+                s["pend"] = l1_cnt
+                l1_cnt += 1
             # scheduler: publish while a stage is free (depth tasks published and not started)
             while not s["finished"] and len(s["queue"]) < depth and s.get("sentinel") is None:
-                if fair and s["published"] == 1 and fair_claimed() < min(n_clusters, total):
+                if fair and s["published"] == 1 and fair_claimed() < min(n_clusters - late, total):
                     break
                 r = claim(c)
                 if r == "wait":
@@ -353,9 +360,10 @@ def t_claims():
               f"times 3-5 / 2-4 us, no HBM sharing]", flush=True)
 
 
-t_switch()
-t_walk()
-t_claims()
-t_compile()
-print(f"K2 CPU TEST: {'PASS' if not fails else 'FAIL ' + str(fails)}")
-sys.exit(1 if fails else 0)
+if __name__ == "__main__":
+    t_switch()
+    t_walk()
+    t_claims()
+    t_compile()
+    print(f"K2 CPU TEST: {'PASS' if not fails else 'FAIL ' + str(fails)}")
+    sys.exit(1 if fails else 0)

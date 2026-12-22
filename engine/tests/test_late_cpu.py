@@ -198,6 +198,15 @@ import json  # noqa: E402
 _cfg = {3: (2, 0, 16, 50.0), 4: (2, 0, 16, 105.0)}
 d_old = int.from_bytes(hashlib.sha256(json.dumps({"cfg": sorted((int(k), [int(c[0]), int(c[1]), int(c[2])])
                                                                  for k, c in _cfg.items())}, sort_keys=True).encode()).digest()[:8], "little")
+_w = torch.tensor(latetier._roww("1,0.7,0.45"))
+_tw = type("T", (), {"roww": _w})()
+check("A1d K31_LATE_ROWW_T: a call of up to 5 rows takes the weights, one of more rows none; no weights: none",
+      latetier.ROWW_T == 5 and all(latetier.Tier.row_weights(_tw, t) is (_w if t <= 5 else None) for t in range(1, 9))
+      and latetier.Tier.row_weights(type("T", (), {"roww": None})(), 5) is None)
+import inspect  # noqa: E402
+_src = inspect.getsource(latetier)
+check("A1d every plan and post of the tier takes them so", _src.count("roww=self.row_weights(T)") == 2 and
+      _src.count("self.row_weights(T), x, T, L") == 1 and "roww=self.roww" not in _src and "self.roww, x" not in _src)
 check("A1c the digest covers the row weights (the stations must agree on them); unset: the same digest as before",
       d_none != d_w and d_none == d_old, f"(unset {d_none:016x}, before {d_old:016x}, weighted {d_w:016x})")
 

@@ -197,6 +197,9 @@ def _roww(spec: str) -> list:
 
 
 ROWW = _roww(os.environ.get("K31_LATE_ROWW", ""))
+# K31_LATE_ROWW_T: the largest call (rows) that takes the weights. They are one conversation's, its verified row first; a call
+# of several conversations starts over at each one's first row, so there every row counts alike.
+ROWW_T = int(os.environ.get("K31_LATE_ROWW_T", "5"))
 FLAGS = 1                     # CPUJOB_OUT_BF16: each record's output rounded to bfloat16 before the sum (MegaMoE's order)
 E_MIN = -100                  # lowest block exponent of the int8 activations
 SITU_ALPHA, SITU_BETA = 4.0, 25.0          # config.json: activation_situ_beta, activation_situ_linear_beta (band.py)
@@ -578,6 +581,11 @@ class Tier:
     def _door_seq(self) -> int:
         return self.seg.get(self.seg.lo["door"]) >> 16
 
+    def row_weights(self, T: int):
+        """The plan's row weights (K31_LATE_ROWW) for a call of T rows, or None (every row alike): a call of more than
+        K31_LATE_ROWW_T rows is no single conversation's plain step."""
+        return self.roww if T <= ROWW_T else None
+
     # ---------------------------------------------------------------------------------------------- per call
     def flush(self, main) -> None:
         """A send or a landing nobody consumed (its layer took another path): join it on main and drop it, so that every
@@ -607,7 +615,7 @@ class Tier:
             ls.wait_event(front_ev)
         with torch.cuda.stream(ls):
             late.plan(topk_ids, topk_weights, st.row_map, st.bank_map, rows, lfrom, lto, n, self.lslot, self.lw,
-                      self.lmask, self.count, band_map=getattr(st, "band_map", None), roww=self.roww)
+                      self.lmask, self.count, band_map=getattr(st, "band_map", None), roww=self.row_weights(T))
             mfix = None
             if getattr(st, "cut_mean", None) is not None:    # the late picks' share of the on-time mean
                 late.mean(self.mfix, self.lmask, topk_ids, topk_weights, st.cut_mean)
@@ -909,7 +917,7 @@ class LsTier(Tier):
             # the plan writes its late mask and the call's picks and weights into the job's slot: the take computes
             # the late picks' share of the on-time mean from them at L + 1's receiver (no mean kernel beside MegaMoE)
             late.plan(topk_ids, topk_weights, st.row_map, st.bank_map, rows, lfrom, lto, n, self.lslot, self.lw,
-                      self.lmask2[slot], self.count, band_map=getattr(st, "band_map", None), roww=self.roww,
+                      self.lmask2[slot], self.count, band_map=getattr(st, "band_map", None), roww=self.row_weights(T),
                       ids_out=self.ids2[slot], w_out=self.w2[slot])
             cm = None
             if getattr(st, "cut_mean", None) is not None:
@@ -942,7 +950,7 @@ class LsTier(Tier):
             if ld_ev is not None:                         # the latent rows (K31_SHARED_SIDE=3's pending down-proj)
                 ls.wait_event(ld_ev)
             self.lib.post(self.seg.dev, self.st, topk_ids, topk_weights, rows, st.row_map, st.bank_map,
-                          getattr(st, "band_map", None), self.roww, x, T, L, cap, lfrom, lto, stream=ls,
+                          getattr(st, "band_map", None), self.row_weights(T), x, T, L, cap, lfrom, lto, stream=ls,
                           cnt=self.count, slot=slot, flags=FLAGS | (NODOOR if ORACLE else 0))
             ev = torch.cuda.Event()
             ev.record(ls)
@@ -1418,7 +1426,7 @@ def digest() -> int:
     import hashlib
     d = {"cfg": sorted((int(k), [int(c[0]), int(c[1]), int(c[2])]) for k, c in t.cfg.items())}
     if ROWW:                         # (the plan's row weights decide the experts both stations send: the same on both)
-        d["roww"] = ROWW
+        d["roww"] = [ROWW, ROWW_T]
     if ANY:                          # (the anytime job; its take's mode is the same on both stations: a test means
         d["any"] = TAKE + (":oracle" if ORACLE else "")    # nothing otherwise. The cap is each station's own.)
     if OPERAND != "0":               # (where a share is added: "all" changes the bits, alike on both stations)
@@ -1572,7 +1580,7 @@ def bind(layers: dict, dev, cfg, model, last_moe: int, defer: bool, fuse_up: boo
     what = (f"{len(on)} layers ({on[0]}-{on[-1]}), {ns[0] if len(ns) == 1 else f'{ns[0]}-{ns[-1]}'} records per call"
             if on else "no layer's records (K31_LATE_EMPTY=1, a test switch: no job is ever posted)")
     _LOG(f"late tier (K31_LATE): {what}, ranks from the policy / {LFROM}..{LTO - 1}"
-         f"{'; rows weighted ' + ','.join(f'{x:g}' for x in ROWW) if ROWW else ''}; {form}; on the Grace "
+         f"{'; rows weighted ' + ','.join(f'{x:g}' for x in ROWW) + f' in calls of up to {ROWW_T} rows' if ROWW else ''}; {form}; on the Grace "
          f"pool ({pool.threads} threads from core {pool.core0}), jobs from sequence {int(tier.st[0]) + 1}"
          f"{f'; anytime jobs (K31_LATE_ANY): at most {CAP} records, the post {POST_AT}, the take {TAKE}, the mean share in the pool for {nmean} layers' if ANY else ''}; bound in "
          f"{time.time() - t0:.1f} s")
