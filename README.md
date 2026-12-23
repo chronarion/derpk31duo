@@ -20,12 +20,20 @@ These speeds are one run each, right after a start. How many guessed words a ste
 happens to sample, and a single prompt's speed moves by a few percent from start to start, so compare releases by the
 side-by-side figures below.
 
-| distance from the official model (KLD; lower is closer) | one station: derpk31pro 2.0, `default` | two stations | two stations, quality mode |
+| distance from the official model (KLD, lower is closer; the last four rows: agreement, higher is closer) | one station: derpk31pro 2.0, `default` | two stations | two stations, quality mode |
 |---|---|---|---|
 | writing answers (32 fixed texts) | 0.0384 | 0.0264 | 0.0203 |
 | six long texts of 32K tokens | 0.0449 | 0.0256 | 0.0214 |
 | of these, the rows read as part of a prompt | 0.0606 | 0.0308 | 0.0269 |
 | of these, the rows produced one at a time | 0.0322 | 0.0214 | 0.0170 |
+| writing answers: top-1 agreement | 94.6% | 95.5% | 96.0% |
+| writing answers: in the official model's top 3 | 99.5% | 99.6% | 99.7% |
+| six long texts: top-1 agreement | 95.2% | 96.3% | 96.5% |
+| six long texts: in the official model's top 3 | 99.3% | 99.6% | 99.6% |
+
+Top-1 agreement is how often the engine's most likely next token is the official model's; the top-3 rows, how often it is
+one of the official model's three most likely. They come from the same runs as the KLD above them, on the same fixed
+texts, so they do not say how often whole answers match.
 
 <details>
 <summary>How these numbers were measured</summary>
